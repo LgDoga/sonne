@@ -209,10 +209,6 @@ impl Storage {
             return Err(format!("Chat not found: {chat_id}"));
         }
 
-        let existing = self.list_composer_attachments(chat_id)?;
-        let mut position = i64::try_from(existing.len())
-            .map_err(|error| format!("Attachment position overflow: {error}"))?;
-
         self.connection
             .execute(
                 "INSERT INTO storage_operations (
@@ -351,6 +347,10 @@ impl Storage {
         if prepared.is_empty() {
             return self.list_composer_attachments(chat_id);
         }
+
+        let existing = self.list_composer_attachments(chat_id)?;
+        let mut position = i64::try_from(existing.len())
+            .map_err(|error| format!("Attachment position overflow: {error}"))?;
 
         let transaction = self
             .connection
