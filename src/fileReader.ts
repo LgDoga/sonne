@@ -4,7 +4,7 @@ import { createWorker } from "tesseract.js";
 
 import {
   createBackgroundEmbeddings,
-  createVisionDescription,
+  createBackgroundVisionDescription,
   OLLAMA_HOST,
   VISION_CONFIG,
   VISION_PROMPT_VERSION,
@@ -977,9 +977,9 @@ async function addBackgroundVisionDescriptions(
     onProgress?.(`Фоновий Vision (Gemma 3): аналіз ${processedImages}/${totalCandidates} · зображення ${asset.ordinal + 1}`);
 
     try {
-      const description = await createVisionDescription(OLLAMA_HOST, imageBytes);
-      if (!description) {
-        onProgress?.(`Фоновий Vision (Gemma 3): порожній опис ${processedImages}/${totalCandidates}`);
+      const description = await createBackgroundVisionDescription(OLLAMA_HOST, imageBytes);
+      if (description === null) {
+        onProgress?.(`Фоновий Vision (Gemma 3): пропущено ${processedImages}/${totalCandidates} — очікує інтерактивний запит або немає опису`);
         continue;
       }
 
