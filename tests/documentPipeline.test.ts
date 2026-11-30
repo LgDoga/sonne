@@ -4,7 +4,7 @@ import { mapOfficeChunksToIndex } from "../src/documentChunking.ts";
 import { encodeExtractedDocumentBinaryPayload } from "../src/documentBinaryIpc.ts";
 
 test("OfficeParser chunks retain page and heading provenance", () => {
-  const result = mapOfficeChunksToIndex([{ text: "Revenue increased.", metadata: { pageNumber: 2, closestHeading: "Results" }, startIndex: 12, endIndex: 31 }]);
+  const result = mapOfficeChunksToIndex([{ text: "Revenue increased.", metadata: { pageNumber: 2, closestHeading: "Results", startIndex: 12, endIndex: 31 } }]);
   assert.equal(result.chunks.length, 1);
   assert.deepEqual(result.sections.map(section => section.sectionType), ["root", "page", "paragraph"]);
   assert.equal(result.chunks[0].metadata?.pageNumber, 2);
