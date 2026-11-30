@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mapOfficeChunksToIndex } from "../src/documentChunking.ts";
+import { encodeExtractedDocumentBinaryPayload } from "../src/documentBinaryIpc.ts";
+
+test("OfficeParser chunks retain page and heading provenance", () => {
+  const result = mapOfficeChunksToIndex([{ text: "Revenue increased.", metadata: { pageNumber: 2, closestHeading: "Results" }, startIndex: 12, endIndex: 31 }]);
+  assert.equal(result.chunks.length, 1);
+  assert.deepEqual(result.sections.map(section => section.sectionType), ["root", "page", "paragraph"]);
+  assert.equal(result.chunks[0].metadata?.pageNumber, 2);
+  assert.equal(result.chunks[0].startOffset, 12);
+});
+
+test("OfficeParser chunks retain spreadsheet and slide provenance", () => {
+  const result = mapOfficeChunksToIndex([
+    { text: "A1: Revenue", metadata: { sheetName: "FY2026", isTableChunk: true } },
+    { text: "Slide notes", metadata: { slideNumber: 4 } },
+  ]);
+  assert.deepEqual(result.sections.map(section => section.sectionType), ["root", "sheet", "slide"]);
+  assert.equal(result.chunks[0].chunkType, "table");
+  assert.equal(result.chunks[1].metadata?.slideNumber, 4);
+});
+
+test("binary IPC stores raw asset bytes outside JSON header", () => {
+  const payload = encodeExtractedDocumentBinaryPayload({ chatId: "c1", assets: [{ fileName: "x.png", data: new Uint8Array([1, 2, 255]) }] });
+  assert.equal(new TextDecoder().decode(payload.subarray(0, 4)), "SNDA");
+  const length = new DataView(payload.buffer).getUint32(4, false);
+  const header = JSON.parse(new TextDecoder().decode(payload.subarray(8, 8 + length)));
+  assert.deepEqual(header.assetByteLengths, [3]);
+  assert.equal("data" in header.input.assets[0], false);
+  assert.deepEqual(Array.from(payload.subarray(8 + length)), [1, 2, 255]);
+});
+
+test("binary IPC enforces per-asset and aggregate limits", () => {
+  assert.throws(() => encodeExtractedDocumentBinaryPayload({ assets: [{ data: new Uint8Array(16 * 1024 * 1024 + 1) }] }), /invalid size/);
+  assert.throws(() => encodeExtractedDocumentBinaryPayload({ assets: Array.from({ length: 1001 }, () => ({ data: new Uint8Array([1]) })) }), /1,000/);
+});
