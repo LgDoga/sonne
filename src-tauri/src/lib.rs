@@ -87,6 +87,7 @@ pub fn run() {
             storage::processing::begin_attachment_processing,
             storage::processing::renew_attachment_processing_claim,
             storage::processing::save_extracted_document,
+            storage::processing::save_extracted_document_binary,
             storage::processing::mark_attachment_processing_failed,
             storage::processing::get_attachment_document_context,
             storage::processing::search_attachment_documents,
