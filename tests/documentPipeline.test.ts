@@ -35,3 +35,13 @@ test("binary IPC enforces per-asset and aggregate limits", () => {
   assert.throws(() => encodeExtractedDocumentBinaryPayload({ assets: [{ data: new Uint8Array(16 * 1024 * 1024 + 1) }] }), /invalid size/);
   assert.throws(() => encodeExtractedDocumentBinaryPayload({ assets: Array.from({ length: 1001 }, () => ({ data: new Uint8Array([1]) })) }), /1,000/);
 });
+
+test("same heading on different pages gets distinct parent-scoped sections", () => {
+  const result = mapOfficeChunksToIndex([
+    { text: "Page one", metadata: { pageNumber: 1, closestHeading: "Summary" } },
+    { text: "Page two", metadata: { pageNumber: 2, closestHeading: "Summary" } },
+  ]);
+  const headings = result.sections.filter(section => section.sectionType === "paragraph");
+  assert.equal(headings.length, 2);
+  assert.notEqual(headings[0].parentKey, headings[1].parentKey);
+});
