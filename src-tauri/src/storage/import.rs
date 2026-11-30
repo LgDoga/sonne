@@ -122,14 +122,37 @@ struct PreparedArchive {
     extension: String,
 }
 
+#[derive(Default)]
+struct PreparedImportBatch {
+    operation_id: String,
+    timestamp: i64,
+    attachments: Vec<PreparedAttachment>,
+}
+
+impl PreparedImportBatch {
+    fn archives(&self) -> Vec<PreparedArchive> {
+        self.attachments
+            .iter()
+            .filter(|item| {
+                super::archive::is_supported_archive_extension(&item.extension, &item.file_name)
+            })
+            .map(|item| PreparedArchive {
+                blob_sha256: item.blob_sha256.clone(),
+                file_name: item.file_name.clone(),
+                extension: item.extension.clone(),
+            })
+            .collect()
+    }
+}
+
 impl Storage {
-    fn import_selected_paths(
+    fn prepare_selected_paths(
         &mut self,
         chat_id: &str,
         paths: Vec<PathBuf>,
-    ) -> Result<Vec<PreparedArchive>, String> {
+    ) -> Result<PreparedImportBatch, String> {
         if paths.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PreparedImportBatch::default());
         }
 
         if paths.len() > MAX_IMPORT_FILES {
@@ -306,103 +329,116 @@ impl Storage {
             return Err(error);
         }
 
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(|error| format!("Cannot start atomic attachment transaction: {error}"))?;
+        Ok(PreparedImportBatch {
+            operation_id,
+            timestamp,
+            attachments: prepared,
+        })
+    }
+}
 
-        let commit_result = (|| -> Result<(), String> {
-            for item in &prepared {
-                let version = super::attachments::create_attachment_version_in_transaction(
-                    &transaction,
-                    None,
-                    &item.blob_sha256,
-                    &item.file_name,
-                    &item.extension,
-                    &item.mime_type,
-                    timestamp,
-                )?;
-
-                super::attachments::add_attachment_reference_in_transaction(
-                    &transaction,
-                    chat_id,
-                    &version.id,
-                    None,
-                    "composer",
-                    position,
-                    timestamp,
-                )?;
-
-                position = position
-                    .checked_add(1)
-                    .ok_or_else(|| "Attachment position overflow".to_string())?;
+impl Storage {
+    fn commit_prepared_import(
+        &mut self,
+        chat_id: &str,
+        batch: PreparedImportBatch,
+    ) -> Result<Vec<AttachmentReferenceRecord>, String> {
+    let PreparedImportBatch {
+                operation_id,
+                timestamp,
+                attachments: prepared,
+            } = batch;
+            if prepared.is_empty() {
+                return self.list_composer_attachments(chat_id);
             }
-
-            transaction
-                .execute(
+    
+            let transaction = self
+                .connection
+                .transaction()
+                .map_err(|error| format!("Cannot start atomic attachment transaction: {error}"))?;
+    
+            let commit_result = (|| -> Result<(), String> {
+                for item in &prepared {
+                    let version = super::attachments::create_attachment_version_in_transaction(
+                        &transaction,
+                        None,
+                        &item.blob_sha256,
+                        &item.file_name,
+                        &item.extension,
+                        &item.mime_type,
+                        timestamp,
+                    )?;
+    
+                    super::attachments::add_attachment_reference_in_transaction(
+                        &transaction,
+                        chat_id,
+                        &version.id,
+                        None,
+                        "composer",
+                        position,
+                        timestamp,
+                    )?;
+    
+                    position = position
+                        .checked_add(1)
+                        .ok_or_else(|| "Attachment position overflow".to_string())?;
+                }
+    
+                transaction
+                    .execute(
+                        "UPDATE storage_operations
+                         SET state = 'COMPLETED', updated_at = ?1, error_message = NULL
+                         WHERE id = ?2",
+                        params![now_timestamp()?, operation_id],
+                    )
+                    .map_err(|error| format!("Cannot complete import journal: {error}"))?;
+    
+                Ok(())
+            })();
+    
+            if let Err(error) = commit_result {
+                drop(transaction);
+    
+                let _ = self.connection.execute(
                     "UPDATE storage_operations
-                     SET state = 'COMPLETED', updated_at = ?1, error_message = NULL
-                     WHERE id = ?2",
-                    params![now_timestamp()?, operation_id],
-                )
-                .map_err(|error| format!("Cannot complete import journal: {error}"))?;
-
-            Ok(())
-        })();
-
-        if let Err(error) = commit_result {
-            drop(transaction);
-
-            let _ = self.connection.execute(
-                "UPDATE storage_operations
-                 SET state = 'FAILED', error_message = ?1, updated_at = ?2
-                 WHERE id = ?3",
-                params![error, now_timestamp().unwrap_or(timestamp), operation_id],
-            );
-
-            for item in &prepared {
-                if let Err(cleanup_error) = self.delete_unreferenced_blob(&item.blob_sha256) {
-                    eprintln!(
-                        "Failed to clean up import blob {}: {}",
-                        item.blob_sha256, cleanup_error
-                    );
+                     SET state = 'FAILED', error_message = ?1, updated_at = ?2
+                     WHERE id = ?3",
+                    params![error, now_timestamp().unwrap_or(timestamp), operation_id],
+                );
+    
+                for item in &prepared {
+                    if let Err(cleanup_error) = self.delete_unreferenced_blob(&item.blob_sha256) {
+                        eprintln!(
+                            "Failed to clean up import blob {}: {}",
+                            item.blob_sha256, cleanup_error
+                        );
+                    }
                 }
+    
+                return Err(error);
             }
-
-            return Err(error);
-        }
-
-        if let Err(error) = transaction.commit() {
-            let message = format!("Cannot commit imported attachments: {error}");
-            let _ = self.connection.execute(
-                "UPDATE storage_operations SET state = 'FAILED', error_message = ?1, updated_at = ?2
-                 WHERE id = ?3",
-                params![message, now_timestamp().unwrap_or(timestamp), operation_id],
-            );
-            for item in &prepared {
-                if let Err(cleanup_error) = self.delete_unreferenced_blob(&item.blob_sha256) {
-                    eprintln!(
-                        "Failed to clean up import blob {}: {}",
-                        item.blob_sha256, cleanup_error
-                    );
+    
+            if let Err(error) = transaction.commit() {
+                let message = format!("Cannot commit imported attachments: {error}");
+                let _ = self.connection.execute(
+                    "UPDATE storage_operations SET state = 'FAILED', error_message = ?1, updated_at = ?2
+                     WHERE id = ?3",
+                    params![message, now_timestamp().unwrap_or(timestamp), operation_id],
+                );
+                for item in &prepared {
+                    if let Err(cleanup_error) = self.delete_unreferenced_blob(&item.blob_sha256) {
+                        eprintln!(
+                            "Failed to clean up import blob {}: {}",
+                            item.blob_sha256, cleanup_error
+                        );
+                    }
                 }
+                return Err(message);
             }
-            return Err(message);
+    
+            self.list_composer_attachments(chat_id)
         }
-
-        let archives = prepared
-            .iter()
-            .filter(|item| {
-                super::archive::is_supported_archive_extension(&item.extension, &item.file_name)
-            })
-            .map(|item| PreparedArchive {
-                blob_sha256: item.blob_sha256.clone(),
-                file_name: item.file_name.clone(),
-                extension: item.extension.clone(),
-            })
-            .collect();
-
-        Ok(archives)
+    }
     }
 }
 
