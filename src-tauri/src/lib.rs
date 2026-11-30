@@ -23,7 +23,7 @@ fn greet(name: &str) -> String {
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_runtime_instructions(model: &str) -> Result<String, String> {
     let (intelligence, final_instructions) = match model {
         "pro-ai" => (PRO_AI_INTELLIGENCE, PRO_AI_FINAL),
@@ -95,6 +95,9 @@ pub fn run() {
             storage::processing::save_attachment_document_asset_vision_description,
             storage::processing::get_document_embedding_batch,
             storage::processing::save_document_embedding_batch,
+            storage::processing::begin_document_embedding_index,
+            storage::processing::renew_document_embedding_claim,
+            storage::processing::mark_document_embedding_failed,
             storage::processing::finalize_document_embedding_index,
             storage::processing::get_document_summary_chunk_batch,
             storage::processing::clear_document_summary_stage,

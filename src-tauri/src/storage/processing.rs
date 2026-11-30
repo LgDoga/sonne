@@ -159,6 +159,7 @@ pub struct AttachmentProcessingStatus {
     pub error_message: Option<String>,
     pub processed_at: Option<i64>,
     pub source_size: Option<i64>,
+    pub embedding_status: Option<String>,
 }
 
 fn query_status(
@@ -167,15 +168,13 @@ fn query_status(
     extractor: &str,
     extractor_version: &str,
 ) -> Result<AttachmentProcessingStatus, String> {
-    storage
+    let mut status = storage
         .connection
         .query_row(
             "SELECT id, status, detected_format, error_code,
-                    error_message, processed_at, source_size
-             FROM extracted_documents
-             WHERE blob_sha256 = ?1
-               AND extractor = ?2
-               AND extractor_version = ?3",
+                error_message, processed_at, source_size
+         FROM extracted_documents
+         WHERE blob_sha256 = ?1 AND extractor = ?2 AND extractor_version = ?3",
             params![sha256, extractor, extractor_version],
             |row| {
                 Ok(AttachmentProcessingStatus {
@@ -186,22 +185,40 @@ fn query_status(
                     error_message: row.get(4)?,
                     processed_at: row.get(5)?,
                     source_size: row.get(6)?,
+                    embedding_status: None,
                 })
             },
         )
         .optional()
-        .map_err(|error| format!("Cannot read processing status: {error}"))
-        .map(|status| {
-            status.unwrap_or(AttachmentProcessingStatus {
-                document_id: None,
-                status: None,
-                detected_format: None,
-                error_code: None,
-                error_message: None,
-                processed_at: None,
-                source_size: None,
-            })
-        })
+        .map_err(|error| format!("Cannot read processing status: {error}"))?
+        .unwrap_or(AttachmentProcessingStatus {
+            document_id: None,
+            status: None,
+            detected_format: None,
+            error_code: None,
+            error_message: None,
+            processed_at: None,
+            source_size: None,
+            embedding_status: None,
+        });
+
+    if let Some(document_id) = status.document_id.as_deref() {
+        status.embedding_status = storage
+            .connection
+            .query_row(
+                "SELECT status FROM document_embedding_jobs
+             WHERE document_id = ?1 AND model_name = ?2",
+                params![document_id, NOMIC_EMBEDDING_MODEL],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("Cannot read embedding job status: {error}"))?;
+        if status.status.as_deref() == Some("completed") && status.embedding_status.is_none() {
+            status.embedding_status = Some("pending".into());
+        }
+    }
+
+    Ok(status)
 }
 
 fn claim_document_processing(
@@ -327,22 +344,52 @@ pub fn recover_interrupted_document_processing(
     let timestamp = now_timestamp()?;
     let lease_cutoff = timestamp.saturating_sub(PROCESSING_LEASE_MS);
 
-    connection
+    let extracted = connection.execute(
+        "UPDATE extracted_documents
+         SET status = 'completed', processing_token = NULL,
+             processed_at = COALESCE(processed_at, updated_at),
+             error_code = NULL, error_message = NULL, updated_at = ?1
+         WHERE status = 'processing' AND updated_at <= ?2
+           AND detected_format IS NOT NULL
+           AND EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = extracted_documents.id)",
+        params![timestamp, lease_cutoff],
+    ).map_err(|error| format!("Cannot recover extracted documents: {error}"))?;
+
+    let pending = connection
         .execute(
             "UPDATE extracted_documents
-             SET status = 'pending',
-                 processing_token = NULL,
-                 error_code = NULL,
-                 error_message = NULL,
-                 updated_at = ?1
-             WHERE status = 'processing'
-               AND updated_at <= ?2",
+         SET status = 'pending', processing_token = NULL,
+             error_code = NULL, error_message = NULL, updated_at = ?1
+         WHERE status = 'processing' AND updated_at <= ?2",
             params![timestamp, lease_cutoff],
         )
-        .map_err(|error| format!("Cannot recover interrupted document processing: {error}"))
+        .map_err(|error| format!("Cannot recover interrupted extraction claims: {error}"))?;
+
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO document_embedding_jobs (
+            document_id, model_name, status, created_at, updated_at
+         )
+         SELECT id, ?1, 'pending', created_at, updated_at
+         FROM extracted_documents WHERE status = 'completed'",
+            [NOMIC_EMBEDDING_MODEL],
+        )
+        .map_err(|error| format!("Cannot initialize recovered embedding jobs: {error}"))?;
+
+    connection
+        .execute(
+            "UPDATE document_embedding_jobs
+         SET status = 'pending', processing_token = NULL,
+             error_code = NULL, error_message = NULL, updated_at = ?1
+         WHERE status = 'processing' AND updated_at <= ?2",
+            params![timestamp, lease_cutoff],
+        )
+        .map_err(|error| format!("Cannot recover interrupted embedding jobs: {error}"))?;
+
+    Ok(extracted + pending)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_attachment_processing_status(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -375,7 +422,7 @@ pub struct BeginAttachmentProcessingResult {
     pub claim_token: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn begin_attachment_processing(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -421,7 +468,7 @@ pub fn begin_attachment_processing(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn renew_attachment_processing_claim(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
@@ -857,15 +904,29 @@ pub struct SavedDocumentRecord {
 }
 
 #[tauri::command]
-pub fn save_extracted_document(
+pub async fn save_extracted_document(
     state: State<'_, Mutex<Storage>>,
     input: SaveExtractedDocumentInput,
 ) -> Result<SavedDocumentRecord, String> {
-    validate_document(&input)?;
+    let worker = {
+        let storage = state
+            .lock()
+            .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+        storage.open_worker()?
+    };
 
-    let mut storage = state
-        .lock()
-        .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        save_extracted_document_with_storage(worker, input)
+    })
+    .await
+    .map_err(|error| format!("Extracted-document storage worker failed: {error}"))?
+}
+
+fn save_extracted_document_with_storage(
+    mut storage: Storage,
+    input: SaveExtractedDocumentInput,
+) -> Result<SavedDocumentRecord, String> {
+    validate_document(&input)?;
 
     let (sha256, actual_source_size) = resolve_blob(
         &storage,
@@ -1059,9 +1120,11 @@ pub fn save_extracted_document(
                      updated_at = ?2,
                      detected_format = ?3,
                      metadata_json = ?4,
+                     status = 'completed',
+                     processing_token = NULL,
                      error_code = NULL,
                      error_message = NULL,
-                     processed_at = NULL,
+                     processed_at = ?2,
                      source_size = ?5
                  WHERE id = ?6
                    AND status = 'processing'
@@ -1112,6 +1175,20 @@ pub fn save_extracted_document(
                 params![resolved_document_id],
             )
             .map_err(|error| format!("Cannot replace previous document sections: {error}"))?;
+
+        transaction
+            .execute(
+                "INSERT INTO document_embedding_jobs (
+                document_id, model_name, status, created_at, updated_at,
+                completed_at, error_code, error_message, processing_token
+             ) VALUES (?1, ?2, 'pending', ?3, ?3, NULL, NULL, NULL, NULL)
+             ON CONFLICT(document_id, model_name) DO UPDATE SET
+                status = 'pending', processing_token = NULL,
+                updated_at = excluded.updated_at, completed_at = NULL,
+                error_code = NULL, error_message = NULL",
+                params![resolved_document_id, NOMIC_EMBEDDING_MODEL, timestamp],
+            )
+            .map_err(|error| format!("Cannot initialize semantic embedding job: {error}"))?;
 
         let mut section_ids: HashMap<String, String> = HashMap::new();
 
@@ -1244,7 +1321,7 @@ pub fn save_extracted_document(
 
         let record = SavedDocumentRecord {
             document_id: resolved_document_id,
-            status: "processing".into(),
+            status: "completed".into(),
             section_count: input.sections.len(),
             chunk_count: input.chunks.len(),
             text_bytes: total_text_bytes,
@@ -1350,7 +1427,7 @@ pub fn save_extracted_document(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mark_attachment_processing_failed(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -1434,7 +1511,7 @@ pub struct AttachmentDocumentContext {
     pub truncated: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_attachment_document_context(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -1592,7 +1669,7 @@ pub struct AttachmentDocumentAsset {
     pub section_title: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_attachment_document_assets(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -1650,7 +1727,7 @@ pub fn list_attachment_document_assets(
 }
 
 #[tauri::command]
-pub fn read_attachment_document_asset(
+pub async fn read_attachment_document_asset(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
     message_id: String,
@@ -1660,46 +1737,69 @@ pub fn read_attachment_document_asset(
     extractor: String,
     extractor_version: String,
     asset_id: String,
-) -> Result<Vec<u8>, String> {
+) -> Result<tauri::ipc::Response, String> {
     validate_extractor(&extractor, &extractor_version)?;
-    let storage = state
-        .lock()
-        .map_err(|error| format!("Storage lock poisoned: {error}"))?;
-    let (sha256, _) = resolve_message_blob(
-        &storage,
-        &chat_id,
-        &message_id,
-        &reference_id,
-        &attachment_version_id,
-        version_number,
-    )?;
-    let relative_path: String = storage
-        .connection
-        .query_row(
-            "SELECT b.relative_path
-             FROM document_assets a
-             JOIN extracted_documents d ON d.id = a.document_id
-             JOIN blobs b ON b.sha256 = a.blob_sha256
-             WHERE a.id = ?1
-               AND d.blob_sha256 = ?2
-               AND d.extractor = ?3
-               AND d.extractor_version = ?4
-               AND d.status = 'completed'",
-            params![asset_id, sha256, extractor, extractor_version],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| format!("Cannot resolve document asset: {error}"))?
-        .ok_or_else(|| {
-            "Document asset does not belong to the exact attachment version".to_string()
-        })?;
-    let path = storage.resolve_blob_path(&relative_path)?;
-    let metadata = std::fs::metadata(&path)
-        .map_err(|error| format!("Cannot inspect document asset: {error}"))?;
-    if metadata.len() == 0 || metadata.len() > MAX_ASSET_BYTES as u64 {
-        return Err("Document asset is empty or exceeds the 16 MiB limit".into());
-    }
-    std::fs::read(path).map_err(|error| format!("Cannot read document asset: {error}"))
+    // Resolve the asset and open its blob while holding Storage. Use a lexical scope rather
+    // than an explicit drop: a block makes the Send lifetime boundary unambiguous.
+    let file = {
+        let storage = state
+            .lock()
+            .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+        let (sha256, _) = resolve_message_blob(
+            &storage,
+            &chat_id,
+            &message_id,
+            &reference_id,
+            &attachment_version_id,
+            version_number,
+        )?;
+        let relative_path: String = storage
+            .connection
+            .query_row(
+                "SELECT b.relative_path
+                 FROM document_assets a
+                 JOIN extracted_documents d ON d.id = a.document_id
+                 JOIN blobs b ON b.sha256 = a.blob_sha256
+                 WHERE a.id = ?1
+                   AND d.blob_sha256 = ?2
+                   AND d.extractor = ?3
+                   AND d.extractor_version = ?4
+                   AND d.status = 'completed'",
+                params![asset_id, sha256, extractor, extractor_version],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("Cannot resolve document asset: {error}"))?
+            .ok_or_else(|| {
+                "Document asset does not belong to the exact attachment version".to_string()
+            })?;
+        let path = storage.resolve_blob_path(&relative_path)?;
+        std::fs::File::open(path).map_err(|error| format!("Cannot open document asset: {error}"))?
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+
+        let mut file = file;
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("Cannot inspect document asset: {error}"))?;
+        if metadata.len() == 0 || metadata.len() > MAX_ASSET_BYTES as u64 {
+            return Err("Document asset is empty or exceeds the 16 MiB limit".into());
+        }
+
+        let expected_size = metadata.len();
+        let mut bytes = Vec::with_capacity(expected_size as usize);
+        file.read_to_end(&mut bytes)
+            .map_err(|error| format!("Cannot read document asset: {error}"))?;
+        if bytes.len() as u64 != expected_size {
+            return Err("Document asset changed while it was being read".into());
+        }
+
+        Ok(tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|error| format!("Document asset read worker failed: {error}"))?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1709,7 +1809,7 @@ pub struct SavedVisionDescription {
     pub chunk_id: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_attachment_document_asset_vision_description(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -1976,6 +2076,11 @@ pub fn save_attachment_document_asset_vision_description(
         )
         .map_err(|error| format!("Cannot invalidate Vision document summary: {error}"))?;
 
+    // The Vision replacement changed document_chunks and removed the old vector.
+    // Re-open the durable job in the same transaction so the common lease worker
+    // indexes the new canonical chunk before the document can be marked complete.
+    reset_document_embedding_job(&transaction, &document_id, timestamp)?;
+
     transaction
         .commit()
         .map_err(|error| format!("Cannot commit Vision metadata transaction: {error}"))?;
@@ -2020,6 +2125,28 @@ fn map_document_search_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<Docum
     })
 }
 
+const MAX_FTS_QUERY_CHARS: usize = 4_096;
+const MAX_FTS_QUERY_TERMS: usize = 32;
+const MAX_FTS_TERM_CHARS: usize = 128;
+
+fn build_fts_query(query: &str) -> String {
+    let bounded: String = query.chars().take(MAX_FTS_QUERY_CHARS).collect();
+
+    bounded
+        .split_whitespace()
+        .take(MAX_FTS_QUERY_TERMS)
+        .filter_map(|term| {
+            let bounded_term: String = term.chars().take(MAX_FTS_TERM_CHARS).collect();
+            if bounded_term.is_empty() {
+                None
+            } else {
+                Some(format!("\"{}\"", bounded_term.replace('\"', "\"\"")))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 fn search_attachment_documents_with_connection(
     connection: &Connection,
     chat_id: &str,
@@ -2030,17 +2157,19 @@ fn search_attachment_documents_with_connection(
     extractor: &str,
     extractor_version: &str,
     query: &str,
-    query_embedding: &[f32],
+    query_embedding: Option<&[f32]>,
     limit: usize,
 ) -> Result<Vec<DocumentSearchResult>, String> {
     validate_extractor(extractor, extractor_version)?;
-    if query_embedding.len() != NOMIC_EMBEDDING_DIMENSIONS
-        || query_embedding.iter().any(|value| !value.is_finite())
-    {
-        return Err(format!(
-            "Query embedding must contain exactly {} finite values",
-            NOMIC_EMBEDDING_DIMENSIONS
-        ));
+    if let Some(embedding) = query_embedding {
+        if embedding.len() != NOMIC_EMBEDDING_DIMENSIONS
+            || embedding.iter().any(|value| !value.is_finite())
+        {
+            return Err(format!(
+                "Query embedding must contain exactly {} finite values",
+                NOMIC_EMBEDDING_DIMENSIONS
+            ));
+        }
     }
 
     let (scope_cte, scope_values): (&str, Vec<rusqlite::types::Value>) = if let Some(reference_id) =
@@ -2195,22 +2324,13 @@ fn search_attachment_documents_with_connection(
         );
     };
 
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .take(16)
-        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-        .collect();
-    if terms.is_empty() {
+    let fts_query = build_fts_query(query);
+    if fts_query.is_empty() {
         return Ok(Vec::new());
     }
 
-    let fts_query = terms.join(" OR ");
     let limit = limit.clamp(1, 50);
     let candidate_limit = (limit * 4).clamp(20, 200);
-    let query_vector: Vec<u8> = query_embedding
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect();
 
     let lexical_results = {
         let sql = format!(
@@ -2255,10 +2375,17 @@ fn search_attachment_documents_with_connection(
         entry.1 += 1.0 / (60.0 + (index + 1) as f64);
     }
 
-    // sqlite-vec v0.1.9 supports an ID-IN prefilter as part of the vec0 KNN
-    // virtual-table query plan. Keep this predicate inside vec0: an outer WHERE
-    // after KNN would allow unrelated vectors to consume the top-K candidate set.
-    let semantic_results = {
+    // Semantic search is additive. FTS5 remains usable when embeddings have
+    // not been generated yet, or when the local embedding model is unavailable.
+    let semantic_results = if let Some(query_embedding) = query_embedding {
+        let query_vector: Vec<u8> = query_embedding
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+
+        // sqlite-vec v0.1.9 supports an ID-IN prefilter as part of the vec0 KNN
+        // query plan. Keep this predicate inside vec0 so unrelated vectors
+        // cannot consume the top-K candidate set.
         let sql = format!(
             "{scope_cte}
              SELECT c.id, a.reference_id, a.attachment_version_id, a.version_number,
@@ -2295,6 +2422,8 @@ fn search_attachment_documents_with_connection(
             .map_err(|error| format!("Cannot execute scoped semantic search: {error}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("Cannot read scoped semantic search results: {error}"))?
+    } else {
+        Vec::new()
     };
 
     for (index, result) in semantic_results.into_iter().enumerate() {
@@ -2323,7 +2452,7 @@ fn search_attachment_documents_with_connection(
         .collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn search_attachment_documents(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -2334,7 +2463,7 @@ pub fn search_attachment_documents(
     extractor: String,
     extractor_version: String,
     query: String,
-    query_embedding: Vec<f32>,
+    query_embedding: Option<Vec<f32>>,
     limit: Option<usize>,
 ) -> Result<Vec<DocumentSearchResult>, String> {
     validate_extractor(&extractor, &extractor_version)?;
@@ -2342,10 +2471,6 @@ pub fn search_attachment_documents(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    if query.len() > 512 {
-        return Err("Search query exceeds 512 bytes".into());
-    }
-
     let storage = state
         .lock()
         .map_err(|_| "Storage lock is poisoned".to_string())?;
@@ -2360,7 +2485,7 @@ pub fn search_attachment_documents(
         &extractor,
         &extractor_version,
         query,
-        &query_embedding,
+        query_embedding.as_deref(),
         limit.unwrap_or(20),
     )
 }
@@ -2383,11 +2508,298 @@ pub struct DocumentEmbeddingInput {
     pub vector: Vec<f32>,
 }
 
-#[tauri::command]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeginDocumentEmbeddingIndexResult {
+    pub document_id: String,
+    pub status: String,
+    pub claim_token: Option<String>,
+}
+
+fn validate_embedding_access(
+    connection: &Connection,
+    document_id: &str,
+    embedding_token: Option<&str>,
+) -> Result<String, String> {
+    let state: Option<(String, Option<String>, Option<String>)> = connection
+        .query_row(
+            "SELECT d.status, j.status, j.processing_token
+         FROM extracted_documents d
+         LEFT JOIN document_embedding_jobs j
+           ON j.document_id = d.id AND j.model_name = ?2
+         WHERE d.id = ?1",
+            params![document_id, NOMIC_EMBEDDING_MODEL],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| format!("Cannot validate embedding job: {error}"))?;
+
+    let Some((extraction_status, job_status, owner)) = state else {
+        return Err("Embedding document does not exist".into());
+    };
+    if extraction_status != "completed" {
+        return Err("Document extraction is not complete".into());
+    }
+
+    match (job_status.as_deref(), owner.as_deref(), embedding_token) {
+        (Some("completed"), None, None) => Ok("completed".into()),
+        (Some("processing"), Some(owner), Some(token)) if owner == token => Ok("processing".into()),
+        (Some("completed"), _, Some(_)) => Err("Embedding job is already complete".into()),
+        (Some("processing"), _, _) => Err("Embedding job is owned by another worker".into()),
+        (Some(_), _, _) => Err("Embedding processing claim is no longer active".into()),
+        (None, _, _) => Err("Embedding job has not been initialized".into()),
+    }
+}
+
+fn reset_document_embedding_job(
+    connection: &Connection,
+    document_id: &str,
+    timestamp: i64,
+) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT INTO document_embedding_jobs (
+                document_id, model_name, status, created_at, updated_at,
+                completed_at, error_code, error_message, processing_token
+             ) VALUES (?1, ?2, 'pending', ?3, ?3, NULL, NULL, NULL, NULL)
+             ON CONFLICT(document_id, model_name) DO UPDATE SET
+                status = 'pending', processing_token = NULL,
+                updated_at = excluded.updated_at, completed_at = NULL,
+                error_code = NULL, error_message = NULL",
+            params![document_id, NOMIC_EMBEDDING_MODEL, timestamp],
+        )
+        .map_err(|error| {
+            format!("Cannot reopen embedding job after document chunks changed: {error}")
+        })?;
+    Ok(())
+}
+
+fn reopen_completed_embedding_job_if_incomplete(
+    connection: &Connection,
+    document_id: &str,
+    timestamp: i64,
+) -> Result<(), String> {
+    let has_missing_vectors: bool = connection
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM document_chunks c
+                LEFT JOIN embeddings e
+                  ON e.chunk_id = c.id AND e.model_name = ?2
+                LEFT JOIN document_vectors_nomic v
+                  ON v.chunk_id = c.id
+                WHERE c.document_id = ?1
+                  AND (
+                    e.chunk_id IS NULL
+                    OR e.dimensions <> ?3
+                    OR v.chunk_id IS NULL
+                  )
+             )",
+            params![
+                document_id,
+                NOMIC_EMBEDDING_MODEL,
+                NOMIC_EMBEDDING_DIMENSIONS as i64
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Cannot verify completed embedding coverage: {error}"))?;
+
+    if has_missing_vectors {
+        connection
+            .execute(
+                "UPDATE document_embedding_jobs
+                 SET status = 'pending', processing_token = NULL,
+                     updated_at = ?1, completed_at = NULL,
+                     error_code = NULL, error_message = NULL
+                 WHERE document_id = ?2 AND model_name = ?3 AND status = 'completed'",
+                params![timestamp, document_id, NOMIC_EMBEDDING_MODEL],
+            )
+            .map_err(|error| {
+                format!("Cannot reopen incomplete completed embedding job: {error}")
+            })?;
+    }
+    Ok(())
+}
+
+fn claim_document_embedding(
+    connection: &Connection,
+    document_id: &str,
+    token: &str,
+    timestamp: i64,
+) -> Result<bool, String> {
+    let extraction_ready: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM extracted_documents WHERE id = ?1 AND status = 'completed')",
+        [document_id], |row| row.get(0),
+    ).map_err(|error| format!("Cannot verify extraction readiness: {error}"))?;
+    if !extraction_ready {
+        return Err("Document extraction must complete before embedding indexing".into());
+    }
+
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO document_embedding_jobs (
+            document_id, model_name, status, created_at, updated_at
+         ) VALUES (?1, ?2, 'pending', ?3, ?3)",
+            params![document_id, NOMIC_EMBEDDING_MODEL, timestamp],
+        )
+        .map_err(|error| format!("Cannot create embedding job: {error}"))?;
+
+    reopen_completed_embedding_job_if_incomplete(connection, document_id, timestamp)?;
+
+    let cutoff = timestamp.saturating_sub(PROCESSING_LEASE_MS);
+    connection
+        .execute(
+            "UPDATE document_embedding_jobs
+         SET status = 'processing', processing_token = ?1, updated_at = ?2,
+             error_code = NULL, error_message = NULL
+         WHERE document_id = ?3 AND model_name = ?4
+           AND status <> 'completed'
+           AND (status <> 'processing' OR processing_token IS NULL OR updated_at <= ?5)",
+            params![token, timestamp, document_id, NOMIC_EMBEDDING_MODEL, cutoff],
+        )
+        .map(|changed| changed == 1)
+        .map_err(|error| format!("Cannot claim document embedding job: {error}"))
+}
+
+fn renew_document_embedding_claim_in_connection(
+    connection: &Connection,
+    document_id: &str,
+    token: &str,
+    timestamp: i64,
+) -> Result<bool, String> {
+    connection
+        .execute(
+            "UPDATE document_embedding_jobs SET updated_at = ?1
+         WHERE document_id = ?2 AND model_name = ?3
+           AND status = 'processing' AND processing_token = ?4",
+            params![timestamp, document_id, NOMIC_EMBEDDING_MODEL, token],
+        )
+        .map(|changed| changed == 1)
+        .map_err(|error| format!("Cannot renew embedding job claim: {error}"))
+}
+
+#[tauri::command(async)]
+pub fn begin_document_embedding_index(
+    state: State<'_, Mutex<Storage>>,
+    chat_id: String,
+    reference_id: String,
+    attachment_version_id: String,
+    version_number: i64,
+    extractor: String,
+    extractor_version: String,
+) -> Result<BeginDocumentEmbeddingIndexResult, String> {
+    validate_extractor(&extractor, &extractor_version)?;
+    let storage = state
+        .lock()
+        .map_err(|_| "Storage lock is poisoned".to_string())?;
+    let (sha256, _) = resolve_blob(
+        &storage,
+        &chat_id,
+        &reference_id,
+        &attachment_version_id,
+        version_number,
+    )?;
+    let extracted = query_status(&storage, &sha256, &extractor, &extractor_version)?;
+    if extracted.status.as_deref() != Some("completed") {
+        return Err("Document extraction must complete before embedding indexing".into());
+    }
+    let document_id = extracted
+        .document_id
+        .ok_or_else(|| "Extracted document ID is missing".to_string())?;
+    let token = Uuid::new_v4().to_string();
+    let timestamp = now_timestamp()?;
+    let claimed = claim_document_embedding(&storage.connection, &document_id, &token, timestamp)?;
+    let status: String = storage
+        .connection
+        .query_row(
+            "SELECT status FROM document_embedding_jobs
+         WHERE document_id = ?1 AND model_name = ?2",
+            params![document_id, NOMIC_EMBEDDING_MODEL],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Cannot read embedding job after claim: {error}"))?;
+    Ok(BeginDocumentEmbeddingIndexResult {
+        document_id,
+        status,
+        claim_token: claimed.then_some(token),
+    })
+}
+
+#[tauri::command(async)]
+pub fn renew_document_embedding_claim(
+    state: State<'_, Mutex<Storage>>,
+    document_id: String,
+    embedding_token: String,
+) -> Result<bool, String> {
+    if document_id.is_empty()
+        || document_id.len() > 128
+        || embedding_token.is_empty()
+        || embedding_token.len() > 128
+    {
+        return Err("Invalid document embedding claim".into());
+    }
+    let storage = state
+        .lock()
+        .map_err(|_| "Storage lock is poisoned".to_string())?;
+    renew_document_embedding_claim_in_connection(
+        &storage.connection,
+        &document_id,
+        &embedding_token,
+        now_timestamp()?,
+    )
+}
+
+#[tauri::command(async)]
+pub fn mark_document_embedding_failed(
+    state: State<'_, Mutex<Storage>>,
+    document_id: String,
+    embedding_token: String,
+    error_code: String,
+    error_message: String,
+) -> Result<(), String> {
+    if document_id.is_empty()
+        || document_id.len() > 128
+        || embedding_token.is_empty()
+        || embedding_token.len() > 128
+    {
+        return Err("Invalid document embedding claim".into());
+    }
+    if error_code.is_empty() || error_code.len() > 64 {
+        return Err("Invalid embedding error code".into());
+    }
+    let message: String = error_message.chars().take(2_000).collect();
+    let storage = state
+        .lock()
+        .map_err(|_| "Storage lock is poisoned".to_string())?;
+    let changed = storage
+        .connection
+        .execute(
+            "UPDATE document_embedding_jobs
+         SET status = 'failed', processing_token = NULL, error_code = ?1,
+             error_message = ?2, updated_at = ?3
+         WHERE document_id = ?4 AND model_name = ?5
+           AND status = 'processing' AND processing_token = ?6",
+            params![
+                error_code,
+                message,
+                now_timestamp()?,
+                document_id,
+                NOMIC_EMBEDDING_MODEL,
+                embedding_token
+            ],
+        )
+        .map_err(|error| format!("Cannot save embedding failure: {error}"))?;
+    if changed != 1 {
+        return Err("Document embedding claim is no longer active".into());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
 pub fn get_document_embedding_batch(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
-    processing_token: Option<String>,
+    embedding_token: String,
     limit: Option<usize>,
 ) -> Result<Vec<DocumentEmbeddingChunk>, String> {
     if document_id.is_empty() || document_id.len() > 128 {
@@ -2399,11 +2811,7 @@ pub fn get_document_embedding_batch(
         .lock()
         .map_err(|_| "Storage lock is poisoned".to_string())?;
 
-    validate_document_access(
-        &storage.connection,
-        &document_id,
-        processing_token.as_deref(),
-    )?;
+    validate_embedding_access(&storage.connection, &document_id, Some(&embedding_token))?;
 
     let mut statement = storage
         .connection
@@ -2437,11 +2845,11 @@ pub fn get_document_embedding_batch(
         .map_err(|error| format!("Cannot collect embedding batch: {error}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_document_embedding_batch(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
-    processing_token: Option<String>,
+    embedding_token: String,
     embeddings: Vec<DocumentEmbeddingInput>,
 ) -> Result<usize, String> {
     if document_id.is_empty() || document_id.len() > 128 {
@@ -2484,7 +2892,7 @@ pub fn save_document_embedding_batch(
         .transaction()
         .map_err(|error| format!("Cannot begin embedding transaction: {error}"))?;
 
-    validate_document_access(&transaction, &document_id, processing_token.as_deref())?;
+    validate_embedding_access(&transaction, &document_id, Some(&embedding_token))?;
 
     let document_exists: bool = transaction
         .query_row(
@@ -2556,14 +2964,18 @@ pub fn save_document_embedding_batch(
     Ok(embeddings.len())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn finalize_document_embedding_index(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
-    processing_token: Option<String>,
+    embedding_token: String,
 ) -> Result<(), String> {
-    if document_id.is_empty() || document_id.len() > 128 {
-        return Err("Invalid document ID".into());
+    if document_id.is_empty()
+        || document_id.len() > 128
+        || embedding_token.is_empty()
+        || embedding_token.len() > 128
+    {
+        return Err("Invalid document embedding claim".into());
     }
 
     let mut storage = state
@@ -2576,14 +2988,21 @@ pub fn finalize_document_embedding_index(
         .transaction()
         .map_err(|error| format!("Cannot begin embedding finalization: {error}"))?;
 
-    let document_status =
-        validate_document_access(&transaction, &document_id, processing_token.as_deref())?;
-    if document_status == "completed" {
+    let job_status: Option<String> = transaction
+        .query_row(
+            "SELECT status FROM document_embedding_jobs WHERE document_id = ?1 AND model_name = ?2",
+            params![document_id, NOMIC_EMBEDDING_MODEL],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Cannot inspect embedding job status: {error}"))?;
+    if job_status.as_deref() == Some("completed") {
         transaction
             .commit()
-            .map_err(|error| format!("Cannot finish idempotent document finalization: {error}"))?;
+            .map_err(|error| format!("Cannot finish idempotent embedding finalization: {error}"))?;
         return Ok(());
     }
+    validate_embedding_access(&transaction, &document_id, Some(&embedding_token))?;
 
     let counts: (i64, i64, i64) = transaction
         .query_row(
@@ -2612,22 +3031,23 @@ pub fn finalize_document_embedding_index(
 
     let changed = transaction
         .execute(
-            "UPDATE extracted_documents
-         SET status = 'completed',
-             processing_token = NULL,
-             updated_at = ?1,
-             processed_at = ?1,
-             error_code = NULL,
-             error_message = NULL
-         WHERE id = ?2
-           AND status = 'processing'
-           AND processing_token = ?3",
-            params![timestamp, document_id, processing_token],
+            "UPDATE document_embedding_jobs
+         SET status = 'completed', processing_token = NULL,
+             updated_at = ?1, completed_at = ?1,
+             error_code = NULL, error_message = NULL
+         WHERE document_id = ?2 AND model_name = ?3
+           AND status = 'processing' AND processing_token = ?4",
+            params![
+                timestamp,
+                document_id,
+                NOMIC_EMBEDDING_MODEL,
+                embedding_token
+            ],
         )
         .map_err(|error| format!("Cannot finalize document processing: {error}"))?;
 
     if changed != 1 {
-        return Err("Cannot finalize an unknown document".into());
+        return Err("Cannot finalize an unknown or unowned embedding job".into());
     }
 
     transaction
@@ -2701,7 +3121,7 @@ pub struct DocumentSummaryRecord {
     pub updated_at: i64,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_document_summary_chunk_batch(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
@@ -2765,7 +3185,7 @@ pub fn get_document_summary_chunk_batch(
         .map_err(|error| format!("Cannot collect summary chunks: {error}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_document_summary_stage(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
@@ -2790,7 +3210,7 @@ pub fn clear_document_summary_stage(
     Ok(changed)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_document_summary_parts(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
@@ -2878,7 +3298,7 @@ pub fn save_document_summary_parts(
     Ok(parts.len())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_document_summary_parts(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
@@ -2932,7 +3352,7 @@ pub fn get_document_summary_parts(
         .map_err(|error| format!("Cannot collect summary parts: {error}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn finalize_document_summary(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
@@ -3010,7 +3430,7 @@ pub fn finalize_document_summary(
         .map_err(|error| format!("Cannot commit final document summary: {error}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_document_summary(
     state: State<'_, Mutex<Storage>>,
     document_id: String,
@@ -3050,8 +3470,9 @@ pub fn get_document_summary(
 #[cfg(test)]
 mod processing_claim_tests {
     use super::{
-        PROCESSING_LEASE_MS, claim_document_processing, now_timestamp,
+        PROCESSING_LEASE_MS, claim_document_embedding, claim_document_processing, now_timestamp,
         recover_interrupted_document_processing, renew_document_claim, validate_document_access,
+        validate_embedding_access,
     };
     use rusqlite::Connection;
     use std::{
@@ -3065,7 +3486,19 @@ mod processing_claim_tests {
         let connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE extracted_documents (
+                "CREATE TABLE document_embedding_jobs (
+                    document_id TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    processing_token TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    completed_at INTEGER,
+                    error_code TEXT,
+                    error_message TEXT,
+                    PRIMARY KEY(document_id, model_name)
+                );
+                CREATE TABLE extracted_documents (
                     id TEXT PRIMARY KEY,
                     blob_sha256 TEXT NOT NULL,
                     extractor TEXT NOT NULL,
@@ -3077,8 +3510,19 @@ mod processing_claim_tests {
                     processing_token TEXT,
                     error_code TEXT,
                     error_message TEXT,
+                    detected_format TEXT,
+                    metadata_json TEXT,
+                    processed_at INTEGER,
                     UNIQUE(blob_sha256, extractor, extractor_version)
-                );",
+                );
+                CREATE TABLE document_chunks (id TEXT PRIMARY KEY, document_id TEXT NOT NULL);
+                CREATE TABLE embeddings (
+                    chunk_id TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL DEFAULT 768,
+                    PRIMARY KEY(chunk_id, model_name)
+                );
+                CREATE TABLE document_vectors_nomic (chunk_id TEXT PRIMARY KEY);",
             )
             .unwrap();
         connection
@@ -3096,6 +3540,95 @@ mod processing_claim_tests {
             timestamp,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn completed_embedding_job_with_missing_chunk_vectors_is_reopened_and_claimed() {
+        let connection = connection();
+        connection
+            .execute(
+                "INSERT INTO extracted_documents (
+                    id, blob_sha256, extractor, extractor_version, status,
+                    created_at, updated_at, source_size
+                 ) VALUES ('doc-1', 'hash', 'test', 'v1', 'completed', 1, 1, 1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO document_embedding_jobs (
+                    document_id, model_name, status, processing_token,
+                    created_at, updated_at, completed_at
+                 ) VALUES ('doc-1', ?1, 'completed', NULL, 1, 2, 2)",
+                [super::NOMIC_EMBEDDING_MODEL],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO document_chunks (id, document_id) VALUES ('new-vision-chunk', 'doc-1')",
+                [],
+            )
+            .unwrap();
+
+        let claimed = claim_document_embedding(&connection, "doc-1", "new-owner", 3).unwrap();
+        assert!(
+            claimed,
+            "the missing Vision vector must reopen the completed job"
+        );
+
+        let (status, owner, completed_at): (String, Option<String>, Option<i64>) = connection
+            .query_row(
+                "SELECT status, processing_token, completed_at
+                 FROM document_embedding_jobs WHERE document_id = 'doc-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "processing");
+        assert_eq!(owner.as_deref(), Some("new-owner"));
+        assert_eq!(completed_at, None);
+    }
+
+    #[test]
+    fn completed_embedding_job_with_missing_vector_index_row_is_reopened_and_claimed() {
+        let connection = connection();
+        connection
+            .execute(
+                "INSERT INTO extracted_documents (
+                    id, blob_sha256, extractor, extractor_version, status,
+                    created_at, updated_at, source_size
+                 ) VALUES ('doc-vec', 'hash-vec', 'test', 'v1', 'completed', 1, 1, 1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO document_embedding_jobs (
+                    document_id, model_name, status, processing_token,
+                    created_at, updated_at, completed_at
+                 ) VALUES ('doc-vec', ?1, 'completed', NULL, 1, 2, 2)",
+                [super::NOMIC_EMBEDDING_MODEL],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO document_chunks (id, document_id) VALUES ('chunk-vec', 'doc-vec')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO embeddings (chunk_id, model_name, dimensions) VALUES ('chunk-vec', ?1, 768)",
+                [super::NOMIC_EMBEDDING_MODEL],
+            )
+            .unwrap();
+
+        // Canonical embedding exists, but the sqlite-vec row is missing.
+        let claimed = claim_document_embedding(&connection, "doc-vec", "vec-owner", 3).unwrap();
+        assert!(
+            claimed,
+            "the missing sqlite-vec row must reopen the completed job"
+        );
     }
 
     #[test]
@@ -3291,6 +3824,79 @@ mod processing_claim_tests {
         assert_eq!(stale_status, "pending");
         assert!(stale_token.is_none());
         assert!(validate_document_access(&connection, "doc-stale", Some("stale-owner")).is_err());
+    }
+
+    #[test]
+    fn embedding_job_has_an_independent_single_owner_lease() {
+        let connection = connection();
+        connection.execute(
+            "INSERT INTO extracted_documents (
+                id, blob_sha256, extractor, extractor_version, status,
+                created_at, updated_at, source_size, detected_format, metadata_json, processed_at
+             ) VALUES ('doc-embedding', 'aabbcc', 'sonne-unified', 'v1', 'completed', 1, 1, 42, 'pdf', '{}', 1)",
+            [],
+        ).unwrap();
+
+        assert!(
+            claim_document_embedding(&connection, "doc-embedding", "embedding-owner-1", 1_000)
+                .unwrap()
+        );
+        assert!(
+            !claim_document_embedding(&connection, "doc-embedding", "embedding-owner-2", 1_001)
+                .unwrap()
+        );
+        assert_eq!(
+            validate_embedding_access(&connection, "doc-embedding", Some("embedding-owner-1"))
+                .unwrap(),
+            "processing"
+        );
+        assert!(
+            validate_embedding_access(&connection, "doc-embedding", Some("embedding-owner-2"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn expired_embedding_job_lease_can_be_reclaimed_without_changing_extraction() {
+        let connection = connection();
+        connection.execute(
+            "INSERT INTO extracted_documents (
+                id, blob_sha256, extractor, extractor_version, status,
+                created_at, updated_at, source_size, detected_format, metadata_json, processed_at
+             ) VALUES ('doc-embedding', 'aabbcc', 'sonne-unified', 'v1', 'completed', 1, 1, 42, 'pdf', '{}', 1)",
+            [],
+        ).unwrap();
+
+        assert!(
+            claim_document_embedding(&connection, "doc-embedding", "embedding-owner-1", 1_000)
+                .unwrap()
+        );
+        assert!(
+            claim_document_embedding(
+                &connection,
+                "doc-embedding",
+                "embedding-owner-2",
+                1_000 + PROCESSING_LEASE_MS + 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            validate_embedding_access(&connection, "doc-embedding", Some("embedding-owner-1"))
+                .is_err()
+        );
+        assert_eq!(
+            validate_embedding_access(&connection, "doc-embedding", Some("embedding-owner-2"))
+                .unwrap(),
+            "processing"
+        );
+        let extraction_status: String = connection
+            .query_row(
+                "SELECT status FROM extracted_documents WHERE id = 'doc-embedding'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(extraction_status, "completed");
     }
 
     #[test]
@@ -3993,10 +4599,31 @@ mod attachment_search_scope_tests {
             "sonne-unified",
             "scope-test-v1",
             "needle",
-            &vector,
+            Some(&vector),
             10,
         )
         .expect("scoped hybrid search must succeed");
+
+        let lexical_only_results = search_attachment_documents_with_connection(
+            connection,
+            "chat-a",
+            Some("message-current"),
+            None,
+            None,
+            None,
+            "sonne-unified",
+            "scope-test-v1",
+            "needle",
+            None,
+            10,
+        )
+        .expect("scoped FTS5 search must work without query embeddings");
+        assert!(!lexical_only_results.is_empty());
+        assert!(lexical_only_results.iter().all(|result| {
+            result.reference_id == "reference-current"
+                && result.attachment_version_id == "version-current"
+                && result.document_id == "document-current"
+        }));
 
         assert!(
             !results.is_empty(),
@@ -4059,7 +4686,7 @@ mod attachment_search_scope_tests {
             "sonne-unified",
             "scope-test-v1",
             "needle",
-            &vector,
+            Some(&vector),
             10,
         )
         .expect("an explicitly resolved historical message must be searchable");
@@ -4080,7 +4707,7 @@ mod attachment_search_scope_tests {
             "sonne-unified",
             "scope-test-v1",
             "needle",
-            &vector,
+            Some(&vector),
             10,
         );
         assert!(
@@ -4124,7 +4751,7 @@ mod attachment_search_scope_tests {
             "sonne-unified",
             "scope-test-v1",
             "needle",
-            &vector,
+            Some(&vector),
             10,
         );
 
@@ -4132,5 +4759,28 @@ mod attachment_search_scope_tests {
             result.is_err(),
             "a reference must never be searched through a different version ID"
         );
+    }
+}
+
+#[cfg(test)]
+mod bounded_fts_query_tests {
+    use super::build_fts_query;
+
+    #[test]
+    fn long_ukrainian_query_is_bounded_without_rejecting_utf8_bytes() {
+        let query = "перевірка довгого українського запиту ".repeat(400);
+        let fts = build_fts_query(&query);
+
+        assert!(!fts.is_empty());
+        assert!(fts.split(" OR ").count() <= 32);
+        assert!(fts.len() <= 32 * (128 * 4 + 2) + 31 * 4);
+    }
+
+    #[test]
+    fn one_unbroken_term_is_bounded_safely() {
+        let query = "я".repeat(10_000);
+        let fts = build_fts_query(&query);
+
+        assert_eq!(fts, format!("\"{}\"", "я".repeat(128)));
     }
 }

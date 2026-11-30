@@ -8,7 +8,10 @@ use std::{
 
 use rusqlite::params;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{
+    AppHandle, Emitter, Manager,
+    ipc::{InvokeBody, Request},
+};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
@@ -16,6 +19,18 @@ use super::{
     AttachmentReferenceRecord, MAX_FILE_SIZE_BYTES, MAX_IMPORT_BATCH_SIZE_BYTES, MAX_IMPORT_FILES,
     Storage,
 };
+
+// Preserve the old import serialization invariant (stable attachment positions and bounded
+// hashing/I/O), without monopolizing the application's shared Storage mutex.
+static IMPORT_GATE: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
+pub(super) async fn with_import_gate<T, F>(operation: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    let _import_guard = IMPORT_GATE.lock().await;
+    operation()
+}
 
 fn now_timestamp() -> Result<i64, String> {
     let duration = SystemTime::now()
@@ -473,28 +488,62 @@ impl Storage {
 }
 
 #[tauri::command]
-pub fn import_clipboard_image(
+pub async fn import_clipboard_image(
     state: tauri::State<'_, Mutex<Storage>>,
-    chat_id: String,
-    mime_type: String,
-    data: Vec<u8>,
+    request: Request<'_>,
 ) -> Result<Vec<AttachmentReferenceRecord>, String> {
-    let mut storage = state
-        .lock()
-        .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+    let header_value = |name: &'static str| -> Result<String, String> {
+        let value = request
+            .headers()
+            .get(name)
+            .ok_or_else(|| format!("Missing required IPC header: {name}"))?;
+        let value = value
+            .to_str()
+            .map_err(|_| format!("IPC header {name} is not valid text"))?
+            .trim();
+        if value.is_empty() || value.len() > 256 {
+            return Err(format!("IPC header {name} is empty or too long"));
+        }
+        Ok(value.to_owned())
+    };
 
-    storage.import_clipboard_image(&chat_id, &mime_type, data)
+    let chat_id = header_value("x-sonne-chat-id")?;
+    let mime_type = header_value("x-sonne-mime-type")?;
+    let data = match request.body() {
+        InvokeBody::Raw(bytes) => bytes.to_vec(),
+        _ => return Err("Clipboard image upload requires a raw binary request body".into()),
+    };
+
+    drop(request);
+
+    let worker = {
+        let storage = state
+            .lock()
+            .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+        storage.open_worker()?
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _import_guard = IMPORT_GATE.blocking_lock();
+        let mut worker = worker;
+        worker.import_clipboard_image(&chat_id, &mime_type, data)
+    })
+    .await
+    .map_err(|error| format!("Clipboard import worker failed: {error}"))?
 }
 
 fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) {
     tauri::async_runtime::spawn_blocking(move || {
         let result = (|| -> Result<Vec<AttachmentReferenceRecord>, String> {
+            let _import_guard = IMPORT_GATE.blocking_lock();
             let state = app.state::<Mutex<Storage>>();
-            let mut storage = state
+            let storage = state
                 .lock()
                 .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+            let mut worker = storage.open_worker()?;
+            drop(storage);
 
-            storage.import_selected_paths(&chat_id, paths)
+            worker.import_selected_paths(&chat_id, paths)
         })();
 
         match result {

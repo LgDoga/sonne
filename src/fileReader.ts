@@ -3,7 +3,7 @@ import { OfficeParser } from "officeparser";
 import { createWorker } from "tesseract.js";
 
 import {
-  createEmbeddings,
+  createBackgroundEmbeddings,
   createVisionDescription,
   OLLAMA_HOST,
   VISION_CONFIG,
@@ -191,7 +191,7 @@ export interface StoredAttachmentInput {
 
 export const EXTRACTOR_ID = "sonne-unified";
 export const EXTRACTOR_VERSION = "officeparser-8.9.0_tesseract-7.0.0_assets-v4-on-demand-vision";
-const STORED_READ_CHUNK_SIZE = 256 * 1024;
+const STORED_READ_CHUNK_SIZE = 4 * 1024 * 1024;
 const INDEX_CHUNK_TARGET_TOKENS = 800;
 const INDEX_CHUNK_OVERLAP_TOKENS = 120;
 const INDEX_CHARS_PER_ESTIMATED_TOKEN = 3;
@@ -261,7 +261,7 @@ export async function loadStoredAttachment(
       attachment.originalSize - offset,
     );
 
-    const bytes = await invoke<number[]>("read_attachment_chunk", {
+    const bytes = await invoke<ArrayBuffer>("read_attachment_chunk", {
       chatId: attachment.chatId,
       referenceId: attachment.id,
       attachmentVersionId: attachment.attachmentVersionId,
@@ -270,21 +270,15 @@ export async function loadStoredAttachment(
       length,
     });
 
-    if (!bytes.length || bytes.length > length) {
+    if (!(bytes instanceof ArrayBuffer) || bytes.byteLength === 0 || bytes.byteLength > length) {
       throw new Error(
         `Не вдалося прочитати вкладення "${attachment.fileName}" повністю.`,
       );
     }
 
-    const chunk = Uint8Array.from(bytes);
-    chunks.push(
-      chunk.buffer.slice(
-        chunk.byteOffset,
-        chunk.byteOffset + chunk.byteLength,
-      ) as ArrayBuffer,
-    );
-
-    offset += bytes.length;
+    // The IPC result is already an ArrayBuffer; keep it without a byte-by-byte JSON conversion.
+    chunks.push(bytes);
+    offset += bytes.byteLength;
   }
 
   if (offset !== attachment.originalSize) {
@@ -1121,13 +1115,219 @@ export function processStoredAttachment(
   const existing = inFlightAttachmentProcessing.get(key);
   if (existing) return existing;
 
-  const operation = processStoredAttachmentOnce(attachment).finally(() => {
+  const operation = processStoredAttachmentOnce(attachment).then((result) => {
+    if (result.status === "completed" && result.documentId) {
+      void processStoredAttachmentEmbeddings(attachment).then(() => {
+        attachment.onProgress?.("");
+      }).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        attachment.onProgress?.(`Текст і повнотекстовий пошук доступні; семантичний індекс відкладено: ${message}`);
+        console.warn(`[Sonne] Фонове embedding-індексування ${attachment.fileName} не завершилося:`, error);
+      });
+    }
+    return result;
+  }).finally(() => {
     if (inFlightAttachmentProcessing.get(key) === operation) {
       inFlightAttachmentProcessing.delete(key);
     }
   });
   inFlightAttachmentProcessing.set(key, operation);
   return operation;
+}
+
+
+const inFlightAttachmentEmbedding = new Map<string, Promise<void>>();
+
+function attachmentEmbeddingKey(attachment: StoredAttachmentInput): string {
+  return storedAttachmentProcessingKey(attachment);
+}
+
+async function processStoredAttachmentEmbeddingsOnce(
+  attachment: StoredAttachmentInput,
+): Promise<void> {
+  if (isArchiveName(attachment.fileName)) return;
+
+  const statusArgs = {
+    chatId: attachment.chatId,
+    referenceId: attachment.id,
+    attachmentVersionId: attachment.attachmentVersionId,
+    versionNumber: attachment.versionNumber,
+    extractor: EXTRACTOR_ID,
+    extractorVersion: EXTRACTOR_VERSION,
+  };
+  const extracted = await invoke<{
+    documentId: string | null;
+    status: string | null;
+    embeddingStatus: string | null;
+  }>("get_attachment_processing_status", statusArgs);
+
+  if (extracted.status !== "completed" || !extracted.documentId) return;
+  const documentId = extracted.documentId;
+  attachment.onProgress?.("Підготовка фонового семантичного індексу…");
+
+  let started: {
+    documentId: string;
+    status: string;
+    claimToken: string | null;
+  } | null = null;
+
+  // A previous app instance may have crashed while holding the embedding
+  // lease. Wait for that lease to expire (or for its owner to finish) rather
+  // than immediately turning a recoverable job into a visible failure.
+  for (let attempt = 0; attempt <= 135; attempt += 1) {
+    started = await invoke<{
+      documentId: string;
+      status: string;
+      claimToken: string | null;
+    }>("begin_document_embedding_index", statusArgs);
+    if (started.documentId !== documentId) {
+      throw new Error("ID документа змінився під час отримання embedding lease.");
+    }
+    if (started.status === "completed") return;
+    if (started.claimToken) break;
+    if (started.status !== "processing") {
+      throw new Error(`Не вдалося отримати embedding lease (стан: ${started.status}).`);
+    }
+
+    attachment.onProgress?.("Очікування завершення або відновлення іншого embedding-процесу…");
+    const latest = await invoke<{
+      status: string | null;
+      embeddingStatus: string | null;
+    }>("get_attachment_processing_status", statusArgs);
+    if (latest.status === "completed" && latest.embeddingStatus === "completed") return;
+    if (attempt < 135) await new Promise((resolve) => setTimeout(resolve, 1_000));
+  }
+
+  if (!started?.claimToken) {
+    throw new Error("Не вдалося отримати embedding lease після очікування власника або завершення його lease.");
+  }
+
+  const embeddingDocumentId = started.documentId;
+  const embeddingToken = started.claimToken;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let heartbeatInFlight = false;
+  let claimLost = false;
+
+  const renew = async (): Promise<void> => {
+    if (claimLost) throw new Error("Embedding lease втрачено; повторіть індексацію.");
+    const result = await invoke<boolean>("renew_document_embedding_claim", {
+      documentId: embeddingDocumentId,
+      embeddingToken,
+    });
+    if (!result) {
+      claimLost = true;
+      throw new Error("Embedding lease більше не належить цьому процесу.");
+    }
+  };
+
+  heartbeat = setInterval(() => {
+    if (heartbeatInFlight || claimLost) return;
+    heartbeatInFlight = true;
+    void invoke<boolean>("renew_document_embedding_claim", { documentId: embeddingDocumentId, embeddingToken })
+      .then((renewed) => { if (!renewed) claimLost = true; })
+      .catch((error: unknown) => console.warn("Не вдалося оновити embedding lease:", error))
+      .finally(() => { heartbeatInFlight = false; });
+  }, 30_000);
+
+  try {
+    let completedBatches = 0;
+    while (true) {
+      await renew();
+      const batch = await invoke<Array<{ chunkId: string; content: string }>>(
+        "get_document_embedding_batch",
+        { documentId: embeddingDocumentId, embeddingToken, limit: 16 },
+      );
+      if (batch.length === 0) break;
+
+      // The worker submits only one small batch per FIFO lease. If any
+      // interactive Ollama work is active/queued, it yields without queueing
+      // another background request and checks again after a short pause.
+      const vectors = await createBackgroundEmbeddings(
+        OLLAMA_HOST,
+        batch.map((chunk) => chunk.content),
+      );
+      if (vectors === null) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
+      if (
+        vectors.length !== batch.length ||
+        vectors.some((vector) => vector.length !== 768 || vector.some((value) => !Number.isFinite(value)))
+      ) {
+        throw new Error("Embedding-модель повернула некоректний векторний batch.");
+      }
+
+      await renew();
+      await invoke("save_document_embedding_batch", {
+        documentId: embeddingDocumentId,
+        embeddingToken,
+        embeddings: batch.map((chunk, index) => ({ chunkId: chunk.chunkId, vector: vectors[index] })),
+      });
+      completedBatches += 1;
+      attachment.onProgress?.(`Фоновий семантичний індекс: збережено batch ${completedBatches}.`);
+      // Give pending UI events a chance to enqueue interactive work before the
+      // next background batch attempts to acquire the FIFO lease.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+
+    await renew();
+    await invoke("finalize_document_embedding_index", { documentId: embeddingDocumentId, embeddingToken });
+    attachment.onProgress?.("Семантичний індекс успішно завершено.");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!claimLost) {
+      try {
+        await invoke("mark_document_embedding_failed", {
+          documentId: embeddingDocumentId,
+          embeddingToken,
+          errorCode: "embedding_failed",
+          errorMessage: message,
+        });
+      } catch {
+        // Preserve the original error and let startup lease recovery handle it.
+      }
+    }
+    throw error;
+  } finally {
+    if (heartbeat !== null) clearInterval(heartbeat);
+  }
+}
+
+function processStoredAttachmentEmbeddings(
+  attachment: StoredAttachmentInput,
+): Promise<void> {
+  const key = attachmentEmbeddingKey(attachment);
+  const existing = inFlightAttachmentEmbedding.get(key);
+  if (existing) return existing;
+  const operation = processStoredAttachmentEmbeddingsOnce(attachment).finally(() => {
+    if (inFlightAttachmentEmbedding.get(key) === operation) {
+      inFlightAttachmentEmbedding.delete(key);
+    }
+  });
+  inFlightAttachmentEmbedding.set(key, operation);
+  return operation;
+}
+
+/**
+ * Retry semantic indexing from persisted chunks without re-running extraction.
+ * Vision may append/replace asset chunks while the initial background worker is
+ * active. Wait for that worker to settle (its lease is invalidated transactionally
+ * when the asset chunk changes), then claim a fresh job over the current chunks.
+ */
+export async function retryStoredAttachmentEmbeddings(
+  attachment: StoredAttachmentInput,
+): Promise<void> {
+  const key = attachmentEmbeddingKey(attachment);
+  const existing = inFlightAttachmentEmbedding.get(key);
+  if (existing) {
+    try {
+      await existing;
+    } catch {
+      // A prior claim can be intentionally invalidated by a newly persisted Vision chunk.
+      // The next call below re-reads durable job state and acquires a fresh lease.
+    }
+  }
+  await processStoredAttachmentEmbeddings(attachment);
 }
 
 async function processStoredAttachmentOnce(
@@ -1151,7 +1351,6 @@ async function processStoredAttachmentOnce(
 
   let documentId: string | null = null;
   let processingToken: string | null = null;
-  let stage: "extraction" | "embedding" = "extraction";
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let heartbeatInFlight = false;
   let claimLost = false;
@@ -1339,60 +1538,7 @@ async function processStoredAttachmentOnce(
       throw new Error("Не вдалося отримати ID документа.");
     }
 
-    const claimArgs = processingToken ? { processingToken } : {};
-
-    stage = "embedding";
-    onProgress?.("Створення локального пошукового індексу…");
-
-    while (true) {
-      await renewClaim();
-
-      const batch = await invoke<
-        Array<{ chunkId: string; content: string }>
-      >("get_document_embedding_batch", {
-        documentId,
-        limit: 32,
-        ...claimArgs,
-      });
-
-      if (batch.length === 0) break;
-
-      const vectors = await createEmbeddings(
-        OLLAMA_HOST,
-        batch.map((chunk) => chunk.content),
-      );
-
-      if (
-        vectors.length !== batch.length ||
-        vectors.some(
-          (vector) =>
-            vector.length !== 768 ||
-            vector.some((value) => !Number.isFinite(value)),
-        )
-      ) {
-        throw new Error("Некоректна відповідь embedding-моделі.");
-      }
-
-      await renewClaim();
-
-      await invoke("save_document_embedding_batch", {
-        documentId,
-        ...claimArgs,
-        embeddings: batch.map((chunk, index) => ({
-          chunkId: chunk.chunkId,
-          vector: vectors[index],
-        })),
-      });
-    }
-
-    await renewClaim();
-
-    await invoke("finalize_document_embedding_index", {
-      documentId,
-      ...claimArgs,
-    });
-
-    onProgress?.("Обробку завершено.");
+    onProgress?.("Текст, структура, assets і FTS-індекс збережено.");
     return { status: "completed", documentId };
   } catch (error) {
     const message =
@@ -1403,8 +1549,7 @@ async function processStoredAttachmentOnce(
         await invoke("mark_attachment_processing_failed", {
           ...statusArgs,
           processingToken,
-          errorCode:
-            stage === "embedding" ? "embedding_failed" : "extraction_failed",
+          errorCode: "extraction_failed",
           errorMessage: message,
         });
       } catch {

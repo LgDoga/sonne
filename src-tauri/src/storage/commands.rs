@@ -11,17 +11,17 @@ fn lock_storage<'a>(
         .map_err(|_| "Storage lock is poisoned".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_chat(state: State<'_, Mutex<Storage>>, title: String) -> Result<ChatRecord, String> {
     lock_storage(&state)?.create_chat(&title)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_chats(state: State<'_, Mutex<Storage>>) -> Result<Vec<ChatRecord>, String> {
     lock_storage(&state)?.list_chats()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_chat(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -30,7 +30,7 @@ pub fn get_chat(
 }
 
 #[tauri::command]
-pub fn start_turn(
+pub async fn start_turn(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
     rewind_message_id: Option<String>,
@@ -40,18 +40,21 @@ pub fn start_turn(
     assistant_model: Option<String>,
     assistant_mode: Option<String>,
 ) -> Result<StartTurnRecord, String> {
-    lock_storage(&state)?.start_turn(
-        &chat_id,
-        rewind_message_id.as_deref(),
-        &user_content,
-        &prompt_content,
-        &assistant_content,
-        assistant_model.as_deref(),
-        assistant_mode.as_deref(),
-    )
+    super::import::with_import_gate(|| {
+        lock_storage(&state)?.start_turn(
+            &chat_id,
+            rewind_message_id.as_deref(),
+            &user_content,
+            &prompt_content,
+            &assistant_content,
+            assistant_model.as_deref(),
+            assistant_mode.as_deref(),
+        )
+    })
+    .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_message(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -71,7 +74,7 @@ pub fn save_message(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_messages(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -80,11 +83,14 @@ pub fn list_messages(
 }
 
 #[tauri::command]
-pub fn delete_chat(state: State<'_, Mutex<Storage>>, chat_id: String) -> Result<bool, String> {
-    lock_storage(&state)?.delete_chat(&chat_id)
+pub async fn delete_chat(
+    state: State<'_, Mutex<Storage>>,
+    chat_id: String,
+) -> Result<bool, String> {
+    super::import::with_import_gate(|| lock_storage(&state)?.delete_chat(&chat_id)).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_attachment_version(
     state: State<'_, Mutex<Storage>>,
     attachment_id: Option<String>,
@@ -103,7 +109,7 @@ pub fn create_attachment_version(
 }
 
 #[tauri::command]
-pub fn add_attachment_reference(
+pub async fn add_attachment_reference(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
     attachment_version_id: String,
@@ -111,16 +117,19 @@ pub fn add_attachment_reference(
     purpose: String,
     position: i64,
 ) -> Result<String, String> {
-    lock_storage(&state)?.add_attachment_reference(
-        &chat_id,
-        &attachment_version_id,
-        message_id.as_deref(),
-        &purpose,
-        position,
-    )
+    super::import::with_import_gate(|| {
+        lock_storage(&state)?.add_attachment_reference(
+            &chat_id,
+            &attachment_version_id,
+            message_id.as_deref(),
+            &purpose,
+            position,
+        )
+    })
+    .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_message_attachments(
     state: State<'_, Mutex<Storage>>,
     message_id: String,
@@ -128,7 +137,7 @@ pub fn list_message_attachments(
     lock_storage(&state)?.list_message_attachments(&message_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_composer_attachments(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
@@ -137,14 +146,17 @@ pub fn list_composer_attachments(
 }
 
 #[tauri::command]
-pub fn remove_attachment_reference(
+pub async fn remove_attachment_reference(
     state: State<'_, Mutex<Storage>>,
     reference_id: String,
 ) -> Result<bool, String> {
-    lock_storage(&state)?.remove_attachment_reference(&reference_id)
+    super::import::with_import_gate(|| {
+        lock_storage(&state)?.remove_attachment_reference(&reference_id)
+    })
+    .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_message(
     state: State<'_, Mutex<Storage>>,
     message_id: String,
@@ -164,10 +176,11 @@ pub fn update_message(
 }
 
 #[tauri::command]
-pub fn rewind_chat(
+pub async fn rewind_chat(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
     message_id: String,
 ) -> Result<(), String> {
-    lock_storage(&state)?.rewind_chat(&chat_id, &message_id)
+    super::import::with_import_gate(|| lock_storage(&state)?.rewind_chat(&chat_id, &message_id))
+        .await
 }

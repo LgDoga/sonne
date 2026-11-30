@@ -619,20 +619,23 @@ impl Storage {
 }
 
 #[tauri::command]
-pub fn promote_composer_attachments(
+pub async fn promote_composer_attachments(
     state: tauri::State<'_, std::sync::Mutex<Storage>>,
     chat_id: String,
     message_id: String,
 ) -> Result<Vec<AttachmentReferenceRecord>, String> {
-    let mut storage = state
-        .lock()
-        .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+    super::import::with_import_gate(|| {
+        let mut storage = state
+            .lock()
+            .map_err(|error| format!("Storage lock poisoned: {error}"))?;
 
-    storage.promote_composer_attachments(&chat_id, &message_id)
+        storage.promote_composer_attachments(&chat_id, &message_id)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn read_attachment_chunk(
+pub async fn read_attachment_chunk(
     state: tauri::State<'_, std::sync::Mutex<Storage>>,
     chat_id: String,
     reference_id: String,
@@ -640,8 +643,8 @@ pub fn read_attachment_chunk(
     version_number: i64,
     offset: u64,
     length: usize,
-) -> Result<Vec<u8>, String> {
-    const MAX_CHUNK_SIZE: usize = 256 * 1024;
+) -> Result<tauri::ipc::Response, String> {
+    const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
     if length == 0 || length > MAX_CHUNK_SIZE {
         return Err(format!(
@@ -650,41 +653,46 @@ pub fn read_attachment_chunk(
         ));
     }
 
-    let storage = state
-        .lock()
-        .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+    // Resolve the exact immutable version and open its file while holding the DB lock.
+    // The lexical scope guarantees the non-Send MutexGuard is gone before the async await.
+    let file = {
+        let storage = state
+            .lock()
+            .map_err(|error| format!("Storage lock poisoned: {error}"))?;
 
-    // Resolve the exact immutable version, not merely the current reference.
-    let blob = storage.get_preview_blob_exact(
-        &chat_id,
-        &reference_id,
-        &attachment_version_id,
-        version_number,
-    )?;
-    let path = storage.resolve_blob_path(&blob.relative_path)?;
+        let blob = storage.get_preview_blob_exact(
+            &chat_id,
+            &reference_id,
+            &attachment_version_id,
+            version_number,
+        )?;
+        let path = storage.resolve_blob_path(&blob.relative_path)?;
+        std::fs::File::open(&path).map_err(|error| format!("Cannot open attachment: {error}"))?
+    };
 
-    use std::io::{Read, Seek, SeekFrom};
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
 
-    let mut file =
-        std::fs::File::open(&path).map_err(|error| format!("Cannot open attachment: {error}"))?;
+        let mut file = file;
+        let file_size = file
+            .metadata()
+            .map_err(|error| format!("Cannot inspect attachment: {error}"))?
+            .len();
 
-    let file_size = file
-        .metadata()
-        .map_err(|error| format!("Cannot inspect attachment: {error}"))?
-        .len();
+        if offset > file_size {
+            return Err("Attachment offset is out of bounds".to_owned());
+        }
 
-    if offset > file_size {
-        return Err("Attachment offset is out of bounds".to_owned());
-    }
+        let bytes_to_read = (file_size - offset).min(length as u64) as usize;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| format!("Cannot seek attachment: {error}"))?;
 
-    let bytes_to_read = (file_size - offset).min(length as u64) as usize;
+        let mut buffer = vec![0u8; bytes_to_read];
+        file.read_exact(&mut buffer)
+            .map_err(|error| format!("Cannot read attachment chunk: {error}"))?;
 
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|error| format!("Cannot seek attachment: {error}"))?;
-
-    let mut buffer = vec![0u8; bytes_to_read];
-    file.read_exact(&mut buffer)
-        .map_err(|error| format!("Cannot read attachment chunk: {error}"))?;
-
-    Ok(buffer)
+        Ok(tauri::ipc::Response::new(buffer))
+    })
+    .await
+    .map_err(|error| format!("Attachment read worker failed: {error}"))?
 }

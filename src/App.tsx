@@ -13,8 +13,9 @@ import {
   loadStoredAttachment,
   processStoredAttachment,
   readStoredAttachment,
+  retryStoredAttachmentEmbeddings,
 } from "./fileReader";
-import { generateDocumentSummary } from "./documentSummaries";
+import { generateDocumentSummary, synthesizeDocumentSummaries } from "./documentSummaries";
 import {
   isFullAttachmentComparisonRequest,
   resolveConversationAttachmentReferences,
@@ -61,7 +62,12 @@ import {
 import {
   type ContextStats,
   buildBoundedContextPrompt,
+  estimateMessageTokens,
+  estimateTokens,
   isFullDocumentSummaryRequest,
+  isFullAttachmentAnalysisRequest,
+  isExplicitImageAnalysisRequest,
+  isImageOnlyAnalysisRequest,
   resolveContextBudget,
   selectHistory,
 } from "./contextManager";
@@ -1252,12 +1258,11 @@ CSS підключено
 
       perfTrace.systemPromptChars = systemPrompt.length; // [perf-diag]
 
-      // Detect explicit image-analysis requests before document context assembly.
-      // These requests use the per-image Vision pipeline and must not trigger an
-      // expensive, potentially stale Map-Reduce summary first.
-      const explicitImageAnalysis =
-        /(проаналізуй|аналізуй|опиши|розглянь|що\s+на\s+зображенн|що\s+на\s+картин|analy[sz]e|describe|explain|what\s+is\s+in)/i.test(prompt) &&
-        /(зображенн|картинк|image|images|picture|photo|фото)/i.test(prompt);
+      // Separate image-only questions from mixed document-plus-image analysis.
+      // Mixed requests retain document text/Map-Reduce context and also run
+      // the per-image Vision pipeline; only image-only prompts skip document RAG.
+      const explicitImageAnalysis = isExplicitImageAnalysisRequest(prompt);
+      const imageOnlyAnalysisRequest = isImageOnlyAnalysisRequest(prompt);
       const historicalAttachmentResolution = resolveConversationAttachmentReferences({
         prompt,
         chatId,
@@ -1267,7 +1272,18 @@ CSS підключено
       const fullDocumentSummaryRequest =
         (promotedAttachments.length > 0 || historicalAttachmentSources.length > 0) &&
         (isFullDocumentSummaryRequest(prompt) ||
+          isFullAttachmentAnalysisRequest(prompt) ||
           (historicalAttachmentSources.length > 0 && isFullAttachmentComparisonRequest(prompt)));
+      if (fullDocumentSummaryRequest && historicalAttachmentResolution.omittedCount > 0) {
+        throw new Error(
+          `Повний аналіз не запущено: історичний вибір вкладень обмежився ${historicalAttachmentSources.length} файлами, ` +
+          `ще ${historicalAttachmentResolution.omittedCount} не підключено. Не можна стверджувати, що перевірено всі файли. ` +
+          "Вибери конкретну підмножину або розбий аналіз на кілька запитів.",
+        );
+      }
+      if (fullDocumentSummaryRequest && historicalAttachmentSources.length > 0 && !backendConfig) {
+        throw new Error("Повний аналіз історичних документів потребує доступної локальної моделі для Map-Reduce.");
+      }
 
       // SQLite transaction is the source of truth: process exactly the
       // attachments promoted into this message by start_turn.
@@ -1284,6 +1300,13 @@ CSS підключено
       const processableAttachments = promotedAttachments.filter(
         (file) => !isArchiveName(file.fileName),
       );
+      const archiveAttachments = promotedAttachments.filter((file) => isArchiveName(file.fileName));
+      if (fullDocumentSummaryRequest && archiveAttachments.length > 0) {
+        throw new Error(
+          `Повний аналіз не запущено: ${archiveAttachments.map((file) => file.fileName).join(", ")} ` +
+          "потребують окремого повного проходу по всіх елементах архіву. Поточний Map-Reduce охоплює звичайні документи, а не весь вміст архівного контейнера.",
+        );
+      }
       const contextAttachmentSources = [
         ...processableAttachments.map((attachment) => ({
           attachment,
@@ -1298,7 +1321,12 @@ CSS підключено
             messageOrdinal: source.messageOrdinal,
           })),
       ].filter((source, index, all) =>
-        all.findIndex((candidate) => candidate.attachment.id === source.attachment.id) === index,
+        all.findIndex((candidate) =>
+          candidate.attachment.id === source.attachment.id &&
+          candidate.attachment.attachmentVersionId === source.attachment.attachmentVersionId &&
+          candidate.attachment.versionNumber === source.attachment.versionNumber &&
+          candidate.messageId === source.messageId,
+        ) === index,
       );
 
       if (promotedAttachments.length > 0) {
@@ -1335,13 +1363,23 @@ CSS підключено
           }
         }));
 
-        if (!explicitImageAnalysis) {
+        if (!imageOnlyAnalysisRequest && !fullDocumentSummaryRequest) {
           try {
-            const queryVectors = await createEmbeddings(OLLAMA_URL, [prompt]);
-            const queryEmbedding = queryVectors[0];
-
-            if (!queryEmbedding || queryEmbedding.length !== 768) {
-              throw new Error("Не вдалося створити embedding запиту.");
+            let queryEmbedding: number[] | null = null;
+            if (new TextEncoder().encode(prompt).byteLength <= 512) {
+              try {
+                const queryVectors = await createEmbeddings(OLLAMA_URL, [prompt]);
+                const candidate = queryVectors[0];
+                if (candidate?.length === 768 && candidate.every(Number.isFinite)) {
+                  queryEmbedding = candidate;
+                } else {
+                  console.warn("[Sonne] Некоректний embedding запиту; виконую FTS5-пошук.");
+                }
+              } catch (error) {
+                console.warn("[Sonne] Embedding запиту недоступний; виконую FTS5-пошук:", error);
+              }
+            } else {
+              console.info("[Sonne] Довгий запит: використовую обмежений FTS5-пошук без embedding.");
             }
 
             const searchResults = await invoke<Array<{
@@ -1487,10 +1525,18 @@ CSS підключено
 
         }
 
-        if (backendConfig && fullDocumentSummaryRequest && !explicitImageAnalysis) {
+        if (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest) {
+          if (!backendConfig) {
+            throw new Error("Не вдалося визначити локальну модель для повного аналізу вкладень.");
+          }
+
+          const summaryFailures: string[] = [];
           for (const file of processableAttachments) {
             const documentId = processedDocuments.get(file.id);
-            if (!documentId) continue;
+            if (!documentId) {
+              summaryFailures.push(`${file.fileName}: документ не пройшов повну обробку або не має document ID`);
+              continue;
+            }
 
             try {
               const summary = await generateDocumentSummary(
@@ -1500,25 +1546,37 @@ CSS підключено
                 generationController?.signal,
               );
 
-              if (summary.trim()) {
-                attachmentResults.push({
-                  referenceId: file.id,
-                  versionNumber: file.versionNumber,
-                  name: file.fileName,
-                  format: "Map-Reduce summary",
-                  content: summary,
-                  kind: "summary",
-                });
+              if (!summary.trim()) {
+                summaryFailures.push(`${file.fileName}: Map-Reduce повернув порожнє резюме`);
+                continue;
               }
+
+              attachmentResults.push({
+                referenceId: file.id,
+                versionNumber: file.versionNumber,
+                name: file.fileName,
+                format: "Map-Reduce summary",
+                content: summary,
+                kind: "summary",
+              });
             } catch (error) {
               if (generationController?.signal.aborted) {
                 throw new DOMException("Операцію скасовано", "AbortError");
               }
+              const message = error instanceof Error ? error.message : String(error);
+              summaryFailures.push(`${file.fileName}: ${message}`);
               console.warn(
                 `[Sonne] Не вдалося створити повний підсумок для ${file.fileName}:`,
                 error,
               );
             }
+          }
+
+          if (summaryFailures.length > 0) {
+            throw new Error(
+              "Повний аналіз не запущено: не вдалося побудувати повний підсумок для кожного вкладення.\n" +
+              summaryFailures.join("\n"),
+            );
           }
         }
       }
@@ -1528,7 +1586,11 @@ CSS підключено
       // exact reference ID and immutable version; the SQL scope is never widened.
       if (historicalAttachmentSources.length > 0) {
         let historicalQueryEmbedding: number[] | null = null;
-        if (!fullDocumentSummaryRequest && !explicitImageAnalysis) {
+        if (
+          !fullDocumentSummaryRequest &&
+          !imageOnlyAnalysisRequest &&
+          new TextEncoder().encode(prompt).byteLength <= 512
+        ) {
           try {
             const vectors = await createEmbeddings(OLLAMA_URL, [prompt], generationController?.signal);
             const vector = vectors[0];
@@ -1536,7 +1598,7 @@ CSS підключено
               historicalQueryEmbedding = vector;
             }
           } catch (error) {
-            console.warn("[Sonne] Не вдалося створити embedding для попереднього вкладення:", error);
+            console.warn("[Sonne] Embedding історичного запиту недоступний; використовую FTS5:", error);
           }
         }
 
@@ -1568,7 +1630,7 @@ CSS підключено
               throw new Error("Повний текстовий індекс цього вкладення недоступний.");
             }
 
-            if (fullDocumentSummaryRequest && backendConfig && !explicitImageAnalysis) {
+            if (fullDocumentSummaryRequest && backendConfig && !imageOnlyAnalysisRequest) {
               const summary = await generateDocumentSummary(
                 processing.documentId,
                 backendConfig.ollamaModel,
@@ -1589,7 +1651,7 @@ CSS підключено
               continue;
             }
 
-            if (explicitImageAnalysis) continue;
+            if (imageOnlyAnalysisRequest) continue;
 
             let historicalSearchResults: Array<{
               chunkId: string;
@@ -1605,7 +1667,7 @@ CSS підключено
               content: string;
             }> = [];
 
-            if (historicalQueryEmbedding) {
+            {
               historicalSearchResults = await invoke<Array<{
                 chunkId: string;
                 referenceId: string;
@@ -1687,6 +1749,11 @@ CSS підключено
             }
             const detail = error instanceof Error ? error.message : String(error);
             console.warn(`[Sonne] Не вдалося отримати попередній файл ${file.fileName}:`, error);
+            if (fullDocumentSummaryRequest) {
+              throw new Error(
+                `Повний аналіз перервано: історичне вкладення ${file.fileName} не пройшло повну обробку. ${detail}`,
+              );
+            }
             attachmentResults.push({
               referenceId: file.id,
               versionNumber: file.versionNumber,
@@ -1708,7 +1775,11 @@ CSS підключено
         if (!fullDocumentSummaryRequest) return item.kind !== "summary";
         if (item.kind === "summary") return true;
         return !attachmentResults.some(
-          (candidate) => candidate.kind === "summary" && candidate.referenceId === item.referenceId,
+          (candidate) =>
+            candidate.kind === "summary" &&
+            candidate.referenceId === item.referenceId &&
+            candidate.versionNumber === item.versionNumber &&
+            candidate.messageOrdinal === item.messageOrdinal,
         );
       });
 
@@ -1721,7 +1792,8 @@ CSS підключено
         content: string[];
       }>();
       for (const result of preferredAttachmentResults) {
-        const current = groupedAttachmentContext.get(result.referenceId) ?? {
+        const groupKey = `${result.referenceId}:${result.versionNumber}:${result.messageOrdinal ?? "current"}`;
+        const current = groupedAttachmentContext.get(groupKey) ?? {
           name: result.name,
           versionNumber: result.versionNumber,
           format: result.format,
@@ -1730,10 +1802,16 @@ CSS підключено
           content: [],
         };
         current.content.push(result.content || "Текстовий вміст не знайдено в індексі.");
-        groupedAttachmentContext.set(result.referenceId, current);
+        groupedAttachmentContext.set(groupKey, current);
       }
 
-      const contextSections: Array<{ label: string; content: string; priority?: number }> = [];
+      let contextSections: Array<{
+        label: string;
+        content: string;
+        priority?: number;
+        kind?: "document-summary";
+        preserveWhole?: boolean;
+      }> = [];
       for (const group of groupedAttachmentContext.values()) {
         const sourceLabel = `${group.name} · версія ${group.versionNumber} (${group.format})${group.messageOrdinal ? ` · попереднє повідомлення ${group.messageOrdinal}` : ""}`;
         contextSections.push({
@@ -1744,6 +1822,7 @@ CSS підключено
               : `Вкладений файл: ${sourceLabel} — резервний витяг документа`,
           content: group.content.join("\n\n--- Фрагмент документа ---\n\n"),
           priority: 100,
+          ...(group.kind === "summary" ? { kind: "document-summary" as const } : {}),
         });
       }
       if (historicalAttachmentResolution.status === "ambiguous") {
@@ -1827,6 +1906,10 @@ CSS підключено
         const visionAssets: VisionAsset[] = [];
         const enumerationErrors: string[] = [];
         const seenAssetIds = new Set<string>();
+        const visionAttachmentByDocument = new Map<
+          string,
+          (typeof contextAttachmentSources)[number]["attachment"]
+        >();
 
         for (const source of contextAttachmentSources) {
           const attachment = source.attachment;
@@ -1856,6 +1939,7 @@ CSS підключено
             for (const asset of assets) {
               if (asset.assetType !== "image" || seenAssetIds.has(asset.assetId)) continue;
               seenAssetIds.add(asset.assetId);
+              visionAttachmentByDocument.set(asset.documentId, attachment);
               visionAssets.push({
                 ...asset,
                 attachmentName: attachment.fileName,
@@ -1950,7 +2034,7 @@ CSS підключено
 
             try {
               const readStartedAt = performance.now();
-              const bytes = await invoke<number[]>("read_attachment_document_asset", {
+              const bytes = await invoke<ArrayBuffer>("read_attachment_document_asset", {
                 chatId: asset.chatId,
                 messageId: asset.messageId,
                 referenceId: asset.referenceId,
@@ -1962,15 +2046,17 @@ CSS підключено
               });
               const readMs = Math.round(performance.now() - readStartedAt);
 
-              if (!bytes.length) throw new Error("Порожній файл зображення.");
-              if (bytes.length > VISION_CONFIG.maxAssetBytes) {
+              if (!(bytes instanceof ArrayBuffer) || bytes.byteLength === 0) {
+                throw new Error("Порожній файл зображення або некоректна binary-відповідь.");
+              }
+              if (bytes.byteLength > VISION_CONFIG.maxAssetBytes) {
                 throw new Error("Зображення перевищує ліміт 16 MiB.");
               }
 
               const visionCallStartedAt = performance.now();
               const description = await createVisionDescription(
                 OLLAMA_HOST,
-                Uint8Array.from(bytes),
+                new Uint8Array(bytes),
                 generationController.signal,
               );
               const visionMs = Math.round(performance.now() - visionCallStartedAt);
@@ -2013,7 +2099,7 @@ CSS підключено
                 readMs,
                 visionMs,
                 persistMs,
-                bytes: bytes.length,
+                bytes: bytes.byteLength,
               });
             } catch (error) {
               if (generationController.signal.aborted ||
@@ -2043,50 +2129,31 @@ CSS підключено
           const pendingCount = [...pendingVisionEmbeddings.values()]
             .reduce((totalCount, chunkIds) => totalCount + chunkIds.size, 0);
           updateAssistant({
-            visionProgress: `Vision (Gemma 3): зображення проаналізовано; додаю ${pendingCount} описів до пошукового індексу…`,
+            visionProgress: `Vision (Gemma 3): зображення проаналізовано; індексую ${pendingCount} описів через спільний worker…`,
           });
-          try {
-            for (const [documentId, pendingChunkIds] of pendingVisionEmbeddings) {
-              const remainingChunkIds = new Set(pendingChunkIds);
-              while (remainingChunkIds.size > 0) {
-                if (generationController.signal.aborted) {
-                  throw new DOMException("Generation cancelled", "AbortError");
-                }
-                const missing = await invoke<Array<{ chunkId: string; content: string }>>(
-                  "get_document_embedding_batch",
-                  { documentId, limit: 64 },
-                );
-                const batch = missing.filter((chunk) => remainingChunkIds.has(chunk.chunkId));
-                if (batch.length === 0) break;
 
-                const vectors = await createEmbeddings(
-                  OLLAMA_HOST,
-                  batch.map((chunk) => chunk.content),
-                  generationController.signal,
-                );
-                if (vectors.length !== batch.length || vectors.some(
-                  (vector) => vector.length !== 768 ||
-                    vector.some((value) => !Number.isFinite(value)),
-                )) {
-                  throw new Error("Embedding-модель повернула некоректні вектори.");
-                }
-                await invoke("save_document_embedding_batch", {
-                  documentId,
-                  embeddings: batch.map((chunk, index) => ({
-                    chunkId: chunk.chunkId,
-                    vector: vectors[index],
-                  })),
-                });
-                for (const chunk of batch) remainingChunkIds.delete(chunk.chunkId);
-              }
-            }
-          } catch (error) {
+          for (const documentId of pendingVisionEmbeddings.keys()) {
             if (generationController.signal.aborted) {
               throw new DOMException("Generation cancelled", "AbortError");
             }
-            const message = error instanceof Error ? error.message : String(error);
-            indexingErrors.push(message);
-            console.warn("[Sonne Vision] Описи збережено, але embedding-індекс неповний:", error);
+            const attachment = visionAttachmentByDocument.get(documentId);
+            if (!attachment) {
+              indexingErrors.push(`${documentId}: не знайдено точне вкладення для повторної індексації`);
+              continue;
+            }
+            try {
+              await retryStoredAttachmentEmbeddings(attachment);
+            } catch (error) {
+              if (generationController.signal.aborted) {
+                throw new DOMException("Generation cancelled", "AbortError");
+              }
+              const message = error instanceof Error ? error.message : String(error);
+              indexingErrors.push(`${attachment.fileName}: ${message}`);
+              console.warn(
+                `[Sonne Vision] Описи ${attachment.fileName} збережено, але embedding-індекс неповний:`,
+                error,
+              );
+            }
           }
           embeddingBatchMs = Math.round(performance.now() - embeddingStartedAt);
         }
@@ -2195,14 +2262,122 @@ CSS підключено
       };
       perfTrace.outputTokenLimit = contextBudget.outputReserve;
 
+      const historyReserveTokens = fullHistory.length > 0
+        ? Math.min(768, Math.floor(contextBudget.inputBudget * 0.12))
+        : 0;
+      const summaryResults = attachmentResults.filter((item) => item.kind === "summary");
+      const summarySources = summaryResults.filter((item, index, all) =>
+        all.findIndex((candidate) =>
+          candidate.referenceId === item.referenceId &&
+          candidate.versionNumber === item.versionNumber &&
+          candidate.messageOrdinal === item.messageOrdinal,
+        ) === index,
+      );
+      const summarySections = contextSections.filter((section) => section.kind === "document-summary");
+
+      if (
+        fullDocumentSummaryRequest &&
+        !imageOnlyAnalysisRequest &&
+        contextAttachmentSources.length > 0 &&
+        summarySources.length !== contextAttachmentSources.length
+      ) {
+        throw new Error(
+          `Повний аналіз перервано: повні резюме сформовано для ${summarySources.length} із ${contextAttachmentSources.length} вибраних документів. Необхідне повне охоплення кожного джерела.`,
+        );
+      }
+
+      if (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest && summarySources.length > 0) {
+        if (summarySections.length !== summarySources.length) {
+          throw new Error(
+            "Повний аналіз перервано: кількість сформованих підсумків не збігається з кількістю джерел. Перевірку повноти не пройдено.",
+          );
+        }
+
+        const consolidatedLabel =
+          `Зведений контекст усіх ${summarySources.length} документів · повний Map-Reduce-прохід кожного джерела`;
+        const fixedTokens =
+          estimateMessageTokens({ content: systemPrompt }) +
+          estimateMessageTokens({ content: prompt });
+        const otherContextTokens = contextSections
+          .filter((section) => section.kind !== "document-summary")
+          .reduce((sum, section) =>
+            sum + estimateTokens(`\n\n--- ${section.label.trim()} ---\n${section.content}`), 0);
+        const summaryHeaderTokens = estimateTokens(`\n\n--- ${consolidatedLabel} ---\n`);
+        const availableSummaryTokens = Math.floor(
+          contextBudget.inputBudget - fixedTokens - historyReserveTokens -
+          otherContextTokens - summaryHeaderTokens - 64,
+        );
+        const availableTotalSummaryTokens = availableSummaryTokens + summaryHeaderTokens;
+        const originalSummarySectionTokens = summarySections.reduce(
+          (sum, section) =>
+            sum + estimateTokens(`\n\n--- ${section.label.trim()} ---\n${section.content}`),
+          0,
+        );
+        // Keep every individual full summary when all of them fit. Only invoke
+        // a second model pass when their combined sections exceed the actual
+        // space remaining after the user's prompt, history, and other evidence.
+        const needsConsolidation = originalSummarySectionTokens > availableTotalSummaryTokens;
+
+        if (needsConsolidation) {
+          if (availableSummaryTokens < 192) {
+            throw new Error(
+              "Повний аналіз не запущено: після системних інструкцій, запиту, історії та інших доказів не залишилося достатнього бюджету для зведення всіх документів. " +
+              "Спробуй окремий запит без попередньої історії або розбий документи на менші групи.",
+            );
+          }
+          if (!backendConfig) {
+            throw new Error("Не визначено локальну модель для міждокументного зведення.");
+          }
+
+          updateAssistant({
+            visionProgress: `Зіставляю повні резюме ${summarySources.length} документів у межах контексту моделі…`,
+          });
+          const consolidatedSummary = await synthesizeDocumentSummaries(
+            summarySources.map((source) => ({
+              name: source.name,
+              versionNumber: source.versionNumber,
+              messageOrdinal: source.messageOrdinal,
+              content: source.content,
+            })),
+            prompt,
+            backendConfig.ollamaModel,
+            backendConfig.options,
+            Math.min(contextBudget.outputReserve - 128, availableSummaryTokens),
+            generationController?.signal,
+          );
+
+          contextSections = contextSections.filter((section) => section.kind !== "document-summary");
+          contextSections.push({
+            label: consolidatedLabel,
+            content: consolidatedSummary,
+            priority: 130,
+            kind: "document-summary",
+          });
+          console.info("[Sonne context] multi-document summaries consolidated", {
+            sourceCount: summarySources.length,
+            inputSummaryTokens: originalSummarySectionTokens,
+            outputSummaryTokens: estimateTokens(consolidatedSummary),
+            availableSummaryTokens,
+          });
+        }
+      }
+
+      if (fullDocumentSummaryRequest) {
+        contextSections = contextSections.map((section) => ({
+          ...section,
+          // Full coverage is all-or-nothing: do not spread a full-document
+          // summary into equal shares that can silently truncate it.
+          preserveWhole: true,
+          priority: section.kind === "document-summary" ? 130 : section.priority,
+        }));
+      }
+
       const contextPack = buildBoundedContextPrompt({
         systemPrompt,
         userPrompt: prompt,
         sections: contextSections,
         budget: contextBudget,
-        historyReserveTokens: fullHistory.length > 0
-          ? Math.min(768, Math.floor(contextBudget.inputBudget * 0.12))
-          : 0,
+        historyReserveTokens,
       });
 
       if (contextPack.stats.status === "fixed-content-exceeds-budget") {

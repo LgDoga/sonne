@@ -39,7 +39,7 @@ type ArchiveListItem =
   | { kind: "directory"; name: string; path: string }
   | { kind: "entry"; entry: ArchiveEntry };
 
-const CHUNK_SIZE = 256 * 1024;
+const CHUNK_SIZE = 4 * 1024 * 1024;
 const MAX_ARCHIVE_PREVIEW_BYTES = 8 * 1024 * 1024;
 
 
@@ -202,7 +202,7 @@ export default function ArchiveBrowser({
           entry.uncompressedSize - offset,
         );
 
-        const bytes = await invoke<number[]>("read_archive_entry_chunk", {
+        const bytes = await invoke<ArrayBuffer>("read_archive_entry_chunk", {
           chatId,
           referenceId,
           entryId: entry.id,
@@ -211,19 +211,19 @@ export default function ArchiveBrowser({
         });
 
         if (
-          !Array.isArray(bytes) ||
-          bytes.length === 0 ||
-          bytes.length > requestedLength
+          !(bytes instanceof ArrayBuffer) ||
+          bytes.byteLength === 0 ||
+          bytes.byteLength > requestedLength
         ) {
           throw new Error(
             `Не вдалося повністю прочитати файл "${entry.entryName}".`,
           );
         }
 
-        chunks.push(Uint8Array.from(bytes));
-        offset += bytes.length;
+        chunks.push(new Uint8Array(bytes));
+        offset += bytes.byteLength;
 
-        if (bytes.length < requestedLength && offset < entry.uncompressedSize) {
+        if (bytes.byteLength < requestedLength && offset < entry.uncompressedSize) {
           throw new Error(
             `Архів повернув неповний вміст файла "${entry.entryName}".`,
           );

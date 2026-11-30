@@ -13,7 +13,7 @@ use std::{
 use rusqlite::{Connection, OpenFlags};
 use schema::{
     INITIAL_SCHEMA, MIGRATION_1_TO_2, MIGRATION_2_TO_3, MIGRATION_3_TO_4, MIGRATION_4_TO_5,
-    MIGRATION_5_TO_6, SCHEMA_VERSION,
+    MIGRATION_5_TO_6, MIGRATION_6_TO_7, SCHEMA_VERSION,
 };
 
 pub(super) const MAX_FILE_SIZE_BYTES: u64 = 512 * 1024 * 1024;
@@ -43,6 +43,21 @@ fn register_sqlite_vec() -> Result<(), String> {
         .as_ref()
         .map(|_| ())
         .map_err(|code| format!("Cannot register sqlite-vec extension: SQLite error {code}"))
+}
+
+fn sqlite_version_at_least(version: &str, minimum: (u32, u32, u32)) -> bool {
+    let mut parts = version.split('.');
+    let Some(major) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(patch) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+
+    (major, minor, patch) >= minimum
 }
 
 impl Storage {
@@ -183,14 +198,21 @@ impl Storage {
                         })?;
                 }
                 5 => {}
+                6 => {}
                 version => {
                     return Err(format!("No migration path from database version {version}"));
                 }
             }
 
+            if current_version < 6 {
+                transaction
+                    .execute_batch(MIGRATION_5_TO_6)
+                    .map_err(|error| format!("Cannot migrate database schema 5 to 6: {error}"))?;
+            }
+
             transaction
-                .execute_batch(MIGRATION_5_TO_6)
-                .map_err(|error| format!("Cannot migrate database schema 5 to 6: {error}"))?;
+                .execute_batch(MIGRATION_6_TO_7)
+                .map_err(|error| format!("Cannot migrate database schema 6 to 7: {error}"))?;
 
             transaction
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -209,6 +231,74 @@ impl Storage {
         })
     }
 
+    /// Opens an independent connection for a bounded blocking storage job.
+    ///
+    /// The global application connection remains protected by its mutex, while long file
+    /// imports and extracted-document writes use this connection so they do not hold that
+    /// mutex during filesystem I/O. SQLite still serializes writers; WAL allows readers to
+    /// continue while a worker is preparing blobs.
+    pub fn open_worker(&self) -> Result<Self, String> {
+        register_sqlite_vec()?;
+
+        let database_path = self.root_dir.join("sonne.db");
+        let connection = Connection::open_with_flags(
+            &database_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+        )
+        .map_err(|error| format!("Cannot open worker database connection: {error}"))?;
+
+        connection
+            .busy_timeout(Duration::from_secs(10))
+            .map_err(|error| format!("Cannot configure worker database timeout: {error}"))?;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA mmap_size = 268435456;",
+            )
+            .map_err(|error| format!("Cannot configure worker SQLite connection: {error}"))?;
+
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|error| format!("Cannot inspect worker journal mode: {error}"))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(format!(
+                "Worker connection requires SQLite WAL mode, found {journal_mode}"
+            ));
+        }
+
+        let sqlite_version: String = connection
+            .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+            .map_err(|error| format!("Cannot inspect SQLite runtime version: {error}"))?;
+        if !sqlite_version_at_least(&sqlite_version, (3, 54, 0)) {
+            return Err(format!(
+                "Worker connections require SQLite 3.54.0 or newer (WAL-reset and CVE-2026-119375 fixes); found {sqlite_version}"
+            ));
+        }
+
+        let vector_extension: String = connection
+            .query_row("SELECT vec_version()", [], |row| row.get(0))
+            .map_err(|error| format!("sqlite-vec is unavailable on worker connection: {error}"))?;
+        if vector_extension.trim().is_empty() {
+            return Err("sqlite-vec returned an empty worker extension version".into());
+        }
+
+        let schema_version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|error| format!("Cannot inspect worker schema version: {error}"))?;
+        if schema_version != SCHEMA_VERSION {
+            return Err(format!(
+                "Worker database schema mismatch: expected {SCHEMA_VERSION}, found {schema_version}"
+            ));
+        }
+
+        Ok(Self {
+            connection,
+            root_dir: self.root_dir.clone(),
+        })
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
@@ -224,7 +314,6 @@ pub use records::{ChatRecord, MessageRecord, StartTurnRecord};
 pub mod commands;
 
 mod blobs;
-pub use blobs::BlobRecord;
 
 pub mod attachments;
 pub use attachments::{AttachmentReferenceRecord, AttachmentVersionRecord};
@@ -233,6 +322,26 @@ pub mod import;
 
 mod preview;
 pub use preview::handle_preview_request;
+
+#[cfg(test)]
+mod sqlite_version_tests {
+    use super::sqlite_version_at_least;
+
+    #[test]
+    fn accepts_the_patched_sqlite_version_and_newer_releases() {
+        assert!(sqlite_version_at_least("3.54.0", (3, 54, 0)));
+        assert!(sqlite_version_at_least("3.54.1", (3, 54, 0)));
+        assert!(sqlite_version_at_least("4.0.0", (3, 54, 0)));
+    }
+
+    #[test]
+    fn rejects_vulnerable_sqlite_versions_and_malformed_values() {
+        assert!(!sqlite_version_at_least("3.53.2", (3, 54, 0)));
+        assert!(!sqlite_version_at_least("3.51.3", (3, 54, 0)));
+        assert!(!sqlite_version_at_least("unknown", (3, 54, 0)));
+        assert!(!sqlite_version_at_least("3.51", (3, 54, 0)));
+    }
+}
 
 #[cfg(test)]
 mod sqlite_vec_integration_tests {
@@ -279,7 +388,11 @@ mod sqlite_vec_integration_tests {
             "database schema version must match the current version"
         );
 
-        for table in ["document_summaries", "document_summary_parts"] {
+        for table in [
+            "document_summaries",
+            "document_summary_parts",
+            "document_embedding_jobs",
+        ] {
             let exists: bool = connection
                 .query_row(
                     "SELECT EXISTS(
@@ -385,6 +498,72 @@ mod sqlite_vec_integration_tests {
         println!("schema version: {schema_version}");
         println!("vector table: available");
         println!("768-dimensional insert and similarity search: passed");
+    }
+
+    #[test]
+    fn opens_a_worker_connection_without_reinitializing_the_database() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock error")
+            .as_nanos();
+        let directory = TestDirectory(std::env::temp_dir().join(format!(
+            "sonne-sqlite-worker-{}-{nonce}",
+            std::process::id()
+        )));
+        fs::create_dir_all(&directory.0).expect("cannot create temporary test directory");
+
+        let storage = Storage::initialize(&directory.0).expect("primary storage should initialize");
+        let worker = storage
+            .open_worker()
+            .expect("WAL worker connection should open");
+
+        let main_journal_mode: String = storage
+            .connection()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("main connection should expose journal mode");
+        let worker_journal_mode: String = worker
+            .connection()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("worker connection should expose journal mode");
+        assert_eq!(main_journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(worker_journal_mode.to_ascii_lowercase(), "wal");
+
+        storage
+            .connection()
+            .execute(
+                "CREATE TABLE worker_connection_probe (value TEXT NOT NULL)",
+                [],
+            )
+            .expect("main connection should create the probe table");
+
+        worker
+            .connection()
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO worker_connection_probe (value) VALUES ('committed later');",
+            )
+            .expect("worker connection should begin a write transaction");
+
+        let visible_before_commit: i64 = storage
+            .connection()
+            .query_row("SELECT COUNT(*) FROM worker_connection_probe", [], |row| {
+                row.get(0)
+            })
+            .expect("WAL reader should remain available while worker writes");
+        assert_eq!(visible_before_commit, 0);
+
+        worker
+            .connection()
+            .execute_batch("COMMIT")
+            .expect("worker connection should commit its transaction");
+
+        let visible_after_commit: String = storage
+            .connection()
+            .query_row("SELECT value FROM worker_connection_probe", [], |row| {
+                row.get(0)
+            })
+            .expect("main connection should see the worker commit");
+        assert_eq!(visible_after_commit, "committed later");
     }
 }
 
@@ -849,7 +1028,7 @@ mod storage_lifecycle_tests {
 
     #[test]
     fn startup_recovery_keeps_invalid_import_journal_failed() {
-        let (directory, mut storage) = storage();
+        let (directory, storage) = storage();
         let metadata = serde_json::json!({
             "chatId": "invalid-chat",
             "files": [{"blobSha256": "invalid-hash"}]

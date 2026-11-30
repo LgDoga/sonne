@@ -19,6 +19,9 @@ export type ActiveOllamaChatStream = {
 // and a large response model from competing for unified memory at the same time.
 let ollamaOperationTail: Promise<void> = Promise.resolve();
 let lastOllamaModel: string | null = null;
+let interactiveOllamaWaiters = 0;
+let activeInteractiveOllamaOperations = 0;
+let backgroundOllamaOperationPendingOrActive = false;
 
 async function acquireOllamaLease(signal?: AbortSignal): Promise<() => void> {
   const previous = ollamaOperationTail;
@@ -58,6 +61,30 @@ async function acquireOllamaLease(signal?: AbortSignal): Promise<() => void> {
     released = true;
     releaseCurrent();
   };
+}
+
+async function acquireInteractiveOllamaLease(signal?: AbortSignal): Promise<() => void> {
+  interactiveOllamaWaiters += 1;
+  let release: (() => void) | undefined;
+  try {
+    release = await acquireOllamaLease(signal);
+    interactiveOllamaWaiters -= 1;
+    activeInteractiveOllamaOperations += 1;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      activeInteractiveOllamaOperations = Math.max(0, activeInteractiveOllamaOperations - 1);
+      release?.();
+    };
+  } catch (error) {
+    interactiveOllamaWaiters = Math.max(0, interactiveOllamaWaiters - 1);
+    throw error;
+  }
+}
+
+function hasInteractiveOllamaWork(): boolean {
+  return interactiveOllamaWaiters > 0 || activeInteractiveOllamaOperations > 0;
 }
 
 function createAbortableFetch(
@@ -126,7 +153,7 @@ export async function createChatStream(
   signal: AbortSignal,
   unloadModelsBefore: string[] = [],
 ): Promise<ActiveOllamaChatStream> {
-  const releaseLease = await acquireOllamaLease(signal);
+  const releaseLease = await acquireInteractiveOllamaLease(signal);
   const cleanups: Array<() => void> = [];
   let disposed = false;
   const dispose = () => {
@@ -188,7 +215,7 @@ export async function createVisionDescription(
   image: Uint8Array,
   signal?: AbortSignal,
 ): Promise<string> {
-  const releaseLease = await acquireOllamaLease(signal);
+  const releaseLease = await acquireInteractiveOllamaLease(signal);
   const cleanups: Array<() => void> = [];
   let disposed = false;
   const dispose = () => {
@@ -236,7 +263,7 @@ export async function unloadOllamaModel(
   host: string,
   model: string,
 ): Promise<void> {
-  const releaseLease = await acquireOllamaLease();
+  const releaseLease = await acquireInteractiveOllamaLease();
   try {
     await requestOllamaModelUnload(host, model);
     if (lastOllamaModel === model) lastOllamaModel = null;
@@ -254,7 +281,7 @@ export async function createEmbeddings(
 ): Promise<number[][]> {
   if (input.length === 0) return [];
 
-  const releaseLease = await acquireOllamaLease(signal);
+  const releaseLease = await acquireInteractiveOllamaLease(signal);
   const cleanups: Array<() => void> = [];
   let disposed = false;
   const dispose = () => {
@@ -281,6 +308,42 @@ export async function createEmbeddings(
     return response.embeddings;
   } finally {
     dispose();
+  }
+}
+
+/**
+ * One bounded background embedding batch. Returns null when an interactive
+ * chat/Vision/query request is active or queued; the caller should yield and
+ * retry later. It never changes the FIFO queue ordering or pre-enqueues batches.
+ */
+export async function createBackgroundEmbeddings(
+  host: string,
+  input: string[],
+): Promise<number[][] | null> {
+  if (input.length === 0) return [];
+  if (hasInteractiveOllamaWork() || backgroundOllamaOperationPendingOrActive) return null;
+
+  // Only one background batch may be queued or active globally. This prevents
+  // several documents from placing a backlog ahead of a newly arriving chat.
+  backgroundOllamaOperationPendingOrActive = true;
+  let releaseLease: (() => void) | undefined;
+  try {
+    if (hasInteractiveOllamaWork()) return null;
+    releaseLease = await acquireOllamaLease();
+    if (hasInteractiveOllamaWork()) return null;
+
+    const client = new Ollama({ host });
+    await unloadPreviousOllamaModel(host, "nomic-embed-text:latest");
+    lastOllamaModel = "nomic-embed-text:latest";
+    const response = await client.embed({
+      model: "nomic-embed-text:latest",
+      input,
+      truncate: false,
+    });
+    return response.embeddings;
+  } finally {
+    releaseLease?.();
+    backgroundOllamaOperationPendingOrActive = false;
   }
 }
 

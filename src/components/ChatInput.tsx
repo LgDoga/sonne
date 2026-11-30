@@ -57,10 +57,16 @@ export default function ChatInput({
               event.preventDefault();
 
               try {
-                const data = Array.from(new Uint8Array(await file.arrayBuffer()));
+                const data = new Uint8Array(await file.arrayBuffer());
                 const updated = await invoke<AttachmentReference[]>(
                   "import_clipboard_image",
-                  { chatId, mimeType: file.type, data },
+                  data,
+                  {
+                    headers: {
+                      "x-sonne-chat-id": chatId,
+                      "x-sonne-mime-type": file.type,
+                    },
+                  },
                 );
                 onAttachmentsChange(updated);
               } catch (error) {

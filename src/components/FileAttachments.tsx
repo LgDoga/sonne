@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import ArchiveBrowser, { type ArchiveContextItem } from "./ArchiveBrowser";
-import { isArchiveName, processStoredAttachment } from "../fileReader";
+import { isArchiveName, processStoredAttachment, retryStoredAttachmentEmbeddings } from "../fileReader";
 
 export interface AttachmentReference {
   id: string;
@@ -54,7 +54,7 @@ export default function FileAttachments({
 
   const processingReferences = useRef(new Set<string>());
 
-  const [processingStatus, setProcessingStatus] = useState<Record<string, "processing" | "failed" | "completed">>({});
+  const [processingStatus, setProcessingStatus] = useState<Record<string, "processing" | "failed" | "embedding-failed" | "completed">>({});
   const [processingDetails, setProcessingDetails] = useState<Record<string, string>>({});
 
   useEffect(() => {
@@ -85,18 +85,25 @@ export default function FileAttachments({
         onProgress: (message) => {
           if (disposed) return;
           setProcessingDetails((current) => ({ ...current, [attachment.id]: message }));
+          if (message.startsWith("Текст і повнотекстовий пошук доступні; семантичний індекс відкладено:")) {
+            processingReferences.current.delete(attachment.id);
+            setProcessingStatus((current) => ({ ...current, [attachment.id]: "embedding-failed" }));
+          }
         },
       })
         .then(() => {
           if (disposed) return;
           setProcessingDetails((current) => {
+            if (current[attachment.id]?.startsWith("Текст і повнотекстовий пошук доступні; семантичний індекс відкладено:")) {
+              return current;
+            }
             const next = { ...current };
             delete next[attachment.id];
             return next;
           });
           setProcessingStatus((current) => ({
             ...current,
-            [attachment.id]: "completed",
+            [attachment.id]: current[attachment.id] === "embedding-failed" ? "embedding-failed" : "completed",
           }));
         })
         .catch((cause) => {
@@ -215,36 +222,48 @@ export default function FileAttachments({
   async function retryAttachment(attachment: AttachmentReference) {
     if (processingReferences.current.has(attachment.id)) return;
 
+    const retryingEmbedding = processingStatus[attachment.id] === "embedding-failed";
     processingReferences.current.add(attachment.id);
     setError("");
-    setProcessingStatus((current) => ({
-      ...current,
-      [attachment.id]: "processing",
-    }));
+    setProcessingStatus((current) => ({ ...current, [attachment.id]: "processing" }));
+
+    const input = {
+      id: attachment.id,
+      chatId: attachment.chatId || chatId,
+      attachmentVersionId: attachment.attachmentVersionId,
+      versionNumber: attachment.versionNumber,
+      fileName: attachment.fileName,
+      mimeType: attachment.mimeType,
+      originalSize: attachment.originalSize,
+      onProgress: (message: string) => {
+        setProcessingDetails((current) => ({ ...current, [attachment.id]: message }));
+        if (message.startsWith("Текст і повнотекстовий пошук доступні; семантичний індекс відкладено:")) {
+          processingReferences.current.delete(attachment.id);
+          setProcessingStatus((current) => ({ ...current, [attachment.id]: "embedding-failed" }));
+        }
+      },
+    };
 
     try {
-      await processStoredAttachment({
-        id: attachment.id,
-        chatId: attachment.chatId || chatId,
-        attachmentVersionId: attachment.attachmentVersionId,
-        versionNumber: attachment.versionNumber,
-        fileName: attachment.fileName,
-        mimeType: attachment.mimeType,
-        originalSize: attachment.originalSize,
-        onProgress: (message) => {
-          setProcessingDetails((current) => ({ ...current, [attachment.id]: message }));
-        },
-      });
+      if (retryingEmbedding) {
+        await retryStoredAttachmentEmbeddings(input);
+      } else {
+        await processStoredAttachment(input);
+      }
 
       setProcessingDetails((current) => {
+        if (current[attachment.id]?.startsWith("Текст і повнотекстовий пошук доступні; семантичний індекс відкладено:")) {
+          return current;
+        }
         const next = { ...current };
         delete next[attachment.id];
         return next;
       });
       setProcessingStatus((current) => ({
         ...current,
-        [attachment.id]: "completed",
+        [attachment.id]: current[attachment.id] === "embedding-failed" ? "embedding-failed" : "completed",
       }));
+      processingReferences.current.delete(attachment.id);
     } catch (cause) {
       processingReferences.current.delete(attachment.id);
       setProcessingDetails((current) => {
@@ -254,12 +273,13 @@ export default function FileAttachments({
       });
       setProcessingStatus((current) => ({
         ...current,
-        [attachment.id]: "failed",
+        [attachment.id]: retryingEmbedding ? "embedding-failed" : "failed",
       }));
 
-      const message =
-        cause instanceof Error
-          ? cause.message
+      const message = cause instanceof Error
+        ? cause.message
+        : retryingEmbedding
+          ? "Не вдалося повторно створити семантичний індекс."
           : "Не вдалося повторно обробити вкладення.";
       setError(`${attachment.fileName}: ${message}`);
     }
@@ -345,20 +365,22 @@ export default function FileAttachments({
                 <span className="file-attachment-size">
                   {formatFileSize(attachment.originalSize)}
                 </span>
-                {processingStatus[attachment.id] === "processing" && (
+                {(processingStatus[attachment.id] === "processing" || processingDetails[attachment.id]) && (
                   <span className="file-attachments-status">
                     {processingDetails[attachment.id] || "Обробка..."}
                   </span>
                 )}
-                {processingStatus[attachment.id] === "failed" && (
+                {(processingStatus[attachment.id] === "failed" || processingStatus[attachment.id] === "embedding-failed") && (
                   <>
-                    <span className="file-attachments-error">Помилка обробки</span>
+                    <span className="file-attachments-error">
+                      {processingStatus[attachment.id] === "embedding-failed" ? "Помилка семантичної індексації" : "Помилка обробки"}
+                    </span>
                     <button
                       type="button"
                       className="file-attachment-open"
                       onClick={() => void retryAttachment(attachment)}
                     >
-                      Повторити
+                      {processingStatus[attachment.id] === "embedding-failed" ? "Повторити індексацію" : "Повторити"}
                     </button>
                   </>
                 )}

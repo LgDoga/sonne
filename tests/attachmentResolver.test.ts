@@ -150,3 +150,57 @@ test("recognizes comprehensive requirement-by-requirement comparison", () => {
   assert.equal(isFullAttachmentComparisonRequest("Compare every requirement against the PDF"), true);
   assert.equal(isFullAttachmentComparisonRequest("Що написано на третій сторінці?"), false);
 });
+
+
+test("does not cap an explicit all-previous-files request at the ordinary shortlist size", () => {
+  const messages = Array.from({ length: 12 }, (_, index) => {
+    const id = `old-${index + 1}`;
+    return message(id, "chat-a", [file(`file-${index + 1}`, "chat-a", id, `Report-${index + 1}.pdf`)]);
+  });
+  const result = resolve("Використай усі попередні PDF", messages);
+
+  assert.equal(result.status, "resolved");
+  assert.equal(result.references.length, 12);
+  assert.equal(result.omittedCount, 0);
+});
+
+test("honors an explicit resolver result limit and reports every omitted file", () => {
+  const messages = Array.from({ length: 12 }, (_, index) => {
+    const id = `old-${index + 1}`;
+    return message(id, "chat-a", [file(`file-${index + 1}`, "chat-a", id, `Report-${index + 1}.pdf`)]);
+  });
+  const result = resolveConversationAttachmentReferences({
+    prompt: "Використай усі попередні PDF",
+    chatId: "chat-a",
+    history: messages,
+    maxResults: 5,
+  });
+
+  assert.equal(result.references.length, 5);
+  assert.equal(result.omittedCount, 7);
+});
+
+
+test("an explicit all-previous-files request reports archive attachments instead of silently filtering them", () => {
+  const messageId = "old-archive";
+  const messages = [message(messageId, "chat-a", [
+    file("file-a", "chat-a", messageId, "Report.pdf"),
+    file("file-b", "chat-a", messageId, "Source.zip"),
+  ])];
+  const result = resolve("Використай усі попередні файли", messages);
+
+  assert.equal(result.status, "resolved");
+  assert.deepEqual(result.references.map((item) => item.attachment.fileName), ["Report.pdf", "Source.zip"]);
+});
+
+
+test("an explicit all-files request is not narrowed to one filename mentioned as an example", () => {
+  const messages = [
+    message("old-1", "chat-a", [file("a", "chat-a", "old-1", "Report.pdf")]),
+    message("old-2", "chat-a", [file("b", "chat-a", "old-2", "Notes.docx")]),
+  ];
+  const result = resolve("Проаналізуй усі попередні файли, зокрема Report.pdf", messages);
+
+  assert.equal(result.status, "resolved");
+  assert.deepEqual(result.references.map((item) => item.attachment.fileName), ["Report.pdf", "Notes.docx"]);
+});

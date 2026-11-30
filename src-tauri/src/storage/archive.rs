@@ -935,7 +935,7 @@ fn query_archive_entries(
         .map_err(|e| format!("Cannot read archive entries: {e}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_archive_entries(
     state: tauri::State<'_, std::sync::Mutex<Storage>>,
     chat_id: String,
@@ -1002,15 +1002,15 @@ pub fn list_archive_entries(
 }
 
 #[tauri::command]
-pub fn read_archive_entry_chunk(
+pub async fn read_archive_entry_chunk(
     state: tauri::State<'_, std::sync::Mutex<Storage>>,
     chat_id: String,
     reference_id: String,
     entry_id: String,
     offset: u64,
     length: usize,
-) -> Result<Vec<u8>, String> {
-    const MAX_CHUNK_SIZE: usize = 256 * 1024;
+) -> Result<tauri::ipc::Response, String> {
+    const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
     if length == 0 || length > MAX_CHUNK_SIZE {
         return Err(format!(
@@ -1019,78 +1019,87 @@ pub fn read_archive_entry_chunk(
         ));
     }
 
-    let storage = state
-        .lock()
-        .map_err(|e| format!("Storage lock poisoned: {e}"))?;
+    // Resolve and open the immutable blob inside a lexical DB-lock scope. The file descriptor
+    // remains usable after the guard is dropped, and no non-Send guard crosses the await.
+    let file = {
+        let storage = state
+            .lock()
+            .map_err(|e| format!("Storage lock poisoned: {e}"))?;
 
-    let root_document_id: String = storage
-        .connection
-        .query_row(
-            "SELECT d.id
-         FROM attachment_references r
-         JOIN attachment_versions v ON v.id = r.attachment_version_id
-         JOIN extracted_documents d ON d.blob_sha256 = v.blob_sha256
-         WHERE r.id = ?1
-           AND r.chat_id = ?2
-           AND d.extractor = 'archive'
-           AND d.extractor_version = '1:root'
-         ORDER BY d.updated_at DESC
-         LIMIT 1",
-            params![reference_id, chat_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("Cannot resolve archive attachment: {e}"))?
-        .ok_or_else(|| "Archive is not available in this chat".to_string())?;
+        let root_document_id: String = storage
+            .connection
+            .query_row(
+                "SELECT d.id
+             FROM attachment_references r
+             JOIN attachment_versions v ON v.id = r.attachment_version_id
+             JOIN extracted_documents d ON d.blob_sha256 = v.blob_sha256
+             WHERE r.id = ?1
+               AND r.chat_id = ?2
+               AND d.extractor = 'archive'
+               AND d.extractor_version = '1:root'
+             ORDER BY d.updated_at DESC
+             LIMIT 1",
+                params![reference_id, chat_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Cannot resolve archive attachment: {e}"))?
+            .ok_or_else(|| "Archive is not available in this chat".to_string())?;
 
-    let blob_sha256: Option<String> = storage
-        .connection
-        .query_row(
-            "WITH RECURSIVE reachable_documents(id) AS (
-            SELECT ?1
-            UNION
-            SELECT ae.nested_document_id
-            FROM archive_entries ae
-            JOIN reachable_documents rd ON ae.document_id = rd.id
-            WHERE ae.nested_document_id IS NOT NULL
-         )
-         SELECT ae.blob_sha256
-         FROM archive_entries ae
-         WHERE ae.id = ?2
-           AND ae.document_id IN (SELECT id FROM reachable_documents)
-           AND ae.entry_type IN ('file', 'archive')
-           AND ae.extraction_status = 'completed'",
-            params![root_document_id, entry_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("Cannot resolve archive entry: {e}"))?
-        .flatten();
+        let blob_sha256: Option<String> = storage
+            .connection
+            .query_row(
+                "WITH RECURSIVE reachable_documents(id) AS (
+                SELECT ?1
+                UNION
+                SELECT ae.nested_document_id
+                FROM archive_entries ae
+                JOIN reachable_documents rd ON ae.document_id = rd.id
+                WHERE ae.nested_document_id IS NOT NULL
+             )
+             SELECT ae.blob_sha256
+             FROM archive_entries ae
+             WHERE ae.id = ?2
+               AND ae.document_id IN (SELECT id FROM reachable_documents)
+               AND ae.entry_type IN ('file', 'archive')
+               AND ae.extraction_status = 'completed'",
+                params![root_document_id, entry_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Cannot resolve archive entry: {e}"))?
+            .flatten();
 
-    let sha256 = blob_sha256.ok_or_else(|| {
-        "Archive entry is unavailable, unsupported, or does not belong to this archive".to_string()
-    })?;
+        let sha256 = blob_sha256.ok_or_else(|| {
+            "Archive entry is unavailable, unsupported, or does not belong to this archive"
+                .to_string()
+        })?;
 
-    let path = safe_blob_path(&storage, &sha256)?;
-    let mut file = File::open(path).map_err(|e| format!("Cannot open archive entry: {e}"))?;
+        let path = safe_blob_path(&storage, &sha256)?;
+        File::open(path).map_err(|e| format!("Cannot open archive entry: {e}"))?
+    };
 
-    let file_size = file
-        .metadata()
-        .map_err(|e| format!("Cannot inspect archive entry: {e}"))?
-        .len();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut file = file;
+        let file_size = file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect archive entry: {e}"))?
+            .len();
 
-    if offset > file_size {
-        return Err("Archive entry offset is out of bounds".into());
-    }
+        if offset > file_size {
+            return Err("Archive entry offset is out of bounds".into());
+        }
 
-    let bytes_to_read = (file_size - offset).min(length as u64) as usize;
+        let bytes_to_read = (file_size - offset).min(length as u64) as usize;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("Cannot seek archive entry: {e}"))?;
 
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("Cannot seek archive entry: {e}"))?;
+        let mut buffer = vec![0u8; bytes_to_read];
+        file.read_exact(&mut buffer)
+            .map_err(|e| format!("Cannot read archive entry: {e}"))?;
 
-    let mut buffer = vec![0u8; bytes_to_read];
-    file.read_exact(&mut buffer)
-        .map_err(|e| format!("Cannot read archive entry: {e}"))?;
-
-    Ok(buffer)
+        Ok(tauri::ipc::Response::new(buffer))
+    })
+    .await
+    .map_err(|e| format!("Archive entry read worker failed: {e}"))?
 }

@@ -49,10 +49,17 @@ export default function FilePreviewPane({
     setSearchResults([]);
 
     try {
-      const vectors = await createEmbeddings(OLLAMA_HOST, [query]);
-      const queryEmbedding = vectors[0];
-      if (!queryEmbedding || queryEmbedding.length !== 768) {
-        throw new Error("Не вдалося створити embedding пошукового запиту.");
+      let queryEmbedding: number[] | null = null;
+      try {
+        const vectors = await createEmbeddings(OLLAMA_HOST, [query]);
+        const candidate = vectors[0];
+        if (candidate?.length === 768 && candidate.every(Number.isFinite)) {
+          queryEmbedding = candidate;
+        } else {
+          console.warn("[Sonne Preview] Некоректний embedding; виконую FTS5-пошук.");
+        }
+      } catch (cause) {
+        console.warn("[Sonne Preview] Embedding недоступний; виконую FTS5-пошук:", cause);
       }
       const results = await invoke<DocumentSearchResult[]>(
         "search_attachment_documents",

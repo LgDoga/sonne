@@ -32,6 +32,7 @@ export type HistoricalAttachmentResolution = {
   omittedCount: number;
 };
 
+// Default shortlist for non-comprehensive references; explicit "all" requests bypass it.
 const MAX_REFERENCED_ATTACHMENTS = 8;
 
 function normalize(value: string): string {
@@ -79,6 +80,20 @@ function filenameMentioned(prompt: string, fileName: string): boolean {
   if (normalizedPrompt.includes(normalizedName)) return true;
   const stem = normalize(fileName.replace(/\.[^.]+$/u, ""));
   return stem.length >= 7 && normalizedPrompt.includes(stem);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function removeMentionedFilenames(
+  prompt: string,
+  files: readonly HistoricalAttachmentReference[],
+): string {
+  return files.reduce((result, file) => {
+    const escaped = escapeRegExp(file.attachment.fileName);
+    return escaped ? result.replace(new RegExp(escaped, "giu"), " ") : result;
+  }, prompt);
 }
 
 function userReferenceIntent(prompt: string): boolean {
@@ -132,6 +147,7 @@ export function resolveConversationAttachmentReferences(input: {
   if (!prompt || !input.chatId) return emptyResolution();
 
   const candidates: HistoricalAttachmentReference[] = [];
+  const allRequested = isAllRequest(prompt);
   let messageOrdinal = 0;
 
   for (const message of input.history) {
@@ -148,7 +164,7 @@ export function resolveConversationAttachmentReferences(input: {
         Boolean(attachment.attachmentVersionId) &&
         Number.isInteger(attachment.versionNumber) &&
         attachment.versionNumber > 0 &&
-        !isArchive(attachment),
+        (allRequested || !isArchive(attachment)),
       )
       .sort((left, right) => left.position - right.position);
 
@@ -167,9 +183,12 @@ export function resolveConversationAttachmentReferences(input: {
   const hasReferenceIntent = userReferenceIntent(prompt);
   if (named.length === 0 && !hasReferenceIntent) return emptyResolution();
 
-  let pool = named.length > 0
-    ? named
-    : candidates.filter((candidate) => matchesFileType(prompt, candidate.attachment));
+  const fileTypePrompt = allRequested ? removeMentionedFilenames(prompt, named) : prompt;
+  let pool = allRequested
+    ? candidates.filter((candidate) => matchesFileType(fileTypePrompt, candidate.attachment))
+    : named.length > 0
+      ? named
+      : candidates.filter((candidate) => matchesFileType(prompt, candidate.attachment));
 
   if (pool.length === 0) {
     return {
@@ -225,9 +244,15 @@ export function resolveConversationAttachmentReferences(input: {
     };
   }
 
-  const maxResults = Math.max(1, Math.min(input.maxResults ?? MAX_REFERENCED_ATTACHMENTS, MAX_REFERENCED_ATTACHMENTS));
-  const omittedCount = Math.max(0, selected.length - maxResults);
-  selected = selected.slice(0, maxResults);
+  // An explicit "all previous files" request is not silently cut to the
+  // ordinary conversational shortlist. Keep the small default only for
+  // non-comprehensive reference resolution; explicit limits remain honored.
+  const defaultLimit = allRequested ? selected.length : MAX_REFERENCED_ATTACHMENTS;
+  const safeMaxResults = Number.isFinite(input.maxResults)
+    ? Math.max(1, Math.floor(input.maxResults as number))
+    : Math.max(1, defaultLimit);
+  const omittedCount = Math.max(0, selected.length - safeMaxResults);
+  selected = selected.slice(0, safeMaxResults);
 
   return {
     status: "resolved",

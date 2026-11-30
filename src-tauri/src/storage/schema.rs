@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 pub const INITIAL_SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -376,9 +376,97 @@ ALTER TABLE extracted_documents ADD COLUMN processing_token TEXT;
 UPDATE storage_metadata SET value = '6' WHERE key = 'schema_version';
 "#;
 
+pub const MIGRATION_6_TO_7: &str = r#"
+-- Extraction is now independently complete before semantic embeddings are built.
+-- Keep the existing extracted_documents.status as the extraction state and store
+-- the per-model semantic indexing lifecycle in its own durable table.
+CREATE TABLE document_embedding_jobs (
+    document_id TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
+    processing_token TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    error_code TEXT,
+    error_message TEXT,
+    PRIMARY KEY (document_id, model_name),
+    FOREIGN KEY (document_id) REFERENCES extracted_documents(id) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_document_embedding_jobs_status
+ON document_embedding_jobs(status, updated_at);
+
+-- Historical successful documents are already fully indexed. Failed embedding
+-- jobs retain their failure diagnostic but become extraction-ready immediately.
+INSERT INTO document_embedding_jobs (
+    document_id, model_name, status, created_at, updated_at,
+    completed_at, error_code, error_message
+)
+SELECT
+    d.id,
+    'nomic-embed-text:latest',
+    CASE
+        WHEN d.status = 'failed' AND d.error_code = 'embedding_failed'
+            THEN 'failed'
+        WHEN d.status = 'completed'
+         AND (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id = d.id) > 0
+         AND (SELECT COUNT(*) FROM embeddings e
+              JOIN document_chunks c ON c.id = e.chunk_id
+              WHERE c.document_id = d.id
+                AND e.model_name = 'nomic-embed-text:latest')
+             = (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id = d.id)
+         AND (SELECT COUNT(*) FROM document_vectors_nomic v
+              JOIN document_chunks c ON c.id = v.chunk_id
+              WHERE c.document_id = d.id)
+             = (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id = d.id)
+            THEN 'completed'
+        ELSE 'pending'
+    END,
+    d.created_at,
+    d.updated_at,
+    CASE
+        WHEN d.status = 'completed'
+         AND (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id = d.id) > 0
+         AND (SELECT COUNT(*) FROM embeddings e
+              JOIN document_chunks c ON c.id = e.chunk_id
+              WHERE c.document_id = d.id
+                AND e.model_name = 'nomic-embed-text:latest')
+             = (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id = d.id)
+         AND (SELECT COUNT(*) FROM document_vectors_nomic v
+              JOIN document_chunks c ON c.id = v.chunk_id
+              WHERE c.document_id = d.id)
+             = (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id = d.id)
+            THEN COALESCE(d.processed_at, d.updated_at)
+        ELSE NULL
+    END,
+    CASE WHEN d.status = 'failed' AND d.error_code = 'embedding_failed'
+         THEN d.error_code ELSE NULL END,
+    CASE WHEN d.status = 'failed' AND d.error_code = 'embedding_failed'
+         THEN d.error_message ELSE NULL END
+FROM extracted_documents d
+WHERE d.status = 'completed'
+   OR (d.status = 'failed'
+       AND d.error_code = 'embedding_failed'
+       AND EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id));
+
+UPDATE extracted_documents
+SET status = 'completed',
+    processing_token = NULL,
+    processed_at = COALESCE(processed_at, updated_at),
+    error_code = NULL,
+    error_message = NULL
+WHERE status = 'failed'
+  AND error_code = 'embedding_failed'
+  AND EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = extracted_documents.id);
+
+UPDATE storage_metadata SET value = '7' WHERE key = 'schema_version';
+"#;
+
 #[cfg(test)]
 mod migration_tests {
-    use super::MIGRATION_5_TO_6;
+    use super::{MIGRATION_5_TO_6, MIGRATION_6_TO_7};
     use rusqlite::Connection;
 
     #[test]
@@ -413,5 +501,80 @@ mod migration_tests {
             .unwrap();
 
         assert_eq!(version, "6");
+    }
+
+    #[test]
+    fn migration_6_to_7_separates_extraction_and_embedding_states() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE extracted_documents (
+                id TEXT PRIMARY KEY, status TEXT NOT NULL,
+                processing_token TEXT, processed_at INTEGER,
+                updated_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+                error_code TEXT, error_message TEXT
+             );
+             CREATE TABLE document_chunks (id TEXT PRIMARY KEY, document_id TEXT NOT NULL);
+             CREATE TABLE embeddings (chunk_id TEXT NOT NULL, model_name TEXT NOT NULL);
+             CREATE TABLE document_vectors_nomic (chunk_id TEXT PRIMARY KEY);
+             CREATE TABLE storage_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO storage_metadata(key, value) VALUES ('schema_version', '6');
+             INSERT INTO extracted_documents VALUES
+                ('complete', 'completed', NULL, 900, 900, 100, NULL, NULL),
+                ('embedding-failed', 'failed', NULL, 800, 800, 100, 'embedding_failed', 'local model failed'),
+                ('extract-failed', 'failed', NULL, 700, 700, 100, 'extraction_failed', 'parser failed'),
+                ('partial', 'completed', NULL, 600, 600, 100, NULL, NULL);
+             INSERT INTO document_chunks VALUES
+                ('c1', 'complete'), ('c2', 'complete'),
+                ('c3', 'embedding-failed'), ('c4', 'partial');
+             INSERT INTO embeddings VALUES
+                ('c1', 'nomic-embed-text:latest'), ('c2', 'nomic-embed-text:latest');
+             INSERT INTO document_vectors_nomic VALUES ('c1'), ('c2');"
+        ).unwrap();
+
+        connection.execute_batch(MIGRATION_6_TO_7).unwrap();
+
+        let complete: String = connection
+            .query_row(
+                "SELECT status FROM document_embedding_jobs WHERE document_id = 'complete'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let failed: (String, Option<String>) = connection.query_row(
+            "SELECT status, error_code FROM document_embedding_jobs WHERE document_id = 'embedding-failed'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let extraction_status: (String, Option<String>, Option<String>) = connection.query_row(
+            "SELECT status, processing_token, error_code FROM extracted_documents WHERE id = 'embedding-failed'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        let partial: String = connection
+            .query_row(
+                "SELECT status FROM document_embedding_jobs WHERE document_id = 'partial'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let extraction_failed_jobs: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM document_embedding_jobs WHERE document_id = 'extract-failed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let version: String = connection
+            .query_row(
+                "SELECT value FROM storage_metadata WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(complete, "completed");
+        assert_eq!(failed, ("failed".into(), Some("embedding_failed".into())));
+        assert_eq!(extraction_status, ("completed".into(), None, None));
+        assert_eq!(partial, "pending");
+        assert_eq!(extraction_failed_jobs, 0);
+        assert_eq!(version, "7");
     }
 }

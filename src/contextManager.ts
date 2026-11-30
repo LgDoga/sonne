@@ -90,6 +90,8 @@ export type BoundedContextSection = {
   content: string;
   /** Higher-priority sections receive their share first. */
   priority?: number;
+  /** Keep this entire section intact when it fits; otherwise mark it truncated. */
+  preserveWhole?: boolean;
 };
 
 export type BoundedContextStats = {
@@ -225,14 +227,19 @@ export function buildBoundedContextPrompt(input: {
     const share = Math.floor(remaining / sectionsLeft);
     const header = `\n\n--- ${section.label.trim()} ---\n`;
     const headerTokens = estimateTokens(header);
-    const bodyBudget = Math.max(0, share - headerTokens);
+    const bodyBudget = Math.max(
+      0,
+      (section.preserveWhole ? remaining : share) - headerTokens,
+    );
 
     if (bodyBudget <= 0) {
       omittedSections += 1;
       continue;
     }
 
-    const body = truncateTextToTokenBudget(section.content, bodyBudget);
+    const body = section.preserveWhole && estimateTokens(section.content) <= bodyBudget
+      ? section.content
+      : truncateTextToTokenBudget(section.content, bodyBudget);
     if (!body) {
       omittedSections += 1;
       continue;
@@ -283,6 +290,38 @@ export function buildBoundedContextPrompt(input: {
 export function isFullDocumentSummaryRequest(prompt: string): boolean {
   const normalized = prompt.trim().toLocaleLowerCase("uk-UA").replace(/[.!?]+$/u, "").trim();
   return /(?:повн(?:ий|ого|у|е)\s+(?:огляд|підсумок|резюме|аналіз)|детальн(?:ий|ого|у)\s+(?:огляд|підсумок|аналіз)|усього\s+документа|весь\s+документ|усі\s+розділи|всі\s+розділи|повністю\s+проаналізуй|full\s+(?:document\s+)?summary|comprehensive\s+summary|entire\s+document|all\s+sections|summari[sz]e\s+(?:the\s+)?(?:whole|entire)\s+(?:file|document))/iu.test(normalized);
+}
+
+/**
+ * Detect an explicit request to inspect every attached/uploaded file.
+ * This is a full-coverage request: each file must receive its own complete
+ * Map-Reduce summary, not merely compete in one global top-K retrieval.
+ */
+export function isFullAttachmentAnalysisRequest(prompt: string): boolean {
+  const normalized = prompt.trim().toLocaleLowerCase("uk-UA");
+  // The scope word must qualify files/documents themselves, not merely
+  // "all embedded images" inside one document.
+  const hasAllFileScope =
+    /(?<![\p{L}\p{N}_])(?:усі|всі|кожен|кожна|кожне|кожного|кожну)[^.!?\n]{0,120}(?:прикріплен\w*|додан\w*|вкладен\w*|файл(?:и|ів|ам|ами|ах)?|документ(?:и|ів|ам|ами|ах)|вкладенн(?:я|ю|ям|ями|ях))(?![\p{L}\p{N}_])/iu.test(normalized) ||
+    /\b(?:all|every|each)\s+(?:of\s+the\s+)?(?:(?:attached|uploaded)\s+)?(?:files?|documents?|attachments?)\b/i.test(normalized) ||
+    /\b(?:attached|uploaded)\s+(?:files?|documents?|attachments?)\b[^.!?\n]{0,80}\b(?:all|every|each)\b/i.test(normalized);
+  const hasAnalysisIntent = /(?:проаналіз\w*|аналіз\w*|перевір\w*|розглян\w*|дослід\w*|порівня\w*|зістав\w*|оглян\w*|analy[sz]e|review|inspect|audit|compare|examine|summari[sz]e)/iu.test(normalized);
+  return hasAllFileScope && hasAnalysisIntent;
+}
+
+/** Detect image-focused prompts without suppressing document analysis. */
+export function isExplicitImageAnalysisRequest(prompt: string): boolean {
+  return /(?:проаналіз\w*|аналіз\w*|опиши|розглянь|що\s+на\s+зображенн|що\s+на\s+картин|analy[sz]e|describe|explain|what\s+is\s+in)/iu.test(prompt) &&
+    /(?:зображенн|картинк|image|images|picture|photo|фото)/iu.test(prompt);
+}
+
+/**
+ * True only when the image is the subject, rather than an image mentioned as
+ * one part of a document/file analysis request.
+ */
+export function isImageOnlyAnalysisRequest(prompt: string): boolean {
+  if (!isExplicitImageAnalysisRequest(prompt) || isFullAttachmentAnalysisRequest(prompt)) return false;
+  return !/(?:\b(?:pdf|docx|xlsx|xls|csv|md|markdown|txt|pptx|epub)\b|файл\w*|вкладенн\w*|документ\w*|таблиц\w*|аркуш\w*|слайд\w*|\bfile\b|\battachment\b|\bspreadsheet\b|\bworkbook\b|\bworksheet\b|\bpresentation\b|\bdocument\b)/iu.test(prompt);
 }
 
 // ------------------------------------------------------------
