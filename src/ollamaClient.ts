@@ -369,9 +369,13 @@ export async function createBackgroundVisionDescription(
       }],
       options: { temperature: 0, num_predict: VISION_CONFIG.descriptionMaxTokens },
     });
-    if (response.done_reason === "length" ||
-        (typeof response.eval_count === "number" &&
-         response.eval_count >= VISION_CONFIG.descriptionMaxTokens)) {
+    const terminal = response as typeof response & {
+      done_reason?: string;
+      eval_count?: number;
+    };
+    if (terminal.done_reason === "length" ||
+        (typeof terminal.eval_count === "number" &&
+         terminal.eval_count >= VISION_CONFIG.descriptionMaxTokens)) {
       throw new Error("Ollama обрізала опис зображення через ліміт виходу.");
     }
     return response.message.content.trim() || null;
