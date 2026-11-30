@@ -604,20 +604,22 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
                 // become visible to start_turn. The import gate is not held here.
                 let mut archive_errors = Vec::new();
                 let archives = batch.archives();
-                if !archives.is_empty() {
-                    let _archive_guard = ARCHIVE_GATE.blocking_lock();
-                    for archive in archives {
-                        if let Err(error) = super::archive::index_imported_archive(
-                            &mut worker,
-                            &archive.blob_sha256,
-                            &archive.file_name,
-                            &archive.extension,
-                        ) {
-                            archive_errors.push(format!(
-                                "Не вдалося проіндексувати архів {}: {}",
-                                archive.file_name, error
-                            ));
-                        }
+                let archive_guard = if archives.is_empty() {
+                    None
+                } else {
+                    Some(ARCHIVE_GATE.blocking_lock())
+                };
+                for archive in archives {
+                    if let Err(error) = super::archive::index_imported_archive(
+                        &mut worker,
+                        &archive.blob_sha256,
+                        &archive.file_name,
+                        &archive.extension,
+                    ) {
+                        archive_errors.push(format!(
+                            "Не вдалося проіндексувати архів {}: {}",
+                            archive.file_name, error
+                        ));
                     }
                 }
 
@@ -625,6 +627,7 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
                     let _import_guard = IMPORT_GATE.blocking_lock();
                     worker.commit_prepared_import(&chat_id, batch)
                 };
+                drop(archive_guard);
 
                 match committed {
                     Ok(attachments) => {
