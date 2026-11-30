@@ -1103,3 +1103,36 @@ pub async fn read_archive_entry_chunk(
     .await
     .map_err(|e| format!("Archive entry read worker failed: {e}"))?
 }
+
+
+#[cfg(test)]
+mod archive_format_tests {
+    use super::is_supported_archive_extension;
+
+    #[test]
+    fn accepts_formats_with_complete_backend_extractors() {
+        assert!(is_supported_archive_extension("zip", "documents.zip"));
+        assert!(is_supported_archive_extension("tar", "documents.tar"));
+        assert!(is_supported_archive_extension("tgz", "documents.tgz"));
+        assert!(is_supported_archive_extension("gz", "documents.tar.gz"));
+        assert!(is_supported_archive_extension("gz", "single-file.gz"));
+    }
+
+    #[test]
+    fn rejects_frontend_only_archive_formats() {
+        for (extension, file_name) in [
+            ("7z", "documents.7z"),
+            ("rar", "documents.rar"),
+            ("bz2", "documents.tar.bz2"),
+            ("xz", "documents.tar.xz"),
+            ("zst", "documents.tar.zst"),
+            ("lz4", "documents.tar.lz4"),
+            ("lzma", "documents.lzma"),
+        ] {
+            assert!(
+                !is_supported_archive_extension(extension, file_name),
+                "unexpectedly accepted {file_name}"
+            );
+        }
+    }
+}
