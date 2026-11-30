@@ -127,9 +127,9 @@ impl Storage {
         &mut self,
         chat_id: &str,
         paths: Vec<PathBuf>,
-    ) -> Result<(Vec<AttachmentReferenceRecord>, Vec<PreparedArchive>), String> {
+    ) -> Result<Vec<PreparedArchive>, String> {
         if paths.is_empty() {
-            return Ok((self.list_composer_attachments(chat_id)?, Vec::new()));
+            return Ok(Vec::new());
         }
 
         if paths.len() > MAX_IMPORT_FILES {
@@ -402,7 +402,7 @@ impl Storage {
             })
             .collect();
 
-        Ok((self.list_composer_attachments(chat_id)?, archives))
+        Ok(archives)
     }
 }
 
@@ -553,7 +553,7 @@ pub async fn import_clipboard_image(
 fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) {
     tauri::async_runtime::spawn_blocking(move || {
         let result = (|| -> Result<
-            (Vec<AttachmentReferenceRecord>, Vec<PreparedArchive>, Storage),
+            (Vec<PreparedArchive>, Storage),
             String,
         > {
             let _import_guard = IMPORT_GATE.blocking_lock();
@@ -564,12 +564,12 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
             let mut worker = storage.open_worker()?;
             drop(storage);
 
-            let imported = worker.import_selected_paths(&chat_id, paths)?;
-            Ok((imported.0, imported.1, worker))
+            let archives = worker.import_selected_paths(&chat_id, paths)?;
+            Ok((archives, worker))
         })();
 
         match result {
-            Ok((_attachments, archives, mut worker)) => {
+            Ok((archives, mut worker)) => {
                 // Archive indexing runs after the import gate is released. A
                 // separate gate coordinates it only with operations that can delete
                 // the source attachment; start_turn never waits for this gate.
