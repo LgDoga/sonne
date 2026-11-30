@@ -1104,7 +1104,6 @@ pub async fn read_archive_entry_chunk(
     .map_err(|e| format!("Archive entry read worker failed: {e}"))?
 }
 
-
 #[cfg(test)]
 mod archive_format_tests {
     use super::is_supported_archive_extension;
