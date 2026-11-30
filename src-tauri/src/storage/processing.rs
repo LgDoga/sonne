@@ -983,13 +983,12 @@ pub async fn save_extracted_document_binary(
     state: State<'_, Mutex<Storage>>,
     request: Request<'_>,
 ) -> Result<SavedDocumentRecord, String> {
-    let payload = match request.body() {
-        InvokeBody::Raw(bytes) => bytes.to_vec(),
+    let input = match request.body() {
+        InvokeBody::Raw(bytes) => decode_extracted_document_binary_payload(bytes)?,
         InvokeBody::Json(_) => {
             return Err("Extracted document upload requires a raw binary request body".into());
         }
     };
-    let input = decode_extracted_document_binary_payload(&payload)?;
     let worker = {
         let storage = state
             .lock()
