@@ -54,15 +54,18 @@ const FILE_TYPES: Readonly<Record<string, SupportedFileType>> = {
   pdf: "pdf",
 
   docx: "document",
+  docm: "document",
   odt: "document",
   rtf: "document",
 
   xlsx: "spreadsheet",
+  xlsm: "spreadsheet",
   ods: "spreadsheet",
   csv: "spreadsheet",
   tsv: "spreadsheet",
 
   pptx: "presentation",
+  pptm: "presentation",
   odp: "presentation",
 
   epub: "epub",
@@ -934,8 +937,7 @@ function flattenChartData(value: unknown): string {
   return lines.join("\n").slice(0, 180000);
 }
 
-const MAX_BACKGROUND_VISION_IMAGES = VISION_CONFIG.backgroundMaxImages;
-const MAX_BACKGROUND_VISION_BYTES = VISION_CONFIG.backgroundMaxBytes;
+const MAX_BACKGROUND_VISION_BYTES = MAX_DOCUMENT_ASSET_BYTES;
 const MAX_ASSET_METADATA_BYTES = 256 * 1024;
 
 async function addBackgroundVisionDescriptions(
@@ -952,7 +954,9 @@ async function addBackgroundVisionDescriptions(
     return ["image/png", "image/jpeg", "image/webp"].includes(mimeType) ||
       /\.(png|jpe?g|webp)$/.test(fileName);
   });
-  const selectedCandidates = candidates.slice(0, MAX_BACKGROUND_VISION_IMAGES);
+  // Process every eligible image in document order. The aggregate byte budget
+  // is the resource guard; a fixed image-count cap silently omitted later pages.
+  const selectedCandidates = candidates;
   const totalCandidates = selectedCandidates.length;
 
   for (const asset of selectedCandidates) {
@@ -963,7 +967,7 @@ async function addBackgroundVisionDescriptions(
       continue;
     }
     if (processedBytes + imageBytes.byteLength > MAX_BACKGROUND_VISION_BYTES) {
-      onProgress?.("Фоновий Vision (Gemma 3): досягнуто ліміт 20 MiB; решту залишено для аналізу за запитом");
+      onProgress?.(`Фоновий Vision (Gemma 3): досягнуто сумарний ліміт ${Math.round(MAX_BACKGROUND_VISION_BYTES / 1024 / 1024)} MiB; решту залишено для аналізу за запитом`);
       continue;
     }
 
@@ -1015,10 +1019,6 @@ async function addBackgroundVisionDescriptions(
       });
       onProgress?.(`Фоновий Vision (Gemma 3): помилка зображення ${asset.ordinal + 1} (${processedImages}/${totalCandidates})`);
     }
-  }
-
-  if (candidates.length > selectedCandidates.length) {
-    onProgress?.(`Фоновий Vision (Gemma 3): ${processedImages}/${totalCandidates} оброблено; ${candidates.length - selectedCandidates.length} залишено для аналізу за запитом`);
   }
 
   return result;
