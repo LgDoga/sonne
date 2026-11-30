@@ -4956,18 +4956,22 @@ mod binary_document_ipc_tests {
     #[test]
     fn rejects_asset_manifest_mismatch_and_trailing_bytes() {
         assert!(
-            super::decode_extracted_document_binary_payload(&framed(header(vec![]), &[1, 2, 3])).is_err()
+            super::decode_extracted_document_binary_payload(&framed(header(vec![]), &[1, 2, 3]))
+                .is_err()
         );
         assert!(
-            super::decode_extracted_document_binary_payload(&framed(header(vec![2]), &[1, 2, 3])).is_err()
+            super::decode_extracted_document_binary_payload(&framed(header(vec![2]), &[1, 2, 3]))
+                .is_err()
         );
     }
 
     #[test]
     fn restores_raw_asset_bytes_and_metadata() {
-        let decoded =
-            super::decode_extracted_document_binary_payload(&framed(header(vec![4]), &[0, 1, 2, 255]))
-                .unwrap();
+        let decoded = super::decode_extracted_document_binary_payload(&framed(
+            header(vec![4]),
+            &[0, 1, 2, 255],
+        ))
+        .unwrap();
         assert_eq!(decoded.assets.len(), 1);
         assert_eq!(decoded.assets[0].data, vec![0, 1, 2, 255]);
         assert_eq!(decoded.chunks[0].content, "hello");
