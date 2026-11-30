@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { mapOfficeChunksToIndex } from "./documentChunking";
+import { encodeExtractedDocumentBinaryPayload } from "./documentBinaryIpc";
 import { OfficeParser } from "officeparser";
 import { createWorker } from "tesseract.js";
 
@@ -193,7 +195,7 @@ export interface StoredAttachmentInput {
 }
 
 export const EXTRACTOR_ID = "sonne-unified";
-export const EXTRACTOR_VERSION = "officeparser-8.9.0_tesseract-7.0.0_assets-v4-on-demand-vision";
+export const EXTRACTOR_VERSION = "officeparser-8.9.0_tesseract-7.0.0_assets-v5-structured-binary-ipc";
 const STORED_READ_CHUNK_SIZE = 4 * 1024 * 1024;
 const INDEX_CHUNK_TARGET_TOKENS = 800;
 const INDEX_CHUNK_OVERLAP_TOKENS = 120;
@@ -217,8 +219,8 @@ type IndexChunk = {
   sectionKey: string;
   content: string;
   tokenCount: number;
-  startOffset: number;
-  endOffset: number;
+  startOffset: number | null;
+  endOffset: number | null;
   chunkType: string;
   metadata?: Record<string, unknown>;
 };
@@ -229,7 +231,7 @@ type ExtractedAsset = {
   mimeType: string | null;
   fileName: string | null;
   ordinal: number;
-  data: number[];
+  data: Uint8Array;
   metadata: Record<string, unknown> | null;
 };
 
@@ -743,7 +745,7 @@ function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
       mimeType,
       fileName: name,
       ordinal: index,
-      data: Array.from(bytes),
+      data: bytes,
       metadata: Object.keys(metadata).length ? metadata : null,
     });
     totalBytes = nextTotal;
@@ -764,6 +766,7 @@ async function extractStoredFile(
   type: SupportedFileType;
   content: string;
   sections: IndexSection[];
+  chunks: IndexChunk[];
   assets: ExtractedAsset[];
   metadata: Record<string, unknown>;
 }> {
@@ -823,13 +826,48 @@ async function extractStoredFile(
     };
     addParserWarnings((ast as Record<string, unknown>).warnings, "OfficeParser");
     addParserWarnings((result as unknown as Record<string, unknown>).messages, "OfficeParser conversion");
+    const extension = extensionOf(file.name);
+    const splitBy = extension === "pdf" ? "page"
+      : ["xlsx", "xlsm", "ods", "csv", "tsv"].includes(extension) ? "sheet"
+        : ["pptx", "pptm", "odp"].includes(extension) ? "slide"
+          : ["docx", "docm", "odt", "rtf"].includes(extension) ? "heading"
+            : "paragraph";
+    const nativeWarnings: string[] = [];
+    let nativeChunks: IndexChunk[] = [];
+    let nativeSections: IndexSection[] = [];
+    try {
+      const chunkResult = await (ast as unknown as {
+        to: (format: "chunks", config: unknown) => Promise<{ value: unknown; messages?: unknown }>;
+      }).to("chunks", {
+        chunksConfig: {
+          strategy: "document-structure",
+          splitBy,
+          maxChunkSize: INDEX_CHUNK_TARGET_SIZE,
+          tableSplitStrategy: "row",
+          includeMetadata: true,
+          addStartIndex: true,
+        },
+      });
+      addParserWarnings(chunkResult.messages, "OfficeParser chunks");
+      const mapped = mapOfficeChunksToIndex(Array.isArray(chunkResult.value) ? chunkResult.value : []);
+      nativeChunks = mapped.chunks;
+      nativeSections = mapped.sections.filter((section) => section.key !== "root");
+      if (!nativeChunks.length) {
+        nativeWarnings.push("OfficeParser не повернув структурованих фрагментів; застосовано резервне розбиття Markdown.");
+      }
+    } catch (error) {
+      nativeWarnings.push(`Структуроване розбиття OfficeParser не вдалося: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
     if (parserWarnings.length) metadata.parserWarnings = parserWarnings;
+    if (nativeWarnings.length) metadata.chunkingWarnings = nativeWarnings;
     if (assetExtraction.warnings.length) metadata.assetExtractionWarnings = assetExtraction.warnings;
 
     return {
       type,
       content: result.value,
-      sections,
+      sections: [...sections, ...nativeSections],
+      chunks: nativeChunks.length ? nativeChunks : splitIntoChunks(result.value),
       assets: assetExtraction.assets,
       metadata,
     };
@@ -857,7 +895,7 @@ async function extractStoredFile(
         mimeType: file.type || null,
         fileName: file.name,
         ordinal: 0,
-        data: Array.from(bytes),
+        data: bytes,
         metadata: ocrText.trim() ? { ocrText: ocrText.trim() } : null,
       });
     } else {
@@ -876,6 +914,7 @@ async function extractStoredFile(
         title: file.name,
         ordinal: 0,
       }],
+      chunks: splitIntoChunks(ocrText.trim() || `Зображення: ${file.name}`),
       assets,
       metadata,
     };
@@ -896,6 +935,7 @@ async function extractStoredFile(
       title: file.name,
       ordinal: 0,
     }],
+    chunks: splitIntoChunks(result.content),
     assets: [],
     metadata: {
       fileName: file.name,
@@ -1496,7 +1536,7 @@ async function processStoredAttachmentOnce(
       onProgress?.("Підготовка пошукових фрагментів…");
 
       const chunks = [
-        ...splitIntoChunks(extracted.content),
+        ...extracted.chunks,
         ...createAssetIndexChunks(visionAssets),
       ];
 
@@ -1510,33 +1550,29 @@ async function processStoredAttachmentOnce(
 
       await renewClaim();
 
+      const binaryPayload = encodeExtractedDocumentBinaryPayload({
+        ...statusArgs,
+        processingToken,
+        detectedFormat: extensionOf(attachment.fileName),
+        language: "eng+ukr",
+        metadata: {
+          ...extracted.metadata,
+          fileName: attachment.fileName,
+          mimeType: attachment.mimeType,
+          parserType: "officeparser",
+        },
+        sourceSize: attachment.originalSize,
+        sections: extracted.sections,
+        chunks,
+        assets: visionAssets,
+      });
       const saved = await invoke<{
         documentId: string;
         assetCount: number;
         assetWarningCount: number;
         assetWarnings: string[];
         assetWarningsOmitted: number;
-      }>(
-        "save_extracted_document",
-        {
-          input: {
-            ...statusArgs,
-            processingToken,
-            detectedFormat: extensionOf(attachment.fileName),
-            language: "eng+ukr",
-            metadata: {
-              ...extracted.metadata,
-              fileName: attachment.fileName,
-              mimeType: attachment.mimeType,
-              parserType: "officeparser",
-            },
-            sourceSize: attachment.originalSize,
-            sections: extracted.sections,
-            chunks,
-            assets: visionAssets,
-          },
-        },
-      );
+      }>("save_extracted_document_binary", binaryPayload);
 
       if (saved.assetWarningCount > 0) {
         onProgress?.(
