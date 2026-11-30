@@ -103,14 +103,21 @@ struct PreparedAttachment {
     mime_type: String,
 }
 
+#[derive(Debug, Clone)]
+struct PreparedArchive {
+    blob_sha256: String,
+    file_name: String,
+    extension: String,
+}
+
 impl Storage {
     fn import_selected_paths(
         &mut self,
         chat_id: &str,
         paths: Vec<PathBuf>,
-    ) -> Result<Vec<AttachmentReferenceRecord>, String> {
+    ) -> Result<(Vec<AttachmentReferenceRecord>, Vec<PreparedArchive>), String> {
         if paths.is_empty() {
-            return self.list_composer_attachments(chat_id);
+            return Ok((self.list_composer_attachments(chat_id)?, Vec::new()));
         }
 
         if paths.len() > MAX_IMPORT_FILES {
@@ -371,20 +378,19 @@ impl Storage {
             return Err(message);
         }
 
-        for item in &prepared {
-            if super::archive::is_supported_archive_extension(&item.extension, &item.file_name) {
-                if let Err(error) = super::archive::index_imported_archive(
-                    self,
-                    &item.blob_sha256,
-                    &item.file_name,
-                    &item.extension,
-                ) {
-                    eprintln!("Archive indexing failed for {}: {}", item.file_name, error);
-                }
-            }
-        }
+        let archives = prepared
+            .iter()
+            .filter(|item| {
+                super::archive::is_supported_archive_extension(&item.extension, &item.file_name)
+            })
+            .map(|item| PreparedArchive {
+                blob_sha256: item.blob_sha256.clone(),
+                file_name: item.file_name.clone(),
+                extension: item.extension.clone(),
+            })
+            .collect();
 
-        self.list_composer_attachments(chat_id)
+        Ok((self.list_composer_attachments(chat_id)?, archives))
     }
 }
 
@@ -534,7 +540,10 @@ pub async fn import_clipboard_image(
 
 fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) {
     tauri::async_runtime::spawn_blocking(move || {
-        let result = (|| -> Result<Vec<AttachmentReferenceRecord>, String> {
+        let result = (|| -> Result<
+            (Vec<AttachmentReferenceRecord>, Vec<PreparedArchive>, Storage),
+            String,
+        > {
             let _import_guard = IMPORT_GATE.blocking_lock();
             let state = app.state::<Mutex<Storage>>();
             let storage = state
@@ -543,11 +552,27 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
             let mut worker = storage.open_worker()?;
             drop(storage);
 
-            worker.import_selected_paths(&chat_id, paths)
+            let imported = worker.import_selected_paths(&chat_id, paths)?;
+            Ok((imported.0, imported.1, worker))
         })();
 
         match result {
-            Ok(attachments) => {
+            Ok((attachments, archives, mut worker)) => {
+                // Archive indexing runs after the import gate is released. It uses
+                // its own SQLite worker connection and cannot block start_turn.
+                for archive in archives {
+                    if let Err(error) = super::archive::index_imported_archive(
+                        &mut worker,
+                        &archive.blob_sha256,
+                        &archive.file_name,
+                        &archive.extension,
+                    ) {
+                        let _ = app.emit(
+                            "attachments-import-error",
+                            format!("Не вдалося проіндексувати архів {}: {}", archive.file_name, error),
+                        );
+                    }
+                }
                 let _ = app.emit("attachments-imported", attachments);
             }
             Err(error) => {
