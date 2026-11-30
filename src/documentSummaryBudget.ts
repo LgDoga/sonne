@@ -140,3 +140,85 @@ export function reachedSummaryOutputLimit(
     Number.isFinite(evalCount) &&
     evalCount >= maxOutputTokens;
 }
+
+export class SummaryOutputLimitError extends Error {
+  constructor(message = "The model truncated its summary output.") {
+    super(message);
+    this.name = "SummaryOutputLimitError";
+  }
+}
+
+export type AdaptiveSummaryResult<T> = {
+  content: string;
+  items: T[];
+};
+
+const MAX_ADAPTIVE_SUMMARY_DEPTH = 24;
+const MAX_ADAPTIVE_SUMMARY_PARTS = 512;
+
+/**
+ * Retry a truncated group by bisecting it. A single oversized item's content is
+ * split and summarized in bounded pieces, then reassembled as one result so
+ * source coverage remains attached to the original item.
+ */
+export async function generateAdaptiveSummaryGroup<T>(
+  items: readonly T[],
+  render: (group: readonly T[]) => string,
+  generate: (prompt: string) => Promise<string>,
+  splitSingleItem: (item: T) => T[],
+  depth = 0,
+): Promise<AdaptiveSummaryResult<T>[]> {
+  if (items.length === 0) {
+    throw new Error("Cannot summarize an empty group.");
+  }
+
+  try {
+    const content = (await generate(render(items))).trim();
+    if (!content) throw new Error("The model returned an empty summary.");
+    return [{ content, items: [...items] }];
+  } catch (error) {
+    if (!(error instanceof SummaryOutputLimitError)) throw error;
+    if (depth >= MAX_ADAPTIVE_SUMMARY_DEPTH) {
+      throw new Error("Adaptive summary retry reached its maximum split depth.", { cause: error });
+    }
+
+    if (items.length > 1) {
+      const midpoint = Math.floor(items.length / 2);
+      const left = await generateAdaptiveSummaryGroup(
+        items.slice(0, midpoint), render, generate, splitSingleItem, depth + 1,
+      );
+      const right = await generateAdaptiveSummaryGroup(
+        items.slice(midpoint), render, generate, splitSingleItem, depth + 1,
+      );
+      const combined = [...left, ...right];
+      if (combined.length > MAX_ADAPTIVE_SUMMARY_PARTS) {
+        throw new Error("Adaptive summary produced too many continuation parts.", { cause: error });
+      }
+      return combined;
+    }
+
+    const smallerItems = splitSingleItem(items[0]);
+    if (smallerItems.length < 2) {
+      throw new Error("A truncated summary input could not be split any further.", { cause: error });
+    }
+    const fragments: string[] = [];
+    for (const smallerItem of smallerItems) {
+      const result = await generateAdaptiveSummaryGroup(
+        [smallerItem], render, generate, splitSingleItem, depth + 1,
+      );
+      fragments.push(...result.map((part) => part.content));
+      if (fragments.length > MAX_ADAPTIVE_SUMMARY_PARTS) {
+        throw new Error("Adaptive summary produced too many continuation fragments.", { cause: error });
+      }
+    }
+
+    // Keep the original source item as the coverage unit. The text is retained
+    // in order, even when the model cannot safely compress the whole item.
+    return [{
+      content: fragments.map((part, index) =>
+        `### Частина ${index + 1}/${fragments.length}\n\n${part}`,
+      ).join("\n\n"),
+      items: [items[0]],
+    }];
+  }
+}
