@@ -5,7 +5,7 @@ const MAX_ASSET_BYTES = 16 * 1024 * 1024;
 const MAX_TOTAL_ASSET_BYTES = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES = 64 * 1024 * 1024;
 
-type BinaryAsset = { data: Uint8Array; [key: string]: unknown };
+type BinaryAsset = { data: Uint8Array };
 
 /** Frame JSON metadata and raw asset bytes for Tauri's raw IPC request body. */
 export function encodeExtractedDocumentBinaryPayload<T extends { assets: BinaryAsset[] }>(input: T): Uint8Array {
