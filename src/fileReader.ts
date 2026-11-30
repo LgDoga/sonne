@@ -8,7 +8,6 @@ import {
   createBackgroundEmbeddings,
   createBackgroundVisionDescription,
   OLLAMA_HOST,
-  VISION_CONFIG,
   VISION_PROMPT_VERSION,
 } from "./ollamaClient";
 export type SupportedFileType =
@@ -824,9 +823,8 @@ async function extractStoredFile(
         }
       }
     };
-    addParserWarnings((ast as Record<string, unknown>).warnings, "OfficeParser");
+    addParserWarnings((ast as unknown as Record<string, unknown>).warnings, "OfficeParser");
     addParserWarnings((result as unknown as Record<string, unknown>).messages, "OfficeParser conversion");
-    const extension = extensionOf(file.name);
     const splitBy = extension === "pdf" ? "page"
       : ["xlsx", "xlsm", "ods", "csv", "tsv"].includes(extension) ? "sheet"
         : ["pptx", "pptm", "odp"].includes(extension) ? "slide"
