@@ -179,7 +179,9 @@ export async function generateAdaptiveSummaryGroup<T>(
   } catch (error) {
     if (!(error instanceof SummaryOutputLimitError)) throw error;
     if (depth >= MAX_ADAPTIVE_SUMMARY_DEPTH) {
-      throw new Error("Adaptive summary retry reached its maximum split depth.", { cause: error });
+      const failure = new Error("Adaptive summary retry reached its maximum split depth.");
+      (failure as Error & { cause?: unknown }).cause = error;
+      throw failure;
     }
 
     if (items.length > 1) {
@@ -192,7 +194,9 @@ export async function generateAdaptiveSummaryGroup<T>(
       );
       const combined = [...left, ...right];
       if (combined.length > MAX_ADAPTIVE_SUMMARY_PARTS) {
-        throw new Error("Adaptive summary produced too many continuation parts.", { cause: error });
+        const failure = new Error("Adaptive summary produced too many continuation parts.");
+        (failure as Error & { cause?: unknown }).cause = error;
+        throw failure;
       }
       return combined;
     }
@@ -208,7 +212,9 @@ export async function generateAdaptiveSummaryGroup<T>(
       );
       fragments.push(...result.map((part) => part.content));
       if (fragments.length > MAX_ADAPTIVE_SUMMARY_PARTS) {
-        throw new Error("Adaptive summary produced too many continuation fragments.", { cause: error });
+        const failure = new Error("Adaptive summary produced too many continuation fragments.");
+        (failure as Error & { cause?: unknown }).cause = error;
+        throw failure;
       }
     }
 
