@@ -87,7 +87,8 @@ pub async fn delete_chat(
     state: State<'_, Mutex<Storage>>,
     chat_id: String,
 ) -> Result<bool, String> {
-    super::import::with_import_and_archive_gates(|| lock_storage(&state)?.delete_chat(&chat_id)).await
+    super::import::with_import_and_archive_gates(|| lock_storage(&state)?.delete_chat(&chat_id))
+        .await
 }
 
 #[tauri::command(async)]
@@ -181,6 +182,8 @@ pub async fn rewind_chat(
     chat_id: String,
     message_id: String,
 ) -> Result<(), String> {
-    super::import::with_import_and_archive_gates(|| lock_storage(&state)?.rewind_chat(&chat_id, &message_id))
-        .await
+    super::import::with_import_and_archive_gates(|| {
+        lock_storage(&state)?.rewind_chat(&chat_id, &message_id)
+    })
+    .await
 }
