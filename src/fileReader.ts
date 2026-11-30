@@ -1523,8 +1523,6 @@ function attachmentEmbeddingKey(attachment: StoredAttachmentInput): string {
 async function processStoredAttachmentEmbeddingsOnce(
   attachment: StoredAttachmentInput,
 ): Promise<void> {
-  if (isArchiveName(attachment.fileName)) return;
-
   const statusArgs = {
     chatId: attachment.chatId,
     referenceId: attachment.id,
@@ -1714,10 +1712,6 @@ async function processStoredAttachmentOnce(
   const onProgress = attachment.onProgress;
   onProgress?.("Витягування тексту, структури та зображень…");
 
-  if (isArchiveName(attachment.fileName)) {
-    return { status: "skipped" };
-  }
-
   const statusArgs = {
     chatId: attachment.chatId,
     referenceId: attachment.id,
@@ -1841,8 +1835,9 @@ async function processStoredAttachmentOnce(
 
       await renewClaim();
 
-      const file = await loadStoredAttachment(attachment);
-      const extracted = await extractStoredFile(file);
+      const extracted = isArchiveName(attachment.fileName)
+        ? await extractStoredArchive(attachment)
+        : await extractStoredFile(await loadStoredAttachment(attachment));
       const visionAssets = await addBackgroundVisionDescriptions(
         extracted.assets,
         onProgress,
