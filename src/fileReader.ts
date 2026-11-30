@@ -1004,9 +1004,9 @@ async function extractStoredArchive(
             sectionKey: asset.sectionKey
               ? keyMap.get(asset.sectionKey) ?? entrySectionKey
               : entrySectionKey,
-            fileName: asset.fileName
+            fileName: (asset.fileName
               ? `${displayPath} · ${asset.fileName}`
-              : displayPath,
+              : displayPath).slice(0, 512),
             ordinal: assets.length,
             metadata: {
               ...(asset.metadata ?? {}),
@@ -1052,8 +1052,8 @@ async function extractStoredArchive(
     });
   }
 
-  if (omittedWarnings > 0) {
-    warn(`Ще ${omittedWarnings} попереджень не показано.`);
+  if (omittedWarnings > 0 && warnings.length < MAX_ARCHIVE_WARNING_COUNT) {
+    warnings.push(`Ще ${omittedWarnings} попереджень не показано.`);
   }
 
   return {
