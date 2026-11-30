@@ -992,6 +992,8 @@ pub async fn save_extracted_document_binary(
             return Err("Extracted document upload requires a raw binary request body".into());
         }
     };
+    drop(request);
+
     let worker = {
         let storage = state
             .lock()
