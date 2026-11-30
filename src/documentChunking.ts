@@ -21,7 +21,7 @@ export function mapOfficeChunksToIndex(values: unknown[]): { sections: IndexSect
   const sections: IndexSection[] = [{ key: "root", parentKey: null, sectionType: "root", title: "Документ", ordinal: 0 }];
   const lookup = new Map<string, string>();
   const ensure = (parentKey: string, type: string, title: string, metadata: Record<string, unknown>): string => {
-    const identity = JSON.stringify([type, title]);
+    const identity = JSON.stringify([parentKey, type, title]);
     const previous = lookup.get(identity);
     if (previous) return previous;
     if (sections.length >= MAX_SECTIONS + 1) return parentKey;
