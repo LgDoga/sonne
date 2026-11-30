@@ -560,6 +560,7 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
             Ok((attachments, archives, mut worker)) => {
                 // Archive indexing runs after the import gate is released. It uses
                 // its own SQLite worker connection and cannot block start_turn.
+                let mut archive_errors = Vec::new();
                 for archive in archives {
                     if let Err(error) = super::archive::index_imported_archive(
                         &mut worker,
@@ -567,13 +568,16 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
                         &archive.file_name,
                         &archive.extension,
                     ) {
-                        let _ = app.emit(
-                            "attachments-import-error",
-                            format!("Не вдалося проіндексувати архів {}: {}", archive.file_name, error),
-                        );
+                        archive_errors.push(format!(
+                            "Не вдалося проіндексувати архів {}: {}",
+                            archive.file_name, error
+                        ));
                     }
                 }
                 let _ = app.emit("attachments-imported", attachments);
+                for error in archive_errors {
+                    let _ = app.emit("attachments-import-error", error);
+                }
             }
             Err(error) => {
                 // Keep the frontend draft synchronized even after a failed batch.
