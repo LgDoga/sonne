@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import ArchiveBrowser, { type ArchiveContextItem } from "./ArchiveBrowser";
-import { isArchiveName, processStoredAttachment, retryStoredAttachmentEmbeddings } from "../fileReader";
+import { processStoredAttachment, retryStoredAttachmentEmbeddings } from "../fileReader";
 
 export interface AttachmentReference {
   id: string;
@@ -61,7 +61,6 @@ export default function FileAttachments({
     let disposed = false;
 
     const pending = attachments.filter((attachment) => {
-      if (isArchiveName(attachment.fileName)) return false;
       if (processingReferences.current.has(attachment.id)) return false;
 
       processingReferences.current.add(attachment.id);
