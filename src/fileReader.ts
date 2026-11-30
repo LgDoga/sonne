@@ -786,7 +786,7 @@ type ArchiveEntryRecord = {
 const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
 const MAX_ARCHIVE_TEXT_BYTES = 30 * 1024 * 1024;
 const MAX_ARCHIVE_SECTION_COUNT = 9_000;
-const MAX_ARCHIVE_CHUNK_COUNT = 50_000;
+const MAX_ARCHIVE_CHUNK_COUNT = 49_999;
 const MAX_ARCHIVE_WARNING_COUNT = 100;
 
 async function readArchiveEntryFile(
@@ -1058,6 +1058,22 @@ async function extractStoredArchive(
 
   if (omittedWarnings > 0 && warnings.length < MAX_ARCHIVE_WARNING_COUNT) {
     warnings.push(`Ще ${omittedWarnings} попереджень не показано.`);
+  }
+  if (warnings.length > 0 && chunks.length < MAX_ARCHIVE_CHUNK_COUNT) {
+    const diagnostics = [
+      `Діагностика індексації архіву ${attachment.fileName}`,
+      `Оброблено елементів: ${entryCount}`,
+      ...warnings.map((warning) => `- ${warning}`),
+    ].join("\n");
+    chunks.push({
+      sectionKey: "root",
+      content: diagnostics,
+      tokenCount: Math.max(1, Math.ceil(diagnostics.length / INDEX_CHARS_PER_ESTIMATED_TOKEN)),
+      startOffset: null,
+      endOffset: null,
+      chunkType: "archive_diagnostics",
+      metadata: { source: "archive_diagnostics" },
+    });
   }
 
   return {
