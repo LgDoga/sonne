@@ -4947,9 +4947,8 @@ mod binary_document_ipc_tests {
     #[test]
     fn rejects_invalid_signature_and_truncated_header() {
         assert!(decode_extracted_document_binary_payload(b"BAD!0000").is_err());
-        assert!(
-            decode_extracted_document_binary_payload(b"SNDA\\0\\0\\0\\x10{}").is_err()
-        );
+        let truncated = [b'S', b'N', b'D', b'A', 0, 0, 0, 16, b'{', b'}'];
+        assert!(decode_extracted_document_binary_payload(&truncated).is_err());
     }
 
     #[test]
