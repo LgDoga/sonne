@@ -11,10 +11,9 @@ import {
   generateAdaptiveSummaryGroup,
 } from "./documentSummaryBudget";
 
-// v2 invalidates v1 summaries because the old fixed-size Reduce groups could
-// exceed the model's context window and the old stream reader did not detect
-// Ollama's `done_reason: length` terminal condition.
-const SUMMARY_VERSION = "sonne-map-reduce-v2-context-bounded";
+// v3 invalidates earlier summaries because adaptive split-and-retry changes
+// how truncated Map/Reduce groups are represented and retained.
+const SUMMARY_VERSION = "sonne-map-reduce-v3-adaptive";
 const MAX_MAP_GROUP_SIZE = 6;
 const MAX_REDUCE_GROUP_SIZE = 4;
 const MAP_OUTPUT_TOKENS = 1024;
