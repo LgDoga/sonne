@@ -569,7 +569,7 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
         })();
 
         match result {
-            Ok((attachments, archives, mut worker)) => {
+            Ok((_attachments, archives, mut worker)) => {
                 // Archive indexing runs after the import gate is released. A
                 // separate gate coordinates it only with operations that can delete
                 // the source attachment; start_turn never waits for this gate.
@@ -590,6 +590,7 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
                         }
                     }
                 }
+                let attachments = worker.list_composer_attachments(&chat_id).unwrap_or_default();
                 let _ = app.emit("attachments-imported", attachments);
                 for error in archive_errors {
                     let _ = app.emit("attachments-import-error", error);
