@@ -786,7 +786,7 @@ type ArchiveEntryRecord = {
 const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
 const MAX_ARCHIVE_TEXT_BYTES = 30 * 1024 * 1024;
 const MAX_ARCHIVE_SECTION_COUNT = 9_000;
-const MAX_ARCHIVE_CHUNK_COUNT = 49_999;
+const MAX_ARCHIVE_CHUNK_COUNT = 48_000;
 const MAX_ARCHIVE_WARNING_COUNT = 100;
 
 async function readArchiveEntryFile(
