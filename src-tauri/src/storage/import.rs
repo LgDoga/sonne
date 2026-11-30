@@ -37,8 +37,10 @@ pub(super) async fn with_import_and_archive_gates<T, F>(operation: F) -> T
 where
     F: FnOnce() -> T,
 {
-    let _import_guard = IMPORT_GATE.lock().await;
+    // Acquire the archive gate first: a deletion waiting for archive indexing
+    // must not hold IMPORT_GATE and indirectly stall start_turn.
     let _archive_guard = ARCHIVE_GATE.lock().await;
+    let _import_guard = IMPORT_GATE.lock().await;
     operation()
 }
 
