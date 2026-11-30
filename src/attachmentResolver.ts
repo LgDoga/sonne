@@ -52,7 +52,8 @@ function fileExtension(file: AttachmentCandidate): string {
 }
 
 function isArchive(file: AttachmentCandidate): boolean {
-  return /^(zip|7z|rar|tar|gz|tgz|bz2|tbz2?|xz|txz|zst|zstd|lz4|lzma|lz)$/u.test(fileExtension(file));
+  return /^(zip|tar|gz|tgz)$/u.test(fileExtension(file)) ||
+    /\.(?:tar\.gz)$/iu.test(file.fileName);
 }
 
 function matchesFileType(prompt: string, file: AttachmentCandidate): boolean {
@@ -66,10 +67,14 @@ function matchesFileType(prompt: string, file: AttachmentCandidate): boolean {
     { pattern: /(?:зображенн|картинк|фото|скріншот|screenshot|\bimage\b|\bphoto\b)/iu, extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"] },
   ];
   const requested = checks.filter((check) => check.pattern.test(prompt));
-  if (requested.length === 0) return true;
-  return requested.some((check) =>
-    check.extensions.includes(extension) ||
-    (check.extensions.includes("png") && file.mimeType.toLocaleLowerCase("en-US").startsWith("image/")),
+  const archiveRequested = /(?:архів\p{L}*|archive\p{L}*|\bzip\b|\btar\b|\bgzip\b)/iu.test(prompt);
+  if (requested.length === 0 && !archiveRequested) return true;
+  return (
+    (archiveRequested && isArchive(file)) ||
+    requested.some((check) =>
+      check.extensions.includes(extension) ||
+      (check.extensions.includes("png") && file.mimeType.toLocaleLowerCase("en-US").startsWith("image/")),
+    )
   );
 }
 
@@ -98,7 +103,7 @@ function removeMentionedFilenames(
 
 function userReferenceIntent(prompt: string): boolean {
   const previousCue = /(?:попередн\p{L}*|раніш\p{L}*|минул\p{L}*\s+(?:повідомлен\p{L}*|раз\p{L}*)|вище|останн\p{L}*|перш\p{L}*|друг\p{L}*|previous\p{L}*|earlier|prior|above|last\s+(?:file|document|attachment)|first\s+(?:file|document|attachment))/iu.test(prompt);
-  const fileNoun = /(?:файл\p{L}*|документ\p{L}*|вкладенн\p{L}*|\bpdf\b|пдф|\bdocx?\b|\bxlsx?\b|\bpptx?\b|зображенн\p{L}*|картинк\p{L}*|скріншот\p{L}*|\bfile\b|\bdocument\b|\battachment\b|\bimage\b|\bscreenshot\b)/iu.test(prompt);
+  const fileNoun = /(?:файл\p{L}*|документ\p{L}*|вкладенн\p{L}*|архів\p{L}*|archive\p{L}*|\bpdf\b|пдф|\bdocx?\b|\bxlsx?\b|\bpptx?\b|зображенн\p{L}*|картинк\p{L}*|скріншот\p{L}*|\bfile\b|\bdocument\b|\battachment\b|\bimage\b|\bscreenshot\b)/iu.test(prompt);
   const sentEarlier = /(?:надсилав\p{L}*|надсилал\p{L}*|прикріпив\p{L}*|додав\p{L}*|завантажив\p{L}*|sent\s+(?:earlier|before)|attached\s+(?:earlier|before))/iu.test(prompt);
   const referredPronoun = /(?:тим|того|той|нею|ним|його|її|that\s+one|the\s+one)/iu.test(prompt);
   return previousCue && (fileNoun || sentEarlier || referredPronoun);
@@ -125,7 +130,7 @@ function isSecondRequest(prompt: string): boolean {
 }
 
 function isAllRequest(prompt: string): boolean {
-  return /(?:усі|всі|кожн\p{L}*|all|every|обидва|обидві|both)\s*(?:(?:попередн\p{L}*|earlier|previous)\s*)?(?:файл\p{L}*|документ\p{L}*|вкладенн\p{L}*|attachments?|pdf(?:-файл\p{L}*)?|docx?|xlsx?|pptx?)/iu.test(prompt);
+  return /(?:усі|всі|кожн\p{L}*|all|every|обидва|обидві|both)\s*(?:(?:попередн\p{L}*|earlier|previous)\s*)?(?:файл\p{L}*|документ\p{L}*|вкладенн\p{L}*|архів\p{L}*|archives?|attachments?|pdf(?:-файл\p{L}*)?|docx?|xlsx?|pptx?)/iu.test(prompt);
 }
 
 function emptyResolution(): HistoricalAttachmentResolution {
@@ -163,8 +168,7 @@ export function resolveConversationAttachmentReferences(input: {
         Boolean(attachment.id) &&
         Boolean(attachment.attachmentVersionId) &&
         Number.isInteger(attachment.versionNumber) &&
-        attachment.versionNumber > 0 &&
-        (allRequested || !isArchive(attachment)),
+        attachment.versionNumber > 0,
       )
       .sort((left, right) => left.position - right.position);
 
