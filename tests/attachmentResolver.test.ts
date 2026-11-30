@@ -204,3 +204,19 @@ test("an explicit all-files request is not narrowed to one filename mentioned as
   assert.equal(result.status, "resolved");
   assert.deepEqual(result.references.map((item) => item.attachment.fileName), ["Report.pdf", "Notes.docx"]);
 });
+
+test("explicit historical archive references are resolved instead of filtered out", () => {
+  const archive = file("archive-1", "chat-a", "m3", "Project.zip");
+  const items = [...history, message("m3", "chat-a", [archive])];
+  const result = resolve("Використай архів Project.zip з попереднього повідомлення", items);
+  assert.equal(result.status, "resolved");
+  assert.equal(result.references[0]?.attachment.id, "archive-1");
+});
+
+test("all previous files include supported archives", () => {
+  const archive = file("archive-2", "chat-a", "m3", "Assets.tar.gz");
+  const items = [...history, message("m3", "chat-a", [archive])];
+  const result = resolve("Проаналізуй усі попередні файли", items);
+  assert.equal(result.status, "resolved");
+  assert.ok(result.references.some((item) => item.attachment.id === "archive-2"));
+});
