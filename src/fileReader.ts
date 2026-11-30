@@ -195,7 +195,7 @@ export interface StoredAttachmentInput {
 }
 
 export const EXTRACTOR_ID = "sonne-unified";
-export const EXTRACTOR_VERSION = "officeparser-8.9.0_tesseract-7.0.0_assets-v5-structured-binary-ipc";
+export const EXTRACTOR_VERSION = "officeparser-8.9.0_tesseract-7.0.0_assets-v5-struct-bin";
 const STORED_READ_CHUNK_SIZE = 4 * 1024 * 1024;
 const INDEX_CHUNK_TARGET_TOKENS = 800;
 const INDEX_CHUNK_OVERLAP_TOKENS = 120;
