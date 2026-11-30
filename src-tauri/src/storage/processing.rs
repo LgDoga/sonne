@@ -4895,15 +4895,12 @@ mod bounded_fts_query_tests {
     }
 }
 
-
 #[cfg(test)]
 mod binary_document_ipc_tests {
-    use super::{BINARY_DOCUMENT_MAGIC, MAX_ASSET_BYTES, decode_extracted_document_binary_payload};
-
     fn framed(header: serde_json::Value, bytes: &[u8]) -> Vec<u8> {
         let encoded = serde_json::to_vec(&header).unwrap();
         let mut payload = Vec::with_capacity(8 + encoded.len() + bytes.len());
-        payload.extend_from_slice(BINARY_DOCUMENT_MAGIC);
+        payload.extend_from_slice(super::BINARY_DOCUMENT_MAGIC);
         payload.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
         payload.extend_from_slice(&encoded);
         payload.extend_from_slice(bytes);
@@ -4951,25 +4948,25 @@ mod binary_document_ipc_tests {
 
     #[test]
     fn rejects_invalid_signature_and_truncated_header() {
-        assert!(decode_extracted_document_binary_payload(b"BAD!0000").is_err());
+        assert!(super::decode_extracted_document_binary_payload(b"BAD!0000").is_err());
         let truncated = [b'S', b'N', b'D', b'A', 0, 0, 0, 16, b'{', b'}'];
-        assert!(decode_extracted_document_binary_payload(&truncated).is_err());
+        assert!(super::decode_extracted_document_binary_payload(&truncated).is_err());
     }
 
     #[test]
     fn rejects_asset_manifest_mismatch_and_trailing_bytes() {
         assert!(
-            decode_extracted_document_binary_payload(&framed(header(vec![]), &[1, 2, 3])).is_err()
+            super::decode_extracted_document_binary_payload(&framed(header(vec![]), &[1, 2, 3])).is_err()
         );
         assert!(
-            decode_extracted_document_binary_payload(&framed(header(vec![2]), &[1, 2, 3])).is_err()
+            super::decode_extracted_document_binary_payload(&framed(header(vec![2]), &[1, 2, 3])).is_err()
         );
     }
 
     #[test]
     fn restores_raw_asset_bytes_and_metadata() {
         let decoded =
-            decode_extracted_document_binary_payload(&framed(header(vec![4]), &[0, 1, 2, 255]))
+            super::decode_extracted_document_binary_payload(&framed(header(vec![4]), &[0, 1, 2, 255]))
                 .unwrap();
         assert_eq!(decoded.assets.len(), 1);
         assert_eq!(decoded.assets[0].data, vec![0, 1, 2, 255]);
@@ -4978,7 +4975,7 @@ mod binary_document_ipc_tests {
 
     #[test]
     fn rejects_asset_size_over_limit_before_copying() {
-        let payload = framed(header(vec![MAX_ASSET_BYTES + 1]), &[]);
-        assert!(decode_extracted_document_binary_payload(&payload).is_err());
+        let payload = framed(header(vec![super::MAX_ASSET_BYTES + 1]), &[]);
+        assert!(super::decode_extracted_document_binary_payload(&payload).is_err());
     }
 }
