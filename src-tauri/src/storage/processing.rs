@@ -8,7 +8,10 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tauri::{ipc::{InvokeBody, Request}, State};
+use tauri::{
+    ipc::{InvokeBody, Request},
+    State,
+};
 use uuid::Uuid;
 
 use super::{MAX_FILE_SIZE_BYTES, Storage};
@@ -4888,7 +4891,9 @@ mod bounded_fts_query_tests {
 
 #[cfg(test)]
 mod binary_document_ipc_tests {
-    use super::{BINARY_DOCUMENT_MAGIC, MAX_ASSET_BYTES, decode_extracted_document_binary_payload};
+    use super::{
+        BINARY_DOCUMENT_MAGIC, MAX_ASSET_BYTES, decode_extracted_document_binary_payload,
+    };
 
     fn framed(header: serde_json::Value, bytes: &[u8]) -> Vec<u8> {
         let encoded = serde_json::to_vec(&header).unwrap();
@@ -4942,18 +4947,30 @@ mod binary_document_ipc_tests {
     #[test]
     fn rejects_invalid_signature_and_truncated_header() {
         assert!(decode_extracted_document_binary_payload(b"BAD!0000").is_err());
-        assert!(decode_extracted_document_binary_payload(b"SNDA\0\0\0\x10{}").is_err());
+        assert!(
+            decode_extracted_document_binary_payload(b"SNDA\\0\\0\\0\\x10{}").is_err()
+        );
     }
 
     #[test]
     fn rejects_asset_manifest_mismatch_and_trailing_bytes() {
-        assert!(decode_extracted_document_binary_payload(&framed(header(vec![]), &[1, 2, 3])).is_err());
-        assert!(decode_extracted_document_binary_payload(&framed(header(vec![2]), &[1, 2, 3])).is_err());
+        assert!(
+            decode_extracted_document_binary_payload(&framed(header(vec![]), &[1, 2, 3]))
+                .is_err()
+        );
+        assert!(
+            decode_extracted_document_binary_payload(&framed(header(vec![2]), &[1, 2, 3]))
+                .is_err()
+        );
     }
 
     #[test]
     fn restores_raw_asset_bytes_and_metadata() {
-        let decoded = decode_extracted_document_binary_payload(&framed(header(vec![4]), &[0, 1, 2, 255])).unwrap();
+        let decoded = decode_extracted_document_binary_payload(&framed(
+            header(vec![4]),
+            &[0, 1, 2, 255],
+        ))
+        .unwrap();
         assert_eq!(decoded.assets.len(), 1);
         assert_eq!(decoded.assets[0].data, vec![0, 1, 2, 255]);
         assert_eq!(decoded.chunks[0].content, "hello");
