@@ -1022,7 +1022,7 @@ async function addBackgroundVisionDescriptions(
 
   for (const asset of selectedCandidates) {
     const index = result.indexOf(asset);
-    const imageBytes = Uint8Array.from(asset.data);
+    const imageBytes = asset.data;
     if (imageBytes.byteLength === 0) {
       onProgress?.(`Фоновий Vision (Gemma 3): пропущено порожнє зображення ${asset.ordinal + 1}`);
       continue;
