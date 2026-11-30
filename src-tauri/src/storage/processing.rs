@@ -8,7 +8,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tauri::State;
+use tauri::{ipc::{InvokeBody, Request}, State};
 use uuid::Uuid;
 
 use super::{MAX_FILE_SIZE_BYTES, Storage};
@@ -525,6 +525,7 @@ pub struct ExtractedAssetInput {
     pub mime_type: Option<String>,
     pub file_name: Option<String>,
     pub ordinal: i64,
+    #[serde(default)]
     pub data: Vec<u8>,
     pub metadata: Option<Value>,
 }
@@ -901,6 +902,106 @@ pub struct SavedDocumentRecord {
     pub asset_warning_count: usize,
     pub asset_warnings: Vec<String>,
     pub asset_warnings_omitted: usize,
+}
+
+const BINARY_DOCUMENT_MAGIC: &[u8; 4] = b"SNDA";
+const BINARY_DOCUMENT_PREFIX_BYTES: usize = 8;
+const MAX_BINARY_DOCUMENT_HEADER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BINARY_DOCUMENT_PAYLOAD_BYTES: usize =
+    BINARY_DOCUMENT_PREFIX_BYTES + MAX_BINARY_DOCUMENT_HEADER_BYTES + MAX_DOCUMENT_ASSET_BYTES;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryDocumentHeader {
+    input: SaveExtractedDocumentInput,
+    asset_byte_lengths: Vec<usize>,
+}
+
+fn decode_extracted_document_binary_payload(
+    payload: &[u8],
+) -> Result<SaveExtractedDocumentInput, String> {
+    if payload.len() < BINARY_DOCUMENT_PREFIX_BYTES
+        || payload.len() > MAX_BINARY_DOCUMENT_PAYLOAD_BYTES
+    {
+        return Err("Extracted document binary payload has an invalid size".into());
+    }
+    if &payload[..4] != BINARY_DOCUMENT_MAGIC {
+        return Err("Extracted document binary payload has an invalid signature".into());
+    }
+
+    let header_len = u32::from_be_bytes(
+        payload[4..8]
+            .try_into()
+            .map_err(|_| "Invalid binary document header length")?,
+    ) as usize;
+    if header_len == 0 || header_len > MAX_BINARY_DOCUMENT_HEADER_BYTES {
+        return Err("Extracted document binary header exceeds its allowed size".into());
+    }
+    let body_start = BINARY_DOCUMENT_PREFIX_BYTES
+        .checked_add(header_len)
+        .ok_or_else(|| "Binary document header length overflow".to_string())?;
+    if body_start > payload.len() {
+        return Err("Extracted document binary header is truncated".into());
+    }
+
+    let mut header: BinaryDocumentHeader =
+        serde_json::from_slice(&payload[BINARY_DOCUMENT_PREFIX_BYTES..body_start])
+            .map_err(|error| format!("Cannot decode extracted document binary header: {error}"))?;
+    if header.asset_byte_lengths.len() != header.input.assets.len() {
+        return Err("Binary document asset count does not match its header".into());
+    }
+
+    let mut expected_body_bytes = 0usize;
+    for length in &header.asset_byte_lengths {
+        if *length == 0 || *length > MAX_ASSET_BYTES {
+            return Err("Binary document asset length is outside the allowed limit".into());
+        }
+        expected_body_bytes = expected_body_bytes
+            .checked_add(*length)
+            .ok_or_else(|| "Binary document asset size overflow".to_string())?;
+        if expected_body_bytes > MAX_DOCUMENT_ASSET_BYTES {
+            return Err("Binary document assets exceed the aggregate 64 MiB limit".into());
+        }
+    }
+    if payload.len() - body_start != expected_body_bytes {
+        return Err("Binary document payload length does not match its asset manifest".into());
+    }
+
+    let mut offset = body_start;
+    for (asset, length) in header.input.assets.iter_mut().zip(header.asset_byte_lengths) {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| "Binary document asset offset overflow".to_string())?;
+        asset.data = payload[offset..end].to_vec();
+        offset = end;
+    }
+    Ok(header.input)
+}
+
+#[tauri::command]
+pub async fn save_extracted_document_binary(
+    state: State<'_, Mutex<Storage>>,
+    request: Request<'_>,
+) -> Result<SavedDocumentRecord, String> {
+    let payload = match request.body() {
+        InvokeBody::Raw(bytes) => bytes.to_vec(),
+        InvokeBody::Json(_) => {
+            return Err("Extracted document upload requires a raw binary request body".into());
+        }
+    };
+    let input = decode_extracted_document_binary_payload(&payload)?;
+    let worker = {
+        let storage = state
+            .lock()
+            .map_err(|error| format!("Storage lock poisoned: {error}"))?;
+        storage.open_worker()?
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        save_extracted_document_with_storage(worker, input)
+    })
+    .await
+    .map_err(|error| format!("Extracted-document storage worker failed: {error}"))?
 }
 
 #[tauri::command]
