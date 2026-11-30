@@ -585,7 +585,7 @@ pub async fn import_clipboard_image(
 
 fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) {
     tauri::async_runtime::spawn_blocking(move || {
-        let result = (|| -> Result<(Vec<PreparedArchive>, Storage), String> {
+        let prepared = (|| -> Result<(PreparedImportBatch, Storage), String> {
             let _import_guard = IMPORT_GATE.blocking_lock();
             let state = app.state::<Mutex<Storage>>();
             let storage = state
@@ -594,16 +594,16 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
             let mut worker = storage.open_worker()?;
             drop(storage);
 
-            let archives = worker.import_selected_paths(&chat_id, paths)?;
-            Ok((archives, worker))
+            let batch = worker.prepare_selected_paths(&chat_id, paths)?;
+            Ok((batch, worker))
         })();
 
-        match result {
-            Ok((archives, mut worker)) => {
-                // Archive indexing runs after the import gate is released. A
-                // separate gate coordinates it only with operations that can delete
-                // the source attachment; start_turn never waits for this gate.
+        match prepared {
+            Ok((batch, mut worker)) => {
+                // Archive entries are indexed before their attachment references
+                // become visible to start_turn. The import gate is not held here.
                 let mut archive_errors = Vec::new();
+                let archives = batch.archives();
                 if !archives.is_empty() {
                     let _archive_guard = ARCHIVE_GATE.blocking_lock();
                     for archive in archives {
@@ -620,10 +620,31 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
                         }
                     }
                 }
-                let attachments = worker.list_composer_attachments(&chat_id).unwrap_or_default();
-                let _ = app.emit("attachments-imported", attachments);
-                for error in archive_errors {
-                    let _ = app.emit("attachments-import-error", error);
+
+                let committed = {
+                    let _import_guard = IMPORT_GATE.blocking_lock();
+                    worker.commit_prepared_import(&chat_id, batch)
+                };
+
+                match committed {
+                    Ok(attachments) => {
+                        let _ = app.emit("attachments-imported", attachments);
+                        for error in archive_errors {
+                            let _ = app.emit("attachments-import-error", error);
+                        }
+                    }
+                    Err(error) => {
+                        let current = (|| {
+                            let state = app.state::<Mutex<Storage>>();
+                            let storage = state.lock().ok()?;
+                            storage.list_composer_attachments(&chat_id).ok()
+                        })();
+
+                        if let Some(attachments) = current {
+                            let _ = app.emit("attachments-imported", attachments);
+                        }
+                        let _ = app.emit("attachments-import-error", error);
+                    }
                 }
             }
             Err(error) => {
@@ -637,7 +658,6 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
                 if let Some(attachments) = current {
                     let _ = app.emit("attachments-imported", attachments);
                 }
-
                 let _ = app.emit("attachments-import-error", error);
             }
         }
