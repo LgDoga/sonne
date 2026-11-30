@@ -31,9 +31,27 @@ test("binary IPC stores raw asset bytes outside JSON header", () => {
   assert.deepEqual(Array.from(payload.subarray(8 + length)), [1, 2, 255]);
 });
 
-test("binary IPC enforces per-asset and aggregate limits", () => {
-  assert.throws(() => encodeExtractedDocumentBinaryPayload({ assets: [{ data: new Uint8Array(16 * 1024 * 1024 + 1) }] }), /invalid size/);
-  assert.throws(() => encodeExtractedDocumentBinaryPayload({ assets: Array.from({ length: 1001 }, () => ({ data: new Uint8Array([1]) })) }), /1,000/);
+test("binary IPC enforces per-asset, aggregate, and asset-count limits", () => {
+  assert.throws(
+    () => encodeExtractedDocumentBinaryPayload({
+      assets: [{ data: new Uint8Array(16 * 1024 * 1024 + 1) }],
+    }),
+    /invalid size/,
+  );
+  assert.throws(
+    () => encodeExtractedDocumentBinaryPayload({
+      assets: Array.from({ length: 5 }, () => ({
+        data: new Uint8Array(16 * 1024 * 1024),
+      })),
+    }),
+    /64 MiB/,
+  );
+  assert.throws(
+    () => encodeExtractedDocumentBinaryPayload({
+      assets: Array.from({ length: 1001 }, () => ({ data: new Uint8Array([1]) })),
+    }),
+    /1,000/,
+  );
 });
 
 test("same heading on different pages gets distinct parent-scoped sections", () => {
