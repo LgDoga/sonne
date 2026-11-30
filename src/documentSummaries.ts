@@ -7,6 +7,8 @@ import {
   packItemsByEstimatedTokens,
   reachedSummaryOutputLimit,
   splitTextIntoTokenBoundedChunks,
+  SummaryOutputLimitError,
+  generateAdaptiveSummaryGroup,
 } from "./documentSummaryBudget";
 
 // v2 invalidates v1 summaries because the old fixed-size Reduce groups could
@@ -228,8 +230,8 @@ async function generateText(
     throw new Error("Потік Ollama завершився без фінального маркера done; резюме не збережено.");
   }
   if (reachedSummaryOutputLimit(doneReason, evalCount, effectiveOutputTokens)) {
-    throw new Error(
-      `Ollama обрізала резюме через ліміт виходу (${effectiveOutputTokens} токенів). Повний підсумок не позначено завершеним.`,
+    throw new SummaryOutputLimitError(
+      `Ollama обрізала резюме через ліміт виходу (${effectiveOutputTokens} токенів).`,
     );
   }
 
@@ -419,14 +421,31 @@ export async function generateDocumentSummary(
 
     const ordinal = mapOrdinal++;
     if (!existingMap.has(ordinal)) {
-      const content = await generateText(
-        modelName,
-        options,
-        MAP_SYSTEM_PROMPT,
-        mapGroupPrompt(chunkGroup),
-        signal,
-        mapCount === 1 ? FINAL_SUMMARY_OUTPUT_TOKENS : MAP_OUTPUT_TOKENS,
+      const adaptive = await generateAdaptiveSummaryGroup(
+        chunkGroup,
+        mapGroupPrompt,
+        (prompt) => generateText(
+          modelName,
+          options,
+          MAP_SYSTEM_PROMPT,
+          prompt,
+          signal,
+          mapCount === 1 ? FINAL_SUMMARY_OUTPUT_TOKENS : MAP_OUTPUT_TOKENS,
+        ),
+        (chunk) => {
+          const pieces = splitTextIntoTokenBoundedChunks(chunk.content, 512);
+          if (pieces.length < 2) return [];
+          let offset = chunk.startOffset;
+          return pieces.map((content) => {
+            const startOffset = offset;
+            offset += content.length;
+            return { ...chunk, content, startOffset, endOffset: offset };
+          });
+        },
       );
+      const content = adaptive.map((part, index) =>
+        adaptive.length === 1 ? part.content : `### Підгрупа ${index + 1}/${adaptive.length}\n\n${part.content}`,
+      ).join("\n\n");
 
       pendingMap.push({
         ordinal,
@@ -522,14 +541,30 @@ export async function generateDocumentSummary(
       if (existingStage.has(index)) continue;
 
       const group = reduceGroups[index];
-      const content = await generateText(
-        modelName,
-        options,
-        REDUCE_SYSTEM_PROMPT,
-        reduceGroupPrompt(group, stage),
-        signal,
-        expectedCount === 1 ? FINAL_SUMMARY_OUTPUT_TOKENS : REDUCE_OUTPUT_TOKENS,
+      const adaptive = await generateAdaptiveSummaryGroup(
+        group,
+        (items) => reduceGroupPrompt(items, stage),
+        (prompt) => generateText(
+          modelName,
+          options,
+          REDUCE_SYSTEM_PROMPT,
+          prompt,
+          signal,
+          expectedCount === 1 ? FINAL_SUMMARY_OUTPUT_TOKENS : REDUCE_OUTPUT_TOKENS,
+        ),
+        (part) => {
+          const pieces = splitTextIntoTokenBoundedChunks(part.content, 384);
+          if (pieces.length < 2) return [];
+          return pieces.map((content, index) => ({
+            ...part,
+            ordinal: part.ordinal * 1000 + index,
+            content,
+          }));
+        },
       );
+      const content = adaptive.map((part, index) =>
+        adaptive.length === 1 ? part.content : `### Підгрупа ${index + 1}/${adaptive.length}\n\n${part.content}`,
+      ).join("\n\n");
 
       pending.push({
         ordinal: index,
