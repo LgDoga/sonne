@@ -35,3 +35,7 @@ src/**/*.pre-*
 src-tauri/**/*.bak
 src-tauri/**/*.backup-*
 src-tauri/**/*.pre-*
+
+# Python cache artifacts
+__pycache__/
+*.py[cod]
