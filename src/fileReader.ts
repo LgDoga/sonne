@@ -688,6 +688,12 @@ function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
 
     const metadata: Record<string, unknown> = {};
     if (name) metadata.attachmentName = name;
+    const altText = typeof attachment.altText === "string"
+      ? attachment.altText
+      : typeof attachment.description === "string"
+        ? attachment.description
+        : null;
+    if (altText?.trim()) metadata.altText = altText.trim().slice(0, 8000);
 
     if (typeof attachment.ocrText === "string" && attachment.ocrText) {
       metadata.ocrText = attachment.ocrText;
@@ -801,9 +807,24 @@ async function extractStoredFile(
     const sections = collectAstSections(ast);
     const assetExtraction = extractOfficeAssets(ast);
     const metadata = getAstMetadata(ast);
-    if (assetExtraction.warnings.length) {
-      metadata.assetExtractionWarnings = assetExtraction.warnings;
-    }
+    const parserWarnings: string[] = [];
+    const addParserWarnings = (value: unknown, source: string): void => {
+      if (!Array.isArray(value)) return;
+      for (const warning of value) {
+        const message = typeof warning === "string"
+          ? warning
+          : warning && typeof warning === "object" && "message" in warning && typeof warning.message === "string"
+            ? warning.message
+            : String(warning);
+        if (parserWarnings.length < MAX_ASSET_WARNING_MESSAGES) {
+          parserWarnings.push(`${source}: ${message.slice(0, 1000)}`);
+        }
+      }
+    };
+    addParserWarnings((ast as Record<string, unknown>).warnings, "OfficeParser");
+    addParserWarnings((result as unknown as Record<string, unknown>).messages, "OfficeParser conversion");
+    if (parserWarnings.length) metadata.parserWarnings = parserWarnings;
+    if (assetExtraction.warnings.length) metadata.assetExtractionWarnings = assetExtraction.warnings;
 
     return {
       type,
