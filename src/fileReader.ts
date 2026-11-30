@@ -237,6 +237,7 @@ type ExtractedAsset = {
 const MAX_DOCUMENT_ASSETS = 1_000;
 const MAX_ASSET_BYTES = 16 * 1024 * 1024;
 const MAX_DOCUMENT_ASSET_BYTES = 64 * 1024 * 1024;
+const MAX_DOCUMENT_CHUNK_TEXT_BYTES = 32 * 1024 * 1024;
 const MAX_ASSET_WARNING_MESSAGES = 100;
 
 export function isArchiveName(name: string): boolean {
@@ -1861,6 +1862,13 @@ async function processStoredAttachmentOnce(
 
       if (chunks.length > 50000) {
         throw new Error("Документ перевищує ліміт у 50000 фрагментів.");
+      }
+      const chunkTextBytes = chunks.reduce(
+        (total, chunk) => total + new TextEncoder().encode(chunk.content).byteLength,
+        0,
+      );
+      if (chunkTextBytes > MAX_DOCUMENT_CHUNK_TEXT_BYTES) {
+        throw new Error("Текстові фрагменти документа перевищують ліміт сховища 32 MiB.");
       }
 
       await renewClaim();
