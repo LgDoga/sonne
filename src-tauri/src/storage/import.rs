@@ -23,12 +23,22 @@ use super::{
 // Preserve the old import serialization invariant (stable attachment positions and bounded
 // hashing/I/O), without monopolizing the application's shared Storage mutex.
 static IMPORT_GATE: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+static ARCHIVE_GATE: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
 
 pub(super) async fn with_import_gate<T, F>(operation: F) -> T
 where
     F: FnOnce() -> T,
 {
     let _import_guard = IMPORT_GATE.lock().await;
+    operation()
+}
+
+pub(super) async fn with_import_and_archive_gates<T, F>(operation: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    let _import_guard = IMPORT_GATE.lock().await;
+    let _archive_guard = ARCHIVE_GATE.lock().await;
     operation()
 }
 
@@ -558,10 +568,13 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
 
         match result {
             Ok((attachments, archives, mut worker)) => {
-                // Archive indexing runs after the import gate is released. It uses
-                // its own SQLite worker connection and cannot block start_turn.
+                // Archive indexing runs after the import gate is released. A
+                // separate gate coordinates it only with operations that can delete
+                // the source attachment; start_turn never waits for this gate.
                 let mut archive_errors = Vec::new();
-                for archive in archives {
+                if !archives.is_empty() {
+                    let _archive_guard = ARCHIVE_GATE.blocking_lock();
+                    for archive in archives {
                     if let Err(error) = super::archive::index_imported_archive(
                         &mut worker,
                         &archive.blob_sha256,
@@ -572,6 +585,7 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
                             "Не вдалося проіндексувати архів {}: {}",
                             archive.file_name, error
                         ));
+                    }
                     }
                 }
                 let _ = app.emit("attachments-imported", attachments);
