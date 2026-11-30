@@ -204,10 +204,11 @@ export async function createChatStream(
 export const VISION_PROMPT_VERSION = 2;
 
 export const VISION_CONFIG = {
-  backgroundMaxImages: 4,
-  backgroundMaxBytes: 20 * 1024 * 1024,
+  // Resource limits are byte-based, not image-count-based. Every eligible
+  // asset can be considered until the document aggregate budget is reached.
+  backgroundMaxBytes: 64 * 1024 * 1024,
   maxAssetBytes: 16 * 1024 * 1024,
-  descriptionMaxTokens: 192,
+  descriptionMaxTokens: 384,
 } as const;
 
 export async function createVisionDescription(
@@ -316,6 +317,69 @@ export async function createEmbeddings(
  * chat/Vision/query request is active or queued; the caller should yield and
  * retry later. It never changes the FIFO queue ordering or pre-enqueues batches.
  */
+async function acquireBackgroundOllamaLease(): Promise<(() => void) | null> {
+  if (hasInteractiveOllamaWork() || backgroundOllamaOperationPendingOrActive) return null;
+  backgroundOllamaOperationPendingOrActive = true;
+  try {
+    if (hasInteractiveOllamaWork()) {
+      backgroundOllamaOperationPendingOrActive = false;
+      return null;
+    }
+    const release = await acquireOllamaLease();
+    if (hasInteractiveOllamaWork()) {
+      release();
+      backgroundOllamaOperationPendingOrActive = false;
+      return null;
+    }
+    return () => {
+      release();
+      backgroundOllamaOperationPendingOrActive = false;
+    };
+  } catch (error) {
+    backgroundOllamaOperationPendingOrActive = false;
+    throw error;
+  }
+}
+
+/** Low-priority Vision. It yields whenever an interactive Ollama operation is queued. */
+export async function createBackgroundVisionDescription(
+  host: string,
+  image: Uint8Array,
+): Promise<string | null> {
+  if (image.byteLength === 0 || image.byteLength > VISION_CONFIG.maxAssetBytes) return null;
+  const releaseLease = await acquireBackgroundOllamaLease();
+  if (!releaseLease) return null;
+  try {
+    const client = new Ollama({ host });
+    await unloadPreviousOllamaModel(host, "sonne-gemma:latest");
+    lastOllamaModel = "sonne-gemma:latest";
+    const response = await client.chat({
+      model: "sonne-gemma:latest",
+      stream: false,
+      keep_alive: "5m",
+      messages: [{
+        role: "user",
+        content:
+          "Опиши лише те, що достовірно видно на зображенні. Не вигадуй даних, " +
+          "не роби припущень про причини, наслідки чи призначення зображення. " +
+          "Для графіків і таблиць передай читабельні назви осей, одиниці, легенду " +
+          "й числові значення; для схем — видимі підписи та зв'язки. " +
+          "Нерозбірливе познач як невідоме. Відповідай українською.",
+        images: [image],
+      }],
+      options: { temperature: 0, num_predict: VISION_CONFIG.descriptionMaxTokens },
+    });
+    if (response.done_reason === "length" ||
+        (typeof response.eval_count === "number" &&
+         response.eval_count >= VISION_CONFIG.descriptionMaxTokens)) {
+      throw new Error("Ollama обрізала опис зображення через ліміт виходу.");
+    }
+    return response.message.content.trim() || null;
+  } finally {
+    releaseLease();
+  }
+}
+
 export async function createBackgroundEmbeddings(
   host: string,
   input: string[],
