@@ -20,7 +20,7 @@ test("adaptive retry bisects a group and preserves ordered source coverage", asy
     render,
     async (prompt) => {
       calls.push(prompt);
-      if (prompt.length > 2) throw new SummaryOutputLimitError();
+      if (prompt.length > 3) throw new SummaryOutputLimitError();
       return `summary:${prompt}`;
     },
     (item) => item.content.length > 1
