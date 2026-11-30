@@ -9,7 +9,6 @@ import type { ArchiveContextItem } from "./components/ArchiveBrowser";
 import {
   EXTRACTOR_ID,
   EXTRACTOR_VERSION,
-  isArchiveName,
   loadStoredAttachment,
   processStoredAttachment,
   readStoredAttachment,
@@ -1297,16 +1296,7 @@ CSS підключено
         kind: "retrieval" | "fallback" | "summary";
       }> = [];
 
-      const processableAttachments = promotedAttachments.filter(
-        (file) => !isArchiveName(file.fileName),
-      );
-      const archiveAttachments = promotedAttachments.filter((file) => isArchiveName(file.fileName));
-      if (fullDocumentSummaryRequest && archiveAttachments.length > 0) {
-        throw new Error(
-          `Повний аналіз не запущено: ${archiveAttachments.map((file) => file.fileName).join(", ")} ` +
-          "потребують окремого повного проходу по всіх елементах архіву. Поточний Map-Reduce охоплює звичайні документи, а не весь вміст архівного контейнера.",
-        );
-      }
+      const processableAttachments = promotedAttachments;
       const contextAttachmentSources = [
         ...processableAttachments.map((attachment) => ({
           attachment,
@@ -1314,7 +1304,6 @@ CSS підключено
           messageOrdinal: undefined as number | undefined,
         })),
         ...historicalAttachmentSources
-          .filter((source) => !isArchiveName(source.attachment.fileName))
           .map((source) => ({
             attachment: source.attachment,
             messageId: source.messageId,
