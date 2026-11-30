@@ -783,7 +783,7 @@ type ArchiveEntryRecord = {
 };
 
 const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
-const MAX_ARCHIVE_TEXT_BYTES = 32 * 1024 * 1024;
+const MAX_ARCHIVE_TEXT_BYTES = 30 * 1024 * 1024;
 const MAX_ARCHIVE_SECTION_COUNT = 9_000;
 const MAX_ARCHIVE_CHUNK_COUNT = 50_000;
 const MAX_ARCHIVE_WARNING_COUNT = 100;
@@ -925,9 +925,12 @@ async function extractStoredArchive(
       try {
         const entryFile = await readArchiveEntryFile(attachment, entry);
         const extracted = await extractStoredFile(entryFile);
-        const textBytes = new TextEncoder().encode(extracted.content).byteLength;
+        const textBytes = extracted.chunks.reduce(
+          (total, chunk) => total + new TextEncoder().encode(chunk.content).byteLength,
+          0,
+        );
         if (totalTextBytes + textBytes > MAX_ARCHIVE_TEXT_BYTES) {
-          warn(`Подальші файли архіву не додано: досягнуто ліміт текстового індексу 32 MiB біля ${displayPath}`);
+          warn(`Подальші файли архіву не додано: досягнуто ліміт текстового індексу 30 MiB біля ${displayPath}`);
           stop = true;
           continue;
         }
