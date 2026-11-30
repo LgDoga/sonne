@@ -849,7 +849,12 @@ async function extractStoredFile(
       addParserWarnings(chunkResult.messages, "OfficeParser chunks");
       const mapped = mapOfficeChunksToIndex(Array.isArray(chunkResult.value) ? chunkResult.value : []);
       nativeChunks = mapped.chunks;
-      nativeSections = mapped.sections.filter((section) => section.key !== "root");
+      nativeSections = mapped.sections
+        .filter((section) => section.key !== "root")
+        .map((section) => ({
+          ...section,
+          ordinal: sections.length + section.ordinal - 1,
+        }));
       if (!nativeChunks.length) {
         nativeWarnings.push("OfficeParser не повернув структурованих фрагментів; застосовано резервне розбиття Markdown.");
       }
