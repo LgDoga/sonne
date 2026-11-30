@@ -1,7 +1,7 @@
 export type IndexSection = { key: string; parentKey: string | null; sectionType: string; title: string | null; ordinal: number; metadata?: Record<string, unknown> };
 export type IndexChunk = { sectionKey: string; content: string; tokenCount: number; startOffset: number | null; endOffset: number | null; chunkType: string; metadata?: Record<string, unknown> };
 
-type NativeChunk = { text?: unknown; metadata?: unknown };
+type NativeChunk = { text?: unknown; metadata?: unknown; startIndex?: unknown; endIndex?: unknown };
 const MAX_SECTIONS = 900;
 
 function safeMetadata(value: unknown): Record<string, unknown> {
@@ -46,11 +46,11 @@ export function mapOfficeChunksToIndex(values: unknown[]): { sections: IndexSect
     if (typeof slide === "number" && Number.isSafeInteger(slide) && slide > 0) sectionKey = ensure(sectionKey, "slide", `Слайд ${slide}`, { slideNumber: slide });
     const heading = metadata.closestHeading;
     if (typeof heading === "string" && heading.trim()) sectionKey = ensure(sectionKey, "paragraph", heading.trim(), { nativeRole: "heading", closestHeading: heading.trim().slice(0, 300) });
-    const rawStart = metadata.startIndex;
+    const rawStart = chunk.startIndex;
     const start = typeof rawStart === "number" && Number.isSafeInteger(rawStart) && rawStart >= 0
       ? rawStart
       : null;
-    const rawEnd = metadata.endIndex;
+    const rawEnd = chunk.endIndex;
     const explicitEnd = typeof rawEnd === "number" && Number.isSafeInteger(rawEnd) && rawEnd >= 0
       ? rawEnd
       : null;
