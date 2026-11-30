@@ -203,7 +203,9 @@ export async function generateAdaptiveSummaryGroup<T>(
 
     const smallerItems = splitSingleItem(items[0]);
     if (smallerItems.length < 2) {
-      throw new Error("A truncated summary input could not be split any further.", { cause: error });
+      const failure = new Error("A truncated summary input could not be split any further.");
+      (failure as Error & { cause?: unknown }).cause = error;
+      throw failure;
     }
     const fragments: string[] = [];
     for (const smallerItem of smallerItems) {
