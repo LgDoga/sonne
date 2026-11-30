@@ -575,17 +575,17 @@ fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) 
                 if !archives.is_empty() {
                     let _archive_guard = ARCHIVE_GATE.blocking_lock();
                     for archive in archives {
-                    if let Err(error) = super::archive::index_imported_archive(
-                        &mut worker,
-                        &archive.blob_sha256,
-                        &archive.file_name,
-                        &archive.extension,
-                    ) {
-                        archive_errors.push(format!(
-                            "Не вдалося проіндексувати архів {}: {}",
-                            archive.file_name, error
-                        ));
-                    }
+                        if let Err(error) = super::archive::index_imported_archive(
+                            &mut worker,
+                            &archive.blob_sha256,
+                            &archive.file_name,
+                            &archive.extension,
+                        ) {
+                            archive_errors.push(format!(
+                                "Не вдалося проіндексувати архів {}: {}",
+                                archive.file_name, error
+                            ));
+                        }
                     }
                 }
                 let _ = app.emit("attachments-imported", attachments);
