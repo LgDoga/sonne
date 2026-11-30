@@ -439,6 +439,7 @@ impl Storage {
         self.list_composer_attachments(chat_id)
     }
 }
+
 impl Storage {
     fn import_clipboard_image(
         &mut self,
