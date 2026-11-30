@@ -922,6 +922,16 @@ async function extractStoredArchive(
         continue;
       }
 
+      const extension = extensionOf(entry.entryName).toLowerCase();
+      if (
+        !FILE_TYPES[extension] &&
+        !IMAGE_EXTENSIONS.has(extension) &&
+        !TEXT_EXTENSIONS.has(extension)
+      ) {
+        warn(`Формат елемента архіву не підтримується: ${displayPath}`);
+        continue;
+      }
+
       const entrySectionKey = `archive-entry-${entry.id}`;
       try {
         const entryFile = await readArchiveEntryFile(attachment, entry);
