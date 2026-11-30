@@ -434,12 +434,7 @@ export async function generateDocumentSummary(
         (chunk) => {
           const pieces = splitTextIntoTokenBoundedChunks(chunk.content, 512);
           if (pieces.length < 2) return [];
-          let offset = chunk.startOffset;
-          return pieces.map((content) => {
-            const startOffset = offset;
-            offset += content.length;
-            return { ...chunk, content, startOffset, endOffset: offset };
-          });
+          return pieces.map((content) => ({ ...chunk, content }));
         },
       );
       const content = adaptive.map((part, index) =>
@@ -747,19 +742,30 @@ export async function synthesizeDocumentSummaries(
       const outputLimit = isFinalGroup
         ? finalContentTokens
         : MULTI_DOCUMENT_PART_OUTPUT_TOKENS;
-      const content = await generateText(
-        modelName,
-        options,
-        MULTI_DOCUMENT_SYSTEM_PROMPT,
-        multiDocumentPrompt(group, labels, goal, stage + 1),
-        signal,
-        outputLimit,
+      const adaptive = await generateAdaptiveSummaryGroup(
+        group,
+        (items) => multiDocumentPrompt(items, labels, goal, stage + 1),
+        (prompt) => generateText(
+          modelName,
+          options,
+          MULTI_DOCUMENT_SYSTEM_PROMPT,
+          prompt,
+          signal,
+          outputLimit,
+        ),
+        (part) => {
+          const pieces = splitTextIntoTokenBoundedChunks(part.content, 384);
+          if (pieces.length < 2) return [];
+          return pieces.map((content) => ({ ...part, content }));
+        },
       );
-      next.push({
-        content,
-        sourceIndexes: [...new Set(group.flatMap((part) => part.sourceIndexes))].sort((a, b) => a - b),
-        segmentIds: [...new Set(group.flatMap((part) => part.segmentIds))],
-      });
+      for (const part of adaptive) {
+        next.push({
+          content: part.content,
+          sourceIndexes: [...new Set(part.items.flatMap((item) => item.sourceIndexes))].sort((a, b) => a - b),
+          segmentIds: [...new Set(part.items.flatMap((item) => item.segmentIds))],
+        });
+      }
     }
 
     const covered = new Set(next.flatMap((part) => part.sourceIndexes));
@@ -776,8 +782,10 @@ export async function synthesizeDocumentSummaries(
     if (next.length === 1) {
       return `${manifest}\n\nЗВЕДЕНИЙ ДОКАЗОВИЙ КОНТЕКСТ:\n${next[0].content}`;
     }
-    if (next.length >= level.length) {
-      throw new Error("Міждокументне зведення не скоротило кількість частин; збільшувати контекст автоматично небезпечно.");
+    const previousTokens = level.reduce((sum, part) => sum + estimateMessageTokens({ content: part.content }), 0);
+    const nextTokens = next.reduce((sum, part) => sum + estimateMessageTokens({ content: part.content }), 0);
+    if (nextTokens >= previousTokens) {
+      throw new Error("Міждокументне зведення не скоротило обсяг контексту; результат відхилено.");
     }
 
     level = next;
