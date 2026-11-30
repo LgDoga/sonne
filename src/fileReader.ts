@@ -240,7 +240,10 @@ const MAX_DOCUMENT_ASSET_BYTES = 64 * 1024 * 1024;
 const MAX_ASSET_WARNING_MESSAGES = 100;
 
 export function isArchiveName(name: string): boolean {
-  return /\.(zip|7z|rar|tar|gz|tgz|tar\.gz|bz2|tbz2?|tar\.bz2|xz|txz|tar\.xz|zst|zstd|tzst|tar\.zst|tar\.zstd|lz4|lzma|lz)$/i.test(name);
+  // Keep the UI classifier aligned with the backend's implemented formats.
+  // Unsupported RAR/7z/BZip2/XZ/Zstandard/LZ4/LZMA files must fail explicitly,
+  // not be silently treated as indexed archives.
+  return /\.(zip|tar|gz|tgz|tar\.gz)$/i.test(name);
 }
 
 export async function loadStoredAttachment(
@@ -757,6 +760,317 @@ function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
   }
 
   return { assets, warnings };
+}
+
+
+type ArchiveEntryRecord = {
+  id: string;
+  documentId: string;
+  parentId: string | null;
+  entryPath: string;
+  entryName: string;
+  entryType: "file" | "directory" | "archive" | "unsupported";
+  nestedDepth: number;
+  compressionMethod: string | null;
+  compressedSize: number | null;
+  uncompressedSize: number | null;
+  blobSha256: string | null;
+  nestedDocumentId: string | null;
+  extractionStatus: string;
+  errorMessage: string | null;
+  ordinal: number;
+  createdAt: number;
+};
+
+const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
+const MAX_ARCHIVE_TEXT_BYTES = 32 * 1024 * 1024;
+const MAX_ARCHIVE_SECTION_COUNT = 9_000;
+const MAX_ARCHIVE_CHUNK_COUNT = 50_000;
+const MAX_ARCHIVE_WARNING_COUNT = 100;
+
+async function readArchiveEntryFile(
+  attachment: StoredAttachmentInput,
+  entry: ArchiveEntryRecord,
+): Promise<File> {
+  const size = entry.uncompressedSize;
+  if (!Number.isSafeInteger(size) || size === null || size <= 0 || size > MAX_ARCHIVE_ENTRY_BYTES) {
+    throw new Error(`Некоректний або завеликий розмір елемента архіву: ${entry.entryPath}`);
+  }
+
+  const parts: ArrayBuffer[] = [];
+  let offset = 0;
+  while (offset < size) {
+    const length = Math.min(STORED_READ_CHUNK_SIZE, size - offset);
+    const bytes = await invoke<ArrayBuffer>("read_archive_entry_chunk", {
+      chatId: attachment.chatId,
+      referenceId: attachment.id,
+      entryId: entry.id,
+      offset,
+      length,
+    });
+    if (!(bytes instanceof ArrayBuffer) || bytes.byteLength !== length) {
+      throw new Error(`Не вдалося повністю прочитати елемент архіву: ${entry.entryPath}`);
+    }
+    parts.push(bytes);
+    offset += bytes.byteLength;
+  }
+
+  return new File(parts, entry.entryName, { type: "application/octet-stream" });
+}
+
+/**
+ * Builds one searchable document from all supported files inside an indexed
+ * archive. The archive's original attachment reference remains the ownership
+ * boundary, so the existing processing, summary, and embedding leases apply.
+ */
+async function extractStoredArchive(
+  attachment: StoredAttachmentInput,
+): Promise<{
+  type: SupportedFileType;
+  content: string;
+  sections: IndexSection[];
+  chunks: IndexChunk[];
+  assets: ExtractedAsset[];
+  metadata: Record<string, unknown>;
+}> {
+  const sections: IndexSection[] = [{
+    key: "root",
+    parentKey: null,
+    sectionType: "root",
+    title: attachment.fileName,
+    ordinal: 0,
+    metadata: { source: "archive", fileName: attachment.fileName },
+  }];
+  const chunks: IndexChunk[] = [];
+  const assets: ExtractedAsset[] = [];
+  const contentParts: string[] = [];
+  const warnings: string[] = [];
+  let omittedWarnings = 0;
+  let entryCount = 0;
+  let totalTextBytes = 0;
+  let totalAssetBytes = 0;
+  let stop = false;
+
+  const warn = (message: string): void => {
+    if (warnings.length < MAX_ARCHIVE_WARNING_COUNT) warnings.push(message.slice(0, 1000));
+    else omittedWarnings += 1;
+  };
+
+  const visit = async (
+    nestedEntryId: string | null,
+    parentSectionKey: string,
+    parentPath: string,
+    depth: number,
+  ): Promise<void> => {
+    if (stop) return;
+    if (depth > 3) {
+      warn(`Перевищено глибину вкладених архівів: ${parentPath || attachment.fileName}`);
+      return;
+    }
+
+    const entries = await invoke<ArchiveEntryRecord[]>("list_archive_entries", {
+      chatId: attachment.chatId,
+      referenceId: attachment.id,
+      nestedEntryId,
+    });
+
+    for (const entry of entries) {
+      if (stop) break;
+      if (entry.entryType === "directory") continue;
+
+      const displayPath = parentPath
+        ? `${parentPath}/${entry.entryPath}`
+        : entry.entryPath;
+      entryCount += 1;
+
+      if (entry.entryType === "archive") {
+        const sectionKey = `archive-entry-${entry.id}`;
+        sections.push({
+          key: sectionKey,
+          parentKey: parentSectionKey,
+          sectionType: "archive_entry",
+          title: displayPath.slice(0, 300),
+          ordinal: sections.length,
+          metadata: {
+            source: "archive",
+            archiveEntryId: entry.id,
+            archiveEntryPath: displayPath,
+            nestedDepth: entry.nestedDepth,
+          },
+        });
+        if (entry.nestedDocumentId && entry.extractionStatus === "completed") {
+          await visit(entry.id, sectionKey, displayPath, depth + 1);
+        } else {
+          warn(`Вкладений архів не вдалося проіндексувати: ${displayPath}${entry.errorMessage ? ` — ${entry.errorMessage}` : ""}`);
+        }
+        continue;
+      }
+
+      if (entry.entryType !== "file" || entry.extractionStatus !== "completed") {
+        warn(`Елемент архіву недоступний або не підтримується: ${displayPath}${entry.errorMessage ? ` — ${entry.errorMessage}` : ""}`);
+        continue;
+      }
+
+      if (
+        !Number.isSafeInteger(entry.uncompressedSize) ||
+        entry.uncompressedSize === null ||
+        entry.uncompressedSize <= 0 ||
+        entry.uncompressedSize > MAX_ARCHIVE_ENTRY_BYTES
+      ) {
+        warn(`Елемент пропущено через некоректний розмір: ${displayPath}`);
+        continue;
+      }
+
+      const entrySectionKey = `archive-entry-${entry.id}`;
+      try {
+        const entryFile = await readArchiveEntryFile(attachment, entry);
+        const extracted = await extractStoredFile(entryFile);
+        const textBytes = new TextEncoder().encode(extracted.content).byteLength;
+        if (totalTextBytes + textBytes > MAX_ARCHIVE_TEXT_BYTES) {
+          warn(`Подальші файли архіву не додано: досягнуто ліміт текстового індексу 32 MiB біля ${displayPath}`);
+          stop = true;
+          continue;
+        }
+        if (sections.length + extracted.sections.length > MAX_ARCHIVE_SECTION_COUNT) {
+          warn(`Подальші файли архіву не додано: досягнуто ліміт секцій біля ${displayPath}`);
+          stop = true;
+          continue;
+        }
+        if (chunks.length + extracted.chunks.length > MAX_ARCHIVE_CHUNK_COUNT) {
+          warn(`Подальші файли архіву не додано: досягнуто ліміт фрагментів біля ${displayPath}`);
+          stop = true;
+          continue;
+        }
+
+        sections.push({
+          key: entrySectionKey,
+          parentKey: parentSectionKey,
+          sectionType: "archive_entry",
+          title: displayPath.slice(0, 300),
+          ordinal: sections.length,
+          metadata: {
+            source: "archive",
+            archiveEntryId: entry.id,
+            archiveEntryPath: displayPath,
+            fileName: entry.entryName,
+            detectedFormat: extensionOf(entry.entryName),
+          },
+        });
+
+        const keyMap = new Map<string, string>([["root", entrySectionKey]]);
+        for (const section of extracted.sections) {
+          if (section.key === "root") continue;
+          const key = `${entrySectionKey}-${section.key}`;
+          keyMap.set(section.key, key);
+          sections.push({
+            ...section,
+            key,
+            parentKey: section.parentKey
+              ? keyMap.get(section.parentKey) ?? entrySectionKey
+              : entrySectionKey,
+            ordinal: sections.length,
+            metadata: {
+              ...(section.metadata ?? {}),
+              archiveEntryPath: displayPath,
+            },
+          });
+        }
+
+        for (const chunk of extracted.chunks) {
+          chunks.push({
+            ...chunk,
+            sectionKey: keyMap.get(chunk.sectionKey) ?? entrySectionKey,
+            metadata: {
+              ...(chunk.metadata ?? {}),
+              archiveEntryId: entry.id,
+              archiveEntryPath: displayPath,
+              sourceFileName: entry.entryName,
+            },
+          });
+        }
+
+        for (const asset of extracted.assets) {
+          const size = asset.data.byteLength;
+          if (
+            assets.length >= MAX_DOCUMENT_ASSETS ||
+            totalAssetBytes + size > MAX_DOCUMENT_ASSET_BYTES
+          ) {
+            warn(`Вбудований asset пропущено через сумарний ліміт сховища: ${displayPath}`);
+            continue;
+          }
+          totalAssetBytes += size;
+          assets.push({
+            ...asset,
+            sectionKey: asset.sectionKey
+              ? keyMap.get(asset.sectionKey) ?? entrySectionKey
+              : entrySectionKey,
+            fileName: asset.fileName
+              ? `${displayPath} · ${asset.fileName}`
+              : displayPath,
+            ordinal: assets.length,
+            metadata: {
+              ...(asset.metadata ?? {}),
+              archiveEntryId: entry.id,
+              archiveEntryPath: displayPath,
+            },
+          });
+        }
+
+        totalTextBytes += textBytes;
+        if (extracted.content.trim()) {
+          contentParts.push(`## ${displayPath}\n\n${extracted.content}`);
+        }
+        for (const diagnostic of [
+          ...(Array.isArray(extracted.metadata.parserWarnings) ? extracted.metadata.parserWarnings : []),
+          ...(Array.isArray(extracted.metadata.chunkingWarnings) ? extracted.metadata.chunkingWarnings : []),
+          ...(Array.isArray(extracted.metadata.assetExtractionWarnings) ? extracted.metadata.assetExtractionWarnings : []),
+        ]) {
+          if (typeof diagnostic === "string") warn(`${displayPath}: ${diagnostic}`);
+        }
+      } catch (error) {
+        warn(`Не вдалося обробити ${displayPath}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  };
+
+  await visit(null, "root", "", 0);
+
+  if (chunks.length === 0) {
+    const manifest = [
+      `Архів: ${attachment.fileName}`,
+      `Перевірено елементів: ${entryCount}`,
+      ...warnings.slice(0, 40).map((warning) => `Попередження: ${warning}`),
+    ].join("\n");
+    chunks.push({
+      sectionKey: "root",
+      content: manifest,
+      tokenCount: Math.max(1, Math.ceil(manifest.length / INDEX_CHARS_PER_ESTIMATED_TOKEN)),
+      startOffset: null,
+      endOffset: null,
+      chunkType: "archive_manifest",
+      metadata: { source: "archive_manifest" },
+    });
+  }
+
+  if (omittedWarnings > 0) {
+    warn(`Ще ${omittedWarnings} попереджень не показано.`);
+  }
+
+  return {
+    type: "document",
+    content: contentParts.join("\n\n") || `Архів ${attachment.fileName}: текстові файли для індексації не знайдено.`,
+    sections,
+    chunks,
+    assets,
+    metadata: {
+      fileName: attachment.fileName,
+      mimeType: attachment.mimeType,
+      extraction: "archive-officeparser",
+      archiveEntryCount: entryCount,
+      archiveWarnings: warnings,
+      archiveWarningsOmitted: omittedWarnings,
+    },
+  };
 }
 
 async function extractStoredFile(
