@@ -552,10 +552,7 @@ pub async fn import_clipboard_image(
 
 fn process_selected_paths(app: AppHandle, paths: Vec<PathBuf>, chat_id: String) {
     tauri::async_runtime::spawn_blocking(move || {
-        let result = (|| -> Result<
-            (Vec<PreparedArchive>, Storage),
-            String,
-        > {
+        let result = (|| -> Result<(Vec<PreparedArchive>, Storage), String> {
             let _import_guard = IMPORT_GATE.blocking_lock();
             let state = app.state::<Mutex<Storage>>();
             let storage = state
