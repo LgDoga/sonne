@@ -1,7 +1,7 @@
 export type IndexSection = { key: string; parentKey: string | null; sectionType: string; title: string | null; ordinal: number; metadata?: Record<string, unknown> };
 export type IndexChunk = { sectionKey: string; content: string; tokenCount: number; startOffset: number | null; endOffset: number | null; chunkType: string; metadata?: Record<string, unknown> };
 
-type NativeChunk = { text?: unknown; metadata?: unknown; startIndex?: unknown; endIndex?: unknown };
+type NativeChunk = { text?: unknown; metadata?: unknown };
 const MAX_SECTIONS = 900;
 
 function safeMetadata(value: unknown): Record<string, unknown> {
@@ -20,13 +20,13 @@ function safeMetadata(value: unknown): Record<string, unknown> {
 export function mapOfficeChunksToIndex(values: unknown[]): { sections: IndexSection[]; chunks: IndexChunk[] } {
   const sections: IndexSection[] = [{ key: "root", parentKey: null, sectionType: "root", title: "Документ", ordinal: 0 }];
   const lookup = new Map<string, string>();
-  const ensure = (type: string, title: string, metadata: Record<string, unknown>): string => {
+  const ensure = (parentKey: string, type: string, title: string, metadata: Record<string, unknown>): string => {
     const identity = JSON.stringify([type, title]);
     const previous = lookup.get(identity);
     if (previous) return previous;
-    if (sections.length > MAX_SECTIONS) return "root";
+    if (sections.length >= MAX_SECTIONS + 1) return parentKey;
     const key = `office-${sections.length}`;
-    sections.push({ key, parentKey: "root", sectionType: type, title: title.slice(0, 300), ordinal: sections.length, metadata: { source: "officeparser", ...metadata } });
+    sections.push({ key, parentKey, sectionType: type, title: title.slice(0, 300), ordinal: sections.length, metadata: { source: "officeparser", ...metadata } });
     lookup.set(identity, key);
     return key;
   };
@@ -39,17 +39,32 @@ export function mapOfficeChunksToIndex(values: unknown[]): { sections: IndexSect
     const metadata = safeMetadata(chunk.metadata);
     let sectionKey = "root";
     const page = metadata.pageNumber;
-    if (typeof page === "number" && Number.isSafeInteger(page) && page > 0) sectionKey = ensure("page", `Сторінка ${page}`, { pageNumber: page });
+    if (typeof page === "number" && Number.isSafeInteger(page) && page > 0) sectionKey = ensure(sectionKey, "page", `Сторінка ${page}`, { pageNumber: page });
     const sheet = metadata.sheetName;
-    if (typeof sheet === "string" && sheet.trim()) sectionKey = ensure("sheet", sheet.trim(), { sheetName: sheet.trim().slice(0, 300) });
+    if (typeof sheet === "string" && sheet.trim()) sectionKey = ensure(sectionKey, "sheet", sheet.trim(), { sheetName: sheet.trim().slice(0, 300) });
     const slide = metadata.slideNumber;
-    if (typeof slide === "number" && Number.isSafeInteger(slide) && slide > 0) sectionKey = ensure("slide", `Слайд ${slide}`, { slideNumber: slide });
+    if (typeof slide === "number" && Number.isSafeInteger(slide) && slide > 0) sectionKey = ensure(sectionKey, "slide", `Слайд ${slide}`, { slideNumber: slide });
     const heading = metadata.closestHeading;
-    if (typeof heading === "string" && heading.trim()) sectionKey = ensure("paragraph", heading.trim(), { nativeRole: "heading", closestHeading: heading.trim().slice(0, 300) });
-    const start = typeof chunk.startIndex === "number" && Number.isSafeInteger(chunk.startIndex) && chunk.startIndex >= 0 ? chunk.startIndex : null;
-    const end = typeof chunk.endIndex === "number" && Number.isSafeInteger(chunk.endIndex) && chunk.endIndex >= 0 ? chunk.endIndex : null;
+    if (typeof heading === "string" && heading.trim()) sectionKey = ensure(sectionKey, "paragraph", heading.trim(), { nativeRole: "heading", closestHeading: heading.trim().slice(0, 300) });
+    const rawStart = metadata.startIndex;
+    const start = typeof rawStart === "number" && Number.isSafeInteger(rawStart) && rawStart >= 0
+      ? rawStart
+      : null;
+    const rawEnd = metadata.endIndex;
+    const explicitEnd = typeof rawEnd === "number" && Number.isSafeInteger(rawEnd) && rawEnd >= 0
+      ? rawEnd
+      : null;
+    const end = explicitEnd ?? (start === null ? null : start + content.length);
     const invalid = start !== null && end !== null && end < start;
-    chunks.push({ sectionKey, content, tokenCount: Math.max(1, Math.ceil(content.length / 3)), startOffset: invalid ? null : start, endOffset: invalid ? null : end, chunkType: metadata.isTableChunk === true ? "table" : "text", metadata: { source: "officeparser", ...metadata } });
+    chunks.push({
+      sectionKey,
+      content,
+      tokenCount: Math.max(1, Math.ceil(content.length / 3)),
+      startOffset: invalid ? null : start,
+      endOffset: invalid ? null : end,
+      chunkType: metadata.isTableChunk === true ? "table" : "text",
+      metadata: { source: "officeparser", ...metadata },
+    });
   }
   return { sections, chunks };
 }
