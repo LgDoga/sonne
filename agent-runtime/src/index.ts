@@ -10,8 +10,7 @@ const stderr = (...values: unknown[]) => {
   const message = values
     .map((value) => value instanceof Error ? value.stack ?? value.message : String(value))
     .join(" ");
-  process.stderr.write("[sonne-agent-runtime] " + message + "
-");
+  process.stderr.write("[sonne-agent-runtime] " + message + "\\n");
 };
 
 // Mastra and provider diagnostics must never corrupt the JSON-lines IPC channel.
@@ -24,8 +23,7 @@ console.error = stderr;
 const MAX_INPUT_LINE_BYTES = 8 * 1024 * 1024;
 
 function writeResponse(response: RuntimeResponse): void {
-  process.stdout.write(JSON.stringify(response) + "
-");
+  process.stdout.write(JSON.stringify(response) + "\\n");
 }
 
 async function main(): Promise<void> {
@@ -36,8 +34,7 @@ async function main(): Promise<void> {
 
   const hostBridge = createHostBridge({
     send: (event) => {
-      process.stdout.write(JSON.stringify(event) + "
-");
+      process.stdout.write(JSON.stringify(event) + "\\n");
     },
   });
   const runtime = await createRuntime(hostBridge);

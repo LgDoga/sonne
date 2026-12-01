@@ -84,7 +84,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
       }).parse(raw);
       if (task.id !== taskId) throw new Error("Task identity mismatch.");
       if (task.cancelRequested) throw new Error("Task cancellation already requested.");
-      if (!["queued", "planning", "failed"].includes(task.status)) {
+      if (!["queued", "planning"].includes(task.status)) {
         throw new Error("Task cannot enter planning from " + task.status);
       }
       await host.request("set_agent_task_runtime_run", {taskId, runId: taskId});
@@ -107,8 +107,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
           "Do not impose user-level file, page, image or document-count caps.",
           "Dependencies may only reference earlier step keys. Persist the plan by calling persistTaskPlan exactly once.",
           "Never invent file contents, extraction results or evidence.",
-        ].join("
-"),
+        ].join("\\n"),
         model: getLocalModelReference(),
         tools: {persistTaskPlan: createPersistTaskPlanTool(host, taskId)},
       });

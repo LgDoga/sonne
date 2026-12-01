@@ -16,7 +16,6 @@ const HostMethodSchema = z.enum([
 ]);
 
 export type HostMethod = z.infer<typeof HostMethodSchema>;
-export type HostBridge = ReturnType<typeof createHostBridge>;
 
 export const HostResponseSchema = z.discriminatedUnion("ok", [
   z.object({
