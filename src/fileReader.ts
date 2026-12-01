@@ -3,6 +3,7 @@ import { mapOfficeChunksToIndex } from "./documentChunking";
 import { encodeExtractedDocumentBinaryPayload } from "./documentBinaryIpc";
 import { OfficeParser } from "officeparser";
 import { createWorker } from "tesseract.js";
+import { createAstAssetSectionResolver } from "./officeAssetMapping";
 
 import {
   createBackgroundEmbeddings,
@@ -539,73 +540,18 @@ function getAstMetadata(ast: unknown): Record<string, unknown> {
   return {};
 }
 
-function collectAstAssetSectionKeys(ast: unknown): Map<string, string[]> {
-  const result = new Map<string, string[]>();
-  const root = ast as Record<string, unknown>;
-  const content = Array.isArray(root?.content) ? root.content : [];
-
-  let generatedKey = 0;
-  let visited = 1;
-
-  const visit = (value: unknown, depth: number): void => {
-    if (visited >= INDEX_MAX_SECTIONS || depth > 32) return;
-
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        visit(item, depth + 1);
-        if (visited >= INDEX_MAX_SECTIONS) break;
-      }
-      return;
-    }
-
-    if (!value || typeof value !== "object") return;
-
-    const node = value as Record<string, unknown>;
-    const key = `ast-${generatedKey++}`;
-    visited++;
-
-    const metadata =
-      node.metadata &&
-      typeof node.metadata === "object" &&
-      !Array.isArray(node.metadata)
-        ? node.metadata as Record<string, unknown>
-        : {};
-
-    const attachmentName =
-      typeof metadata.attachmentName === "string"
-        ? metadata.attachmentName
-        : typeof node.attachmentName === "string"
-          ? node.attachmentName
-          : null;
-
-    if (attachmentName) {
-      const occurrences = result.get(attachmentName) ?? [];
-      occurrences.push(key);
-      result.set(attachmentName, occurrences);
-    }
-
-    if (node.children !== undefined) {
-      visit(node.children, depth + 1);
-    }
-  };
-
-  visit(content, 0);
-  return result;
-}
-
 type OfficeAssetExtraction = {
   assets: ExtractedAsset[];
   warnings: string[];
 };
 
-export function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
+function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
   const root = ast as Record<string, unknown>;
   const attachments = Array.isArray(root?.attachments)
     ? root.attachments
     : [];
 
-  const sectionKeys = collectAstAssetSectionKeys(ast);
-  const sectionOccurrenceIndexes = new Map<string, number>();
+  const resolveAstAssetSectionKey = createAstAssetSectionResolver(ast);
   const assets: ExtractedAsset[] = [];
   const warnings: string[] = [];
   let totalBytes = 0;
@@ -746,9 +692,7 @@ export function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
       metadata.chartData = attachment.chartData;
     }
 
-    const occurrenceIndex = name ? sectionOccurrenceIndexes.get(name) ?? 0 : 0;
-    if (name) sectionOccurrenceIndexes.set(name, occurrenceIndex + 1);
-    const astSectionKey = name ? sectionKeys.get(name)?.[occurrenceIndex] ?? null : null;
+    const astSectionKey = name ? resolveAstAssetSectionKey(name) : null;
     if (astSectionKey) metadata.astSectionKey = astSectionKey;
 
     let metadataJson: string;
