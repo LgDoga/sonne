@@ -155,6 +155,23 @@ test("shared extraction keeps progress subscribers through background embedding"
   assert.deepEqual(messages, ["Embedding batch 1"]);
 });
 
+test("cancelling after extraction stops progress callbacks without cancelling completed work", async () => {
+  const { entry, resolve } = sharedEntry<string>();
+  const controller = new AbortController();
+  const messages: string[] = [];
+  const result = subscribeToSharedOperation(entry, {
+    signal: controller.signal,
+    onProgress: (message) => messages.push(message),
+  });
+
+  entry.settled = true;
+  resolve("extracted");
+  assert.equal(await result, "extracted");
+  controller.abort();
+  assert.equal(entry.controller.signal.aborted, false);
+  assert.equal(entry.progressSubscribers.size, 0);
+});
+
 test("shared attachment work aborts when every subscriber leaves", async () => {
   const { entry } = sharedEntry<string>();
   const firstController = new AbortController();
