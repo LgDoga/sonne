@@ -592,7 +592,7 @@ impl Storage {
         let ids = task_document_ids(&self.connection, task_id)?;
         let mut documents = Vec::new();
         for id in ids {
-            let m:(String,Option<String>,Option<String>,i64,i64,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
+            let m:(String,Option<String>,Option<String>,i64,i64,i64,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
             "SELECT d.blob_sha256,d.detected_format,d.metadata_json,
              (SELECT COUNT(*) FROM document_sections s WHERE s.document_id=d.id AND s.section_type='table'),
              (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id=d.id),
@@ -604,10 +604,11 @@ impl Storage {
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'
                AND (a.metadata_json LIKE '%visionDescription%' OR a.metadata_json LIKE '%ocrText%' OR a.metadata_json LIKE '%altText%')),
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image' AND a.metadata_json LIKE '%visionDescription%'),
+              (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id),
               (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
                (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
              FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",[&id],
-             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?)))
+             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?)))
              .map_err(|e|format!("Inspect document {id}: {e}"))?;
                         let metadata = m.2.as_deref()
                 .and_then(|value| serde_json::from_str::<Value>(value).ok())
@@ -634,7 +635,7 @@ impl Storage {
             documents.push(
                 serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
             "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
-            "imageAssetCount":m.7,"describedImageAssetCount":m.8,"visionDescribedImageAssetCount":m.9,"archiveIncompleteCount":m.10,
+            "imageAssetCount":m.7,"describedImageAssetCount":m.8,"visionDescribedImageAssetCount":m.9,"archiveEntryCount":m.10,"archiveIncompleteCount":m.11,
             "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"archiveWarnings":archive_warnings}),
             );
         }
