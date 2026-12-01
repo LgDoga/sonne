@@ -2328,14 +2328,26 @@ CSS підключено
             await new Promise((resolve) => setTimeout(resolve, 1200));
             if (!progressPolling || generationController.signal.aborted) break;
             try {
-              const task = await invoke<{
-                status: string;
-                progressExpected: number;
-                progressProcessed: number;
-                progressFailed: number;
-              }>("get_agent_task", { taskId: agentTask.id });
+              const manifest = await invoke<{
+                task: {
+                  status: string;
+                  progressExpected: number;
+                  progressProcessed: number;
+                  progressFailed: number;
+                };
+                steps: Array<{ stepKey: string; status: string; checkpoint: unknown }>;
+              }>("get_task_execution_manifest", { taskId: agentTask.id });
+              const activeStep = manifest.steps.find((step) => step.status === "running");
+              const checkpoint = activeStep?.checkpoint && typeof activeStep.checkpoint === "object"
+                ? activeStep.checkpoint as Record<string, unknown>
+                : null;
+              const chunkProgress = checkpoint &&
+                typeof checkpoint.chunksProcessed === "number" &&
+                typeof checkpoint.chunksTotal === "number"
+                ? ` · фрагменти ${checkpoint.chunksProcessed}/${checkpoint.chunksTotal}`
+                : "";
               updateAssistant({
-                visionProgress: `Локальний агент: ${task.status} · докази ${task.progressProcessed}/${task.progressExpected} · помилки ${task.progressFailed}`,
+                visionProgress: `Локальний агент: ${manifest.task.status}${activeStep ? ` · ${activeStep.stepKey}` : ""}${chunkProgress} · докази ${manifest.task.progressProcessed}/${manifest.task.progressExpected} · помилки ${manifest.task.progressFailed}`,
               });
             } catch (error) {
               console.warn("[Sonne Agent] Не вдалося оновити прогрес:", error);
