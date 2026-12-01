@@ -1512,7 +1512,7 @@ export function processStoredAttachment(
   const controller = new AbortController();
   const entry: SharedStoredAttachmentProcessing = {
     controller,
-    promise: Promise.resolve({ status: "skipped" }),
+    promise: Promise.resolve<StoredAttachmentProcessingResult>({ status: "skipped" }),
     subscribers: new Set(),
     settled: false,
   };
