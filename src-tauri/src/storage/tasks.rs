@@ -618,11 +618,17 @@ impl Storage {
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'),
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'
                AND (a.metadata_json LIKE '%visionDescription%' OR a.metadata_json LIKE '%ocrText%' OR a.metadata_json LIKE '%altText%')),
-             (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image' AND a.metadata_json LIKE '%visionDescription%'),
+             (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'
+               AND (a.metadata_json LIKE '%visionDescription%' OR EXISTS (
+                 SELECT 1 FROM document_evidence e
+                 WHERE e.task_id = ?2 AND e.document_id = d.id
+                   AND e.unit_key = 'asset-' || a.id
+                   AND e.evidence_kind = 'vision_description'
+               ))),
               (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id),
               (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
                (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
-             FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",[&id],
+             FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",params![&id, task_id],
              |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?)))
              .map_err(|e|format!("Inspect document {id}: {e}"))?;
             let metadata =
@@ -669,22 +675,50 @@ impl Storage {
             {
                 let mut assets = self.connection.prepare(
                     "SELECT a.id, a.mime_type, a.file_name, a.ordinal, a.metadata_json,
-                            b.sha256, b.original_size
+                            b.sha256, b.original_size,
+                            (SELECT e.content_text FROM document_evidence e
+                             WHERE e.task_id = ?2 AND e.document_id = a.document_id
+                               AND e.unit_key = 'asset-' || a.id
+                               AND e.evidence_kind = 'vision_description'
+                             ORDER BY e.created_at DESC LIMIT 1),
+                            (SELECT e.structured_content_json FROM document_evidence e
+                             WHERE e.task_id = ?2 AND e.document_id = a.document_id
+                               AND e.unit_key = 'asset-' || a.id
+                               AND e.evidence_kind = 'vision_description'
+                             ORDER BY e.created_at DESC LIMIT 1)
                      FROM document_assets a
                      JOIN blobs b ON b.sha256 = a.blob_sha256
                      WHERE a.document_id = ?1 AND a.asset_type = 'image'
                      ORDER BY a.ordinal, a.id"
                 ).map_err(|error| format!("Prepare task image assets: {error}"))?;
-                let rows = assets.query_map([&id], |row| {
+                let rows = assets.query_map(params![&id, task_id], |row| {
                     let metadata_json: Option<String> = row.get(4)?;
+                    let mut metadata = metadata_json.as_deref()
+                        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                    if let Some(description) = row.get::<_, Option<String>>(7)? {
+                        if let Some(object) = metadata.as_object_mut() {
+                            object.insert("visionDescription".into(), Value::String(description));
+                            if let Some(structured) = row.get::<_, Option<String>>(8)?
+                                .as_deref()
+                                .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                            {
+                                if let Some(model) = structured.get("model") {
+                                    object.insert("visionModel".into(), model.clone());
+                                }
+                                if let Some(version) = structured.get("promptVersion") {
+                                    object.insert("visionPromptVersion".into(), version.clone());
+                                }
+                            }
+                        }
+                    }
                     Ok(serde_json::json!({
                         "assetId": row.get::<_, String>(0)?,
                         "mimeType": row.get::<_, Option<String>>(1)?,
                         "fileName": row.get::<_, Option<String>>(2)?,
                         "ordinal": row.get::<_, i64>(3)?,
-                        "metadata": metadata_json.as_deref()
-                            .and_then(|value| serde_json::from_str::<Value>(value).ok())
-                            .unwrap_or(Value::Null),
+                        "metadata": metadata,
                         "assetBlobSha256": row.get::<_, String>(5)?,
                         "sizeBytes": row.get::<_, i64>(6)?
                     }))
