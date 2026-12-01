@@ -29,7 +29,7 @@ type WorkerContext = {
     ocrWarnings?: string[]; parserWarnings?: string[]; assetExtractionWarnings?: string[]; archiveWarnings?: string[];
   }>;
   hostBridge: HostBridgeClient;
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
 };
 
 type WorkerRunner = (
@@ -41,6 +41,7 @@ type WorkerRunner = (
 async function runLocalAnalysisWorker(
   kind: "document" | "data",
   context: WorkerContext,
+  step: TaskPlan["steps"][number],
 ): Promise<Record<string, unknown>> {
   const agent = new Agent({
     id: kind === "document" ? "sonne-document-analysis-worker" : "sonne-structured-data-worker",
@@ -95,6 +96,8 @@ async function runLocalAnalysisWorker(
           [
             "User objective: " + context.objective,
             "Original user request: " + context.request,
+            "Planned step: " + step.title + "\n" + step.description,
+            "Step-specific input: " + JSON.stringify(step.input ?? {}),
             "Document ID: " + document.documentId,
             "Analyze only this batch of source chunks. Preserve exact values and cite chunk IDs.",
             source,
@@ -106,10 +109,13 @@ async function runLocalAnalysisWorker(
         );
         const analysis = response.text.trim();
         if (!analysis) throw new Error("Local analysis worker returned an empty result.");
+        const firstChunk = selected[0];
+        const lastChunk = selected.at(-1);
+        if (!firstChunk || !lastChunk) continue;
         analyses.push({
           documentId: document.documentId,
-          firstOrdinal: selected[0].ordinal,
-          lastOrdinal: selected[selected.length - 1].ordinal,
+          firstOrdinal: firstChunk.ordinal,
+          lastOrdinal: lastChunk.ordinal,
           chunkCount: selected.length,
           analysis,
         });
@@ -136,9 +142,9 @@ async function runDefaultWorker(
 ): Promise<Record<string, unknown>> {
   switch (kind) {
     case "document":
-      return runLocalAnalysisWorker("document", context);
+      return runLocalAnalysisWorker("document", context, step);
     case "data":
-      return runLocalAnalysisWorker("data", context);
+      return runLocalAnalysisWorker("data", context, step);
     case "vision": {
       const images = context.documents.reduce((sum, document) => sum + document.imageAssetCount, 0);
       const described = context.documents.reduce((sum, document) => sum + document.describedImageAssetCount, 0);
@@ -199,7 +205,7 @@ export async function executePlannedTask(
   taskId: string,
   planResult: unknown,
   hostBridge: HostBridgeClient,
-  options: { modelName?: string; signal?: AbortSignal; workerRunner?: WorkerRunner } = {},
+  options: { modelName?: string | undefined; signal?: AbortSignal | undefined; workerRunner?: WorkerRunner } = {},
 ) {
   const plan = TaskPlanSchema.parse(planResult);
   const scopedHostBridge: HostBridgeClient = {
@@ -366,7 +372,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       ).then((manifest) => {
         if (manifest.task.cancelRequested) requestCancellation();
       }).catch((error: unknown) => {
-        stderr("Task planning cancellation poll failed:", error);
+        console.error("Task planning cancellation poll failed:", error);
       });
     }, 1000);
     const timeout = new Promise<never>((_, reject) => {
@@ -526,7 +532,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
             cancellation.abort(new Error("Task cancellation requested."));
           }
         }).catch((error: unknown) => {
-          stderr("Task cancellation poll failed:", error);
+          console.error("Task cancellation poll failed:", error);
         });
       }, 1000);
       try {
