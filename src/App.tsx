@@ -708,23 +708,28 @@ export function App() {
         for (const task of tasks) {
           if (!active) return;
           if (!task.plan || !["planning", "running", "verifying"].includes(task.status)) continue;
-          let resumed = false;
-          for (let attempt = 0; attempt < 5 && active; attempt += 1) {
-            try {
-              const result = await invoke<{ status: string }>(
-                "agent_runtime_execute_task",
-                { taskId: task.id },
-              );
-              if (result.status === "already_running" || result.status === "completed") resumed = true;
-              else resumed = result.status === "completed";
-              break;
-            } catch (error) {
-              if (attempt === 4) throw error;
-              await new Promise((resolve) => setTimeout(resolve, 1500));
+          try {
+            let resumed = false;
+            for (let attempt = 0; attempt < 5 && active; attempt += 1) {
+              try {
+                const result = await invoke<{ status: string }>(
+                  "agent_runtime_execute_task",
+                  { taskId: task.id },
+                );
+                resumed = result.status === "already_running" || result.status === "completed";
+                break;
+              } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                const runtimeStarting = /sidecar|runtime.*(starting|ready)|not initialized|not available/i.test(message);
+                if (!runtimeStarting || attempt === 4) throw error;
+                await new Promise((resolve) => setTimeout(resolve, 1500));
+              }
             }
-          }
-          if (resumed) {
-            console.info("[Sonne Agent] Відновлено перервану задачу:", task.id);
+            if (resumed) {
+              console.info("[Sonne Agent] Відновлено перервану задачу:", task.id);
+            }
+          } catch (error) {
+            console.warn("[Sonne Agent] Не вдалося відновити задачу:", task.id, error);
           }
         }
       } catch (error) {
