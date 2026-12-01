@@ -66,6 +66,12 @@ function fakeHost(options: { images?: number; described?: number; visionDescribe
         };
       } else if (method === "upsert_agent_task_step") {
         result = { stepId: "step-id-" + (++nextStep) };
+      } else if (method === "claim_agent_task_step") {
+        result = { claimed: true };
+      } else if (method === "renew_agent_task_step_lease") {
+        result = { renewed: true };
+      } else if (method === "release_agent_task_step_lease") {
+        result = { released: true };
       } else if (method === "set_agent_task_status") {
         result = { id: "task-1", status: params.status };
       }
