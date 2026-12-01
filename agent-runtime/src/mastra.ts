@@ -6,28 +6,18 @@ import { getMastraDatabaseUrl } from "./config.js";
 import { checkpointProbeWorkflow } from "./workflows/checkpoint-probe.js";
 import { createTaskPlanningWorkflow } from "./workflows/task-planning.js";
 import type { HostBridge } from "./host-bridge.js";
-import { createAgentTaskPlanningWorkflow } from "./workflows/task-planning.js";
-import type { HostBridgeClient } from "./host-bridge.js";
 
-export function createMastraRuntime(
-  dataDirectory: string,
-  hostBridge: HostBridgeClient,
-): Mastra {
+export function createMastraRuntime(dataDirectory: string, hostBridge: HostBridge): Mastra {
   return new Mastra({
     storage: new LibSQLStore({
       id: "sonne-local-agent-runtime",
       url: getMastraDatabaseUrl(dataDirectory),
     }),
-    gateways: {
-      localOllamaGateway: getLocalGateway(),
-    },
-    agents: {
-      supervisorAgent,
-    },
+    gateways: { localOllamaGateway: getLocalGateway() },
+    agents: { supervisorAgent },
     workflows: {
       checkpointProbeWorkflow,
       taskPlanningWorkflow: createTaskPlanningWorkflow(hostBridge),
-      agentTaskPlanningWorkflow: createAgentTaskPlanningWorkflow(hostBridge),
     },
   });
 }
