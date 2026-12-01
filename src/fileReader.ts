@@ -221,6 +221,7 @@ export interface StoredAttachmentInput {
   fileName: string;
   mimeType: string;
   originalSize: number;
+  signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }
 
@@ -1449,25 +1450,66 @@ type StoredAttachmentProcessingResult = {
 
 const MAX_PARALLEL_STORED_EXTRACTIONS = 1;
 let activeStoredExtractions = 0;
-const storedExtractionWaiters: Array<() => void> = [];
+type StoredExtractionWaiter = {
+  resolve: () => void;
+  reject: (error: Error) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+};
+const storedExtractionWaiters: StoredExtractionWaiter[] = [];
+
+function abortError(): DOMException {
+  return new DOMException("Операцію скасовано", "AbortError");
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError();
+}
+
+function releaseStoredExtractionSlot(): void {
+  while (storedExtractionWaiters.length > 0) {
+    const next = storedExtractionWaiters.shift()!;
+    if (next.signal?.aborted) {
+      if (next.onAbort) next.signal.removeEventListener("abort", next.onAbort);
+      next.reject(abortError());
+      continue;
+    }
+    if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+    next.resolve();
+    return;
+  }
+  activeStoredExtractions = Math.max(0, activeStoredExtractions - 1);
+}
 
 async function withStoredExtractionSlot<T>(
   operation: () => Promise<T>,
+  signal?: AbortSignal,
   onQueued?: () => void,
 ): Promise<T> {
+  throwIfAborted(signal);
   if (activeStoredExtractions < MAX_PARALLEL_STORED_EXTRACTIONS) {
     activeStoredExtractions += 1;
   } else {
     onQueued?.();
-    await new Promise<void>((resolve) => storedExtractionWaiters.push(resolve));
+    await new Promise<void>((resolve, reject) => {
+      const waiter: StoredExtractionWaiter = { resolve, reject, signal };
+      if (signal) {
+        waiter.onAbort = () => {
+          const index = storedExtractionWaiters.indexOf(waiter);
+          if (index >= 0) storedExtractionWaiters.splice(index, 1);
+          reject(abortError());
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      storedExtractionWaiters.push(waiter);
+    });
   }
 
   try {
+    throwIfAborted(signal);
     return await operation();
   } finally {
-    const next = storedExtractionWaiters.shift();
-    if (next) next();
-    else activeStoredExtractions = Math.max(0, activeStoredExtractions - 1);
+    releaseStoredExtractionSlot();
   }
 }
 
@@ -1495,7 +1537,7 @@ export function processStoredAttachment(
 ): Promise<StoredAttachmentProcessingResult> {
   const key = storedAttachmentProcessingKey(attachment);
   const existing = inFlightAttachmentProcessing.get(key);
-  if (existing) return existing;
+  if (existing) return awaitWithAbort(existing, attachment.signal);
 
   const releaseExtractionSession = reserveInteractiveOllamaSession();
   let extractionSessionReleased = false;
@@ -1506,6 +1548,7 @@ export function processStoredAttachment(
   };
   const operation = withStoredExtractionSlot(
     () => processStoredAttachmentOnce(attachment),
+    attachment.signal,
     () => attachment.onProgress?.("Очікування черги обробки документа…"),
   ).then((result) => {
     releaseSessionOnce();
@@ -1725,6 +1768,8 @@ export async function retryStoredAttachmentEmbeddings(
 async function processStoredAttachmentOnce(
   attachment: StoredAttachmentInput,
 ): Promise<StoredAttachmentProcessingResult> {
+  const signal = attachment.signal;
+  throwIfAborted(signal);
   const onProgress = attachment.onProgress;
   onProgress?.("Витягування тексту, структури та зображень…");
 
@@ -1851,9 +1896,13 @@ async function processStoredAttachmentOnce(
 
       await renewClaim();
 
+      throwIfAborted(signal);
       const extracted = isArchiveName(attachment.fileName)
         ? await extractStoredArchive(attachment)
         : await extractStoredFile(await loadStoredAttachment(attachment));
+      // Parser workers are not always cooperatively cancellable. Never persist
+      // their result after the owning operation has been cancelled.
+      throwIfAborted(signal);
       // Image bytes and OCR/alt-text metadata are persisted immediately.
       // Expensive Gemma Vision is reserved for explicit image-analysis requests.
       const visionAssets = extracted.assets;
@@ -1883,6 +1932,7 @@ async function processStoredAttachmentOnce(
       }
 
       await renewClaim();
+      throwIfAborted(signal);
 
       const binaryPayload = encodeExtractedDocumentBinaryPayload({
         ...statusArgs,
