@@ -445,7 +445,15 @@ export async function executePlannedTask(
           outputs.push({ worker: step.workerKind, stepKey: step.key, status: skipped ? "skipped" : "completed", output });
           break;
         } catch (error) {
-          if (leaseLost || options.signal?.aborted || !isRetryableWorkerError(error) || attemptsUsed >= maxAttempts) {
+          if (leaseLost) throw error;
+          if (options.signal?.aborted || !isRetryableWorkerError(error) || attemptsUsed >= maxAttempts) {
+            const cancelled = options.signal?.aborted === true;
+            await setStepStatus(cancelled ? "cancelled" : "failed", {
+              output: null,
+              checkpoint: { attempt: attemptsUsed, maxAttempts },
+              errorCode: cancelled ? "cancelled" : "worker_execution_failed",
+              errorMessage: asErrorMessage(error).slice(0, 2048),
+            }).catch(() => undefined);
             throw error;
           }
           const message = asErrorMessage(error).slice(0, 2048);
