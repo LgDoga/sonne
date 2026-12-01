@@ -415,7 +415,7 @@ impl Storage {
         }
         let ids=task_document_ids(&self.connection,task_id)?;let mut documents=Vec::new();
         for id in ids{
-          let m:(String,Option<String>,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
+          let m:(String,Option<String>,i64,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
             "SELECT d.blob_sha256,d.detected_format,
              (SELECT COUNT(*) FROM document_sections s WHERE s.document_id=d.id AND s.section_type='table'),
              (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id=d.id),
@@ -424,14 +424,16 @@ impl Storage {
                 lower(c.chunk_type) LIKE '%cell%' OR lower(c.chunk_type) LIKE '%chart%')),
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id),
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'),
+             (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'
+               AND (a.metadata_json LIKE '%"visionDescription"%' OR a.metadata_json LIKE '%"ocrText"%' OR a.metadata_json LIKE '%"altText"%')),
              (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
                (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
              FROM extracted_documents d WHERE d.id=?1 AND d.status='completed",[&id],
-             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))
+             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
              .map_err(|e|format!("Inspect document {id}: {e}"))?;
           documents.push(serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
             "tableCount":m.2,"chunkCount":m.3,"tableChunkCount":m.4,"assetCount":m.5,
-            "imageAssetCount":m.6,"archiveIncompleteCount":m.7}));
+            "imageAssetCount":m.6,"describedImageAssetCount":m.7,"archiveIncompleteCount":m.8}));
         }
         let mut steps=Vec::new();
         {
