@@ -28,6 +28,13 @@ export async function executePlannedTask(taskId: string, planResult: unknown, ho
     expected: number; processed: number; verified: number;
     failed: number; unsupported: number; pending: number;
   }>("inventory_task_document_coverage", { taskId });
+  const verification = await taskHostRequest<{
+    verifiedNow: number; failedNow: number;
+    summary: { expected: number; processed: number; verified: number; failed: number; unsupported: number; pending: number };
+  }>("verify_task_document_coverage", { taskId });
+  if (verification.failedNow > 0 || verification.summary.verified !== verification.summary.expected - verification.summary.unsupported) {
+    throw new Error("Canonical evidence verification failed; one or more inventoried source records do not match persisted evidence.");
+  }
 
   const manifest = await taskHostRequest<{
     documents: Array<{
