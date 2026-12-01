@@ -1,7 +1,11 @@
 import { mkdir } from "node:fs/promises";
 import { createMastraRuntime } from "./mastra.js";
-import { getDataDirectory, OLLAMA_TAGS_URL } from "./config.js";
-import { buildSyntheticCoverageManifest } from "./tools/coverage-manifest.js";
+import {
+  getDataDirectory,
+  getModelName,
+  OLLAMA_TAGS_URL,
+} from "./config.js";
+import { CoverageManifestSchema } from "./tools/coverage-manifest.js";
 
 function asErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -9,6 +13,7 @@ function asErrorMessage(error: unknown): string {
 
 export async function createRuntime() {
   const dataDirectory = getDataDirectory();
+  const configuredModel = getModelName();
   await mkdir(dataDirectory, { recursive: true });
 
   const mastra = createMastraRuntime(dataDirectory);
@@ -23,6 +28,8 @@ export async function createRuntime() {
         if (!response.ok) {
           return {
             ollamaReachable: false,
+            configuredModel,
+            modelAvailable: false,
             status: response.status,
             models: [],
           };
@@ -40,10 +47,18 @@ export async function createRuntime() {
                 .filter((name): name is string => typeof name === "string")
             : [];
 
-        return { ollamaReachable: true, status: response.status, models: modelNames };
+        return {
+          ollamaReachable: true,
+          configuredModel,
+          modelAvailable: modelNames.includes(configuredModel),
+          status: response.status,
+          models: modelNames,
+        };
       } catch (error) {
         return {
           ollamaReachable: false,
+          configuredModel,
+          modelAvailable: false,
           error: asErrorMessage(error),
           models: [],
         };
@@ -54,31 +69,37 @@ export async function createRuntime() {
       const agent = mastra.getAgentById("sonne-supervisor");
       const response = await agent.generate(
         [
-          "Call readCoverageManifest with scope all.",
-          "After the tool returns, report the exact expected, page, table and image counts.",
-          "Do not infer or invent values.",
+          "You must call the readCoverageManifest tool with scope all before answering.",
+          "After the tool returns, report the exact expected, page, table and image counts from its result.",
+          "Do not estimate, reconstruct, or invent any values.",
         ].join(" "),
         {
-          toolChoice: "required",
+          // Ollama's /v1/chat/completions supports tools but does not support
+          // the OpenAI tool_choice request field. Restrict the active tool
+          // list and let the model select from that one available tool.
           activeTools: ["readCoverageManifest"],
         },
       );
 
-      const toolResults = response.toolResults ?? [];
-      const called = toolResults.some(
+      const toolResult = response.toolResults?.find(
         (result) => result.payload.toolName === "readCoverageManifest",
       );
-      if (!called) {
+      if (!toolResult) {
         throw new Error(
-          "The local model did not execute readCoverageManifest. Inspect the returned model steps and Ollama logs.",
+          "The local model did not execute readCoverageManifest. " +
+          "finishReason=" + (response.finishReason ?? "unknown") +
+          "; toolCalls=" + (response.toolCalls?.length ?? 0) +
+          ". Inspect the model output and Ollama logs.",
         );
       }
 
-      const manifest = buildSyntheticCoverageManifest();
+      // Validate the actual tool result. Recreating the fixture here would
+      // hide a broken tool implementation from this acceptance test.
+      const manifest = CoverageManifestSchema.parse(toolResult.payload.result);
       return {
         modelToolCalling: "passed",
         toolName: "readCoverageManifest",
-        toolExecutions: toolResults.length,
+        toolExecutions: 1,
         manifest: {
           sourceId: manifest.sourceId,
           expected: manifest.totals.expected,
