@@ -1391,21 +1391,21 @@ CSS підключено
             if (generationController?.signal.aborted) {
               throw new DOMException("Операцію скасовано", "AbortError");
             }
-            const processing = await awaitWithTimeout(
-              awaitWithAbort(
-                processStoredAttachment({
-                  id: file.id,
-                  chatId: file.chatId || chatId,
-                  attachmentVersionId: file.attachmentVersionId,
-                  versionNumber: file.versionNumber,
-                  fileName: file.fileName,
-                  mimeType: file.mimeType,
-                  originalSize: file.originalSize,
-                }),
-                generationController?.signal,
-              ),
-              180_000,
-              `Обробка вкладення ${file.fileName}`,
+            const processingSignal = generationController
+              ? AbortSignal.any([generationController.signal, AbortSignal.timeout(180_000)])
+              : AbortSignal.timeout(180_000);
+            const processing = await awaitWithAbort(
+              processStoredAttachment({
+                id: file.id,
+                chatId: file.chatId || chatId,
+                attachmentVersionId: file.attachmentVersionId,
+                versionNumber: file.versionNumber,
+                fileName: file.fileName,
+                mimeType: file.mimeType,
+                originalSize: file.originalSize,
+                signal: processingSignal,
+              }),
+              processingSignal,
             );
             if (processing.status === "completed" && processing.documentId) {
               processedDocuments.set(file.id, processing.documentId);
@@ -1696,6 +1696,7 @@ CSS підключено
                 fileName: file.fileName,
                 mimeType: file.mimeType,
                 originalSize: file.originalSize,
+                signal: generationController?.signal ?? undefined,
               }),
               generationController?.signal,
             );
