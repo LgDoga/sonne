@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mapOfficeChunksToIndex } from "../src/documentChunking.ts";
 import { encodeExtractedDocumentBinaryPayload } from "../src/documentBinaryIpc.ts";
-import { extractOfficeAssets } from "../src/fileReader.ts";
+import { createAstAssetSectionResolver } from "../src/officeAssetMapping.ts";
 
 test("OfficeParser chunks retain page and heading provenance", () => {
   const result = mapOfficeChunksToIndex([{ text: "Revenue increased.", metadata: { pageNumber: 2, closestHeading: "Results" }, startIndex: 12, endIndex: 31 }]);
@@ -66,18 +66,14 @@ test("same heading on different pages gets distinct parent-scoped sections", () 
 });
 
 
-test("repeated Office attachment names retain each occurrence's section", () => {
-  const extracted = extractOfficeAssets({
+test("repeated Office attachment names resolve to distinct section occurrences", () => {
+  const resolveSection = createAstAssetSectionResolver({
     content: [
       { metadata: { attachmentName: "duplicate.png" }, children: [] },
       { metadata: { attachmentName: "duplicate.png" }, children: [] },
     ],
-    attachments: [
-      { type: "image", name: "duplicate.png", mimeType: "image/png", data: "AQID" },
-      { type: "image", name: "duplicate.png", mimeType: "image/png", data: "BAUG" },
-    ],
   });
-  assert.equal(extracted.assets.length, 2);
-  assert.equal(extracted.assets[0].sectionKey, "ast-0");
-  assert.equal(extracted.assets[1].sectionKey, "ast-1");
+  assert.equal(resolveSection("duplicate.png"), "ast-0");
+  assert.equal(resolveSection("duplicate.png"), "ast-1");
+  assert.equal(resolveSection("duplicate.png"), null);
 });
