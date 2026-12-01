@@ -2132,6 +2132,9 @@ pub fn dispatch_agent_host_request(
         "inventory_task_document_coverage" => {
             storage.inventory_task_document_coverage_record(assigned_task_id)?
         }
+        "verify_task_document_coverage" => {
+            storage.verify_task_document_coverage_record(assigned_task_id)?
+        }
         "get_agent_task" => {
             serde_json::to_value(query_task(&storage.connection, assigned_task_id)?)
                 .map_err(|error| format!("Cannot serialize agent task: {error}"))?
