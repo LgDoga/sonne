@@ -14,6 +14,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use uuid::Uuid;
 use tauri::{AppHandle, Manager, State};
 
 use crate::storage::{Storage, tasks::dispatch_agent_host_request};
@@ -321,8 +322,7 @@ impl AgentRuntimeService {
         if encoded.len() > MAX_IPC_FRAME_BYTES {
             return Err("Agent Runtime request exceeds the IPC operation limit".into());
         }
-        encoded.push(b'
-');
+        encoded.push(b'\n');
 
         let (sender, receiver) = mpsc::sync_channel(1);
         self.shared
@@ -373,9 +373,7 @@ impl AgentRuntimeService {
     }
 
     pub fn start_task_planning(&self, task_id: &str) -> Result<Value, String> {
-        if task_id.trim().is_empty() || task_id.len() > 128 || task_id.chars().any(char::is_control) {
-            return Err("Invalid agent task ID".into());
-        }
+        Uuid::parse_str(task_id).map_err(|_| "Invalid agent task ID".to_string())?;
         {
             let mut active = self.shared.active_task_id.lock()
                 .map_err(|_| "Agent task scope lock is poisoned".to_string())?;

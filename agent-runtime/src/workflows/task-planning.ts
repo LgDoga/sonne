@@ -107,7 +107,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
           "Do not impose user-level file, page, image or document-count caps.",
           "Dependencies may only reference earlier step keys. Persist the plan by calling persistTaskPlan exactly once.",
           "Never invent file contents, extraction results or evidence.",
-        ].join("\\n"),
+        ].join("\n"),
         model: getLocalModelReference(),
         tools: {persistTaskPlan: createPersistTaskPlanTool(host, taskId)},
       });
