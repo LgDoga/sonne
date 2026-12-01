@@ -640,7 +640,7 @@ impl Storage {
         let mut steps = Vec::new();
         {
             let mut s=self.connection.prepare("SELECT id,step_key,worker_kind,ordinal,status,
-            dependencies_json,input_json,output_json FROM agent_task_steps WHERE task_id=?1 ORDER BY ordinal,created_at")
+            dependencies_json,input_json,output_json,checkpoint_json FROM agent_task_steps WHERE task_id=?1 ORDER BY ordinal,created_at")
             .map_err(|e|format!("Prepare steps: {e}"))?;
             let rows = s
                 .query_map([task_id], |r| {
@@ -653,16 +653,17 @@ impl Storage {
                         r.get::<_, String>(5)?,
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
                     ))
                 })
                 .map_err(|e| format!("Query steps: {e}"))?;
             for row in rows {
-                let (id, key, kind, ordinal, status, deps, input, output) =
+                let (id, key, kind, ordinal, status, deps, input, output, checkpoint) =
                     row.map_err(|e| format!("Read step: {e}"))?;
                 steps.push(serde_json::json!({"stepId":id,"stepKey":key,"workerKind":kind,"ordinal":ordinal,
               "status":status,"dependencies":serde_json::from_str::<Value>(&deps).unwrap_or(Value::Null),
               "input":input.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
-              "output":output.and_then(|v|serde_json::from_str::<Value>(&v).ok())}));
+              "output":output.and_then(|v|serde_json::from_str::<Value>(&v).ok()),"checkpoint":checkpoint.and_then(|v|serde_json::from_str::<Value>(&v).ok())}));
             }
         }
         let coverage = Storage::read_document_coverage_summary(&self.connection, task_id)?;
