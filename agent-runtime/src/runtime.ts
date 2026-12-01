@@ -221,14 +221,17 @@ async function runDefaultWorker(
     }
     case "verification": {
       const inventoryWarnings = context.documents.flatMap((document) => document.sourceInventoryWarnings ?? []);
-      if (inventoryWarnings.length > 0) {
-        throw new Error("Independent source inventory detected incomplete extraction: " +
-          inventoryWarnings.slice(0, 12).join(" | "));
-      }
       const result = await context.hostBridge.request<{
         verifiedNow: number; failedNow: number;
         summary: { expected: number; verified: number; failed: number; unsupported: number; pending: number };
       }>("verify_task_document_coverage", {});
+      if (inventoryWarnings.length > 0) {
+        throw new Error("Independent source inventory detected incomplete extraction: " +
+          inventoryWarnings.slice(0, 12).join(" | ") +
+          ". Evidence coverage: expected=" + result.summary.expected +
+          ", verified=" + result.summary.verified + ", failed=" + result.summary.failed +
+          ", unsupported=" + result.summary.unsupported + ", pending=" + result.summary.pending + ".");
+      }
       if (result.failedNow > 0 || result.summary.expected === 0 ||
           result.summary.verified !== result.summary.expected - result.summary.unsupported ||
           result.summary.failed > 0 || result.summary.pending > 0 || result.summary.unsupported > 0) {
