@@ -109,6 +109,7 @@ function sharedEntry<T>() {
     controller: new AbortController(),
     promise,
     subscribers: new Set(),
+    progressSubscribers: new Map(),
     settled: false,
   };
   return { entry, resolve };
@@ -131,6 +132,27 @@ test("one shared attachment subscriber can abort while another continues", async
   assert.equal(await second, "processed");
   assert.equal(entry.controller.signal.aborted, false);
   assert.equal(entry.subscribers.size, 0);
+});
+
+test("shared extraction keeps progress subscribers through background embedding", async () => {
+  const { entry, resolve } = sharedEntry<string>();
+  const messages: string[] = [];
+  const subscriber = { onProgress: (message: string) => messages.push(message) };
+  const result = subscribeToSharedOperation(entry, subscriber);
+
+  entry.settled = true;
+  resolve("extracted");
+  assert.equal(await result, "extracted");
+  assert.equal(entry.subscribers.size, 0);
+  assert.equal(entry.progressSubscribers.size, 1);
+
+  for (const listener of entry.progressSubscribers.keys()) listener.onProgress?.("Embedding batch 1");
+  assert.deepEqual(messages, ["Embedding batch 1"]);
+
+  releaseSharedOperationProgress(entry);
+  assert.equal(entry.progressSubscribers.size, 0);
+  for (const listener of entry.progressSubscribers.keys()) listener.onProgress?.("late update");
+  assert.deepEqual(messages, ["Embedding batch 1"]);
 });
 
 test("shared attachment work aborts when every subscriber leaves", async () => {
