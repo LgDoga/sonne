@@ -58,7 +58,7 @@ async function executePlannedTask(taskId: string, planResult: unknown, hostBridg
       idempotencyKey, dependencies: previousKey ? [previousKey] : [],
       input: { title: worker.title, source: "canonical-file-engine" }, maxAttempts: 3,
     });
-    workerSteps.push({ ...worker, stepId: stored.stepId });
+    workerSteps.push({ ...worker, stepId: stored.stepId, priorStatus: manifestBefore.steps.find((step) => step.stepKey === worker.key)?.status ?? "queued" });
     previousKey = worker.key;
   }
 
@@ -74,10 +74,10 @@ async function executePlannedTask(taskId: string, planResult: unknown, hostBridg
       throw new Error("Task cancellation requested.");
     }
 
-    await taskHostRequest("set_agent_task_step_status", {
-      taskId, stepId: worker.stepId, status: "running",
-      output: null, checkpoint: { worker: worker.kind }, errorCode: null, errorMessage: null,
-    });
+    if (worker.priorStatus === "completed" || worker.priorStatus === "skipped") {
+      outputs.push({ worker: worker.kind, status: worker.priorStatus, output: { reused: true } });
+      continue;
+    }
 
     let output: Record<string, unknown>;
     let skipped = false;
@@ -131,10 +131,21 @@ async function executePlannedTask(taskId: string, planResult: unknown, hostBridg
       }
     }
 
-    await taskHostRequest("set_agent_task_step_status", {
-      taskId, stepId: worker.stepId, status: skipped ? "skipped" : "completed",
-      output, checkpoint: null, errorCode: null, errorMessage: null,
-    });
+    if (skipped) {
+      await taskHostRequest("set_agent_task_step_status", {
+        taskId, stepId: worker.stepId, status: "skipped",
+        output, checkpoint: null, errorCode: null, errorMessage: null,
+      });
+    } else {
+      await taskHostRequest("set_agent_task_step_status", {
+        taskId, stepId: worker.stepId, status: "running",
+        output: null, checkpoint: { worker: worker.kind }, errorCode: null, errorMessage: null,
+      });
+      await taskHostRequest("set_agent_task_step_status", {
+        taskId, stepId: worker.stepId, status: "completed",
+        output, checkpoint: null, errorCode: null, errorMessage: null,
+      });
+    }
     outputs.push({ worker: worker.kind, status: skipped ? "skipped" : "completed", output });
   }
 
@@ -268,7 +279,15 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       if (result.status !== "success") {
         throw new Error("Task planning workflow did not complete: " + result.status);
       }
-      return await executePlannedTask(taskId, result.result, hostBridge);
+      try {
+        return await executePlannedTask(taskId, result.result, hostBridge);
+      } catch (error) {
+        await hostBridge.request("set_agent_task_status", {
+          taskId, status: "failed", errorCode: "worker_execution_failed",
+          errorMessage: asErrorMessage(error).slice(0, 2048),
+        }).catch(() => undefined);
+        throw error;
+      }
     },
 
     async taskPlanningStatus(taskId: string) {
