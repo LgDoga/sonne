@@ -549,7 +549,7 @@ impl Storage {
             "offset": offset,
             "limit": limit,
             "total": total,
-            "hasMore": offset + chunks.len() as i64 < total,
+            "hasMore": offset + (chunks.len() as i64) < total,
             "chunks": chunks
         }))
     }
