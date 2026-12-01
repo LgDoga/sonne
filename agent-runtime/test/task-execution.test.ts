@@ -50,6 +50,19 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
           failedNow: options.failed ?? 0,
           summary: coverage,
         };
+      } else if (method === "get_task_document_chunks") {
+        const offset = Number(params.offset ?? 0);
+        const allChunks = [
+          { chunkId: "chunk-1", ordinal: 0, chunkType: "text", content: "First source passage.", sectionTitle: "Page 1" },
+          { chunkId: "chunk-2", ordinal: 1, chunkType: "text", content: "Second source passage.", sectionTitle: "Page 2" },
+        ];
+        result = {
+          documentId: params.documentId,
+          offset,
+          total: allChunks.length,
+          hasMore: offset + 1 < allChunks.length,
+          chunks: allChunks.slice(offset, offset + 1),
+        };
       } else if (method === "upsert_agent_task_step") {
         result = { stepId: "step-id-" + (++nextStep) };
       } else if (method === "set_agent_task_status") {
@@ -85,6 +98,34 @@ test("executes the persisted plan with real worker dispatch and completes verifi
   const finalStatus = calls.filter((call) => call.method === "set_agent_task_status")
     .at(-1)?.params.status;
   assert.equal(finalStatus, "completed");
+});
+
+test("document worker paginates source chunks and persists progress checkpoints", async () => {
+  const { bridge, calls } = fakeHost();
+  const result = await executePlannedTask(
+    "task-1",
+    makePlan(["document", "vision", "data", "archive", "verification"]),
+    bridge,
+    {
+      generateAnalysis: async (prompt) => {
+        assert.match(prompt, /\[chunk:chunk-[12]\]/);
+        return "Evidence summary with source citation [chunk:chunk-1].";
+      },
+    },
+  );
+  const documentOutput = result.outputs.find((output) => output.worker === "document");
+  assert.equal(documentOutput?.status, "completed");
+  assert.equal((documentOutput?.output as { chunksAnalyzed: number }).chunksAnalyzed, 2);
+  assert.equal((documentOutput?.output as { batches: unknown[] }).batches.length, 2);
+  const checkpoints = calls.filter((call) =>
+    call.method === "set_agent_task_step_status" &&
+    call.params.status === "running" && call.params.checkpoint !== null,
+  );
+  assert.ok(checkpoints.length >= 2);
+  assert.equal(
+    (checkpoints[1].params.checkpoint as { chunksProcessed: number }).chunksProcessed,
+    2,
+  );
 });
 
 test("fails closed when the persisted plan omits Vision review for embedded images", async () => {
