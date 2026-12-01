@@ -1460,6 +1460,198 @@ pub fn get_document_coverage_summary(
     Storage::read_document_coverage_summary(&storage.connection, &task_id)
 }
 
+
+fn host_required_string<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("Missing or invalid host RPC parameter: {key}"))
+}
+
+fn host_optional_string<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("Invalid host RPC parameter: {key}")),
+    }
+}
+
+fn host_optional_value(params: &Value, key: &str) -> Option<&Value> {
+    params.get(key).filter(|value| !value.is_null())
+}
+
+fn host_required_i64(params: &Value, key: &str) -> Result<i64, String> {
+    params
+        .get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("Missing or invalid host RPC parameter: {key}"))
+}
+
+fn host_required_bool(params: &Value, key: &str) -> Result<bool, String> {
+    params
+        .get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("Missing or invalid host RPC parameter: {key}"))
+}
+
+/// Dispatches a narrowly allowlisted Node/Mastra host request against the
+/// canonical Rust-owned SQLite store. The assigned task ID is injected by the
+/// host context and cannot be changed by model-generated tool arguments.
+pub fn dispatch_agent_host_request(
+    storage: &mut Storage,
+    assigned_task_id: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    validate_token(assigned_task_id, "assigned task ID", 128)?;
+    let serialized = serde_json::to_vec(&params)
+        .map_err(|error| format!("Cannot serialize host RPC parameters: {error}"))?;
+    if serialized.len() > MAX_TASK_JSON_BYTES {
+        return Err("Host RPC parameters exceed the per-operation size limit".into());
+    }
+
+    if !params.is_object() {
+        return Err("Host RPC parameters must be a JSON object".into());
+    }
+
+    let requested_task_id = host_required_string(&params, "taskId")?;
+    validate_token(requested_task_id, "host RPC task ID", 128)?;
+    if requested_task_id != assigned_task_id {
+        return Err("Host RPC task scope violation".into());
+    }
+
+    let result = match method {
+        "get_agent_task" => serde_json::to_value(query_task(&storage.connection, assigned_task_id)?)
+            .map_err(|error| format!("Cannot serialize agent task: {error}"))?,
+
+        "set_agent_task_status" => {
+            let record = storage.set_agent_task_status_record(
+                assigned_task_id,
+                host_required_string(&params, "status")?,
+                host_optional_string(&params, "errorCode")?,
+                host_optional_string(&params, "errorMessage")?,
+            )?;
+            serde_json::to_value(record)
+                .map_err(|error| format!("Cannot serialize updated task: {error}"))?
+        }
+
+        "save_agent_task_plan" => {
+            let plan = params
+                .get("plan")
+                .ok_or_else(|| "Missing host RPC parameter: plan".to_string())?;
+            storage.save_agent_task_plan_record(assigned_task_id, plan)?;
+            serde_json::json!({"saved": true})
+        }
+
+        "set_agent_task_runtime_run" => {
+            storage.set_agent_task_runtime_run_record(
+                assigned_task_id,
+                host_required_string(&params, "runId")?,
+            )?;
+            serde_json::json!({"saved": true})
+        }
+
+        "upsert_agent_task_step" => {
+            let dependencies: Vec<String> = match params.get("dependencies") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(value) => serde_json::from_value(value.clone())
+                    .map_err(|error| format!("Invalid host RPC dependencies: {error}"))?,
+            };
+            let step_id = storage.upsert_agent_task_step_record(
+                assigned_task_id,
+                host_required_string(&params, "stepKey")?,
+                host_required_string(&params, "workerKind")?,
+                host_required_i64(&params, "ordinal")?,
+                host_required_string(&params, "idempotencyKey")?,
+                &dependencies,
+                host_optional_value(&params, "input"),
+                params.get("maxAttempts").and_then(Value::as_i64).unwrap_or(3),
+            )?;
+            serde_json::json!({"stepId": step_id})
+        }
+
+        "set_agent_task_step_status" => {
+            storage.set_agent_task_step_status_record(
+                assigned_task_id,
+                host_required_string(&params, "stepId")?,
+                host_required_string(&params, "status")?,
+                host_optional_value(&params, "output"),
+                host_optional_value(&params, "checkpoint"),
+                host_optional_string(&params, "errorCode")?,
+                host_optional_string(&params, "errorMessage")?,
+            )?;
+            serde_json::json!({"saved": true})
+        }
+
+        "request_agent_task_cancel" => {
+            storage.request_agent_task_cancel_record(assigned_task_id)?;
+            serde_json::json!({"cancelRequested": true})
+        }
+
+        "upsert_document_coverage_units" => {
+            let document_id = host_required_string(&params, "documentId")?;
+            let units: Vec<CoverageUnitInput> = serde_json::from_value(
+                params
+                    .get("units")
+                    .cloned()
+                    .ok_or_else(|| "Missing host RPC parameter: units".to_string())?,
+            )
+            .map_err(|error| format!("Invalid host coverage inventory: {error}"))?;
+            let summary = storage.upsert_document_coverage_units_record(
+                assigned_task_id,
+                document_id,
+                &units,
+            )?;
+            serde_json::to_value(summary)
+                .map_err(|error| format!("Cannot serialize coverage summary: {error}"))?
+        }
+
+        "save_document_evidence" => {
+            let document_id = host_required_string(&params, "documentId")?;
+            let unit_key = host_required_string(&params, "unitKey")?;
+            let evidence_kind = host_required_string(&params, "evidenceKind")?;
+            let evidence_id = storage.save_document_evidence_record(
+                assigned_task_id,
+                document_id,
+                unit_key,
+                evidence_kind,
+                host_optional_string(&params, "contentText")?,
+                host_optional_value(&params, "structuredContent"),
+                host_optional_string(&params, "assetBlobSha256")?,
+            )?;
+            serde_json::json!({"evidenceId": evidence_id})
+        }
+
+        "set_document_coverage_unit_status" => {
+            storage.update_document_coverage_unit_record(
+                assigned_task_id,
+                host_required_string(&params, "documentId")?,
+                host_required_string(&params, "unitKey")?,
+                host_required_string(&params, "status")?,
+                host_optional_string(&params, "errorCode")?,
+                host_optional_string(&params, "errorMessage")?,
+            )?;
+            serde_json::json!({"saved": true})
+        }
+
+        "get_document_coverage_summary" => {
+            let summary = Storage::read_document_coverage_summary(
+                &storage.connection,
+                assigned_task_id,
+            )?;
+            serde_json::to_value(summary)
+                .map_err(|error| format!("Cannot serialize coverage summary: {error}"))?
+        }
+
+        _ => return Err(format!("Host RPC method is not allowlisted: {method}")),
+    };
+
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
