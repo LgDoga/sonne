@@ -205,9 +205,11 @@ async function main() {
       "Ollama is not reachable at 127.0.0.1:11434 (" +
         (health.error || health.status || "unknown") + ")",
     );
-    assert.ok(
-      health.models.includes(model),
-      'Model "' + model + '" is not installed. Available: ' +
+    assert.equal(health.configuredModel, model);
+    assert.equal(
+      health.modelAvailable,
+      true,
+      'Model "' + model + '" is not installed locally. Available: ' +
         health.models.join(", "),
     );
     console.log("PASS 1/4 — local Ollama endpoint and model are available.");
@@ -223,7 +225,19 @@ async function main() {
     assert.equal(toolProbe.manifest.pages, 2);
     assert.equal(toolProbe.manifest.tables, 1);
     assert.equal(toolProbe.manifest.images, 2);
-    console.log("PASS 2/4 — local model executed the typed Mastra tool.");
+    assert.deepEqual(
+      [...toolProbe.manifest.unitIds].sort(),
+      [
+        "image:docx:1",
+        "image:docx:2",
+        "page:1",
+        "page:2",
+        "section:docx:1",
+        "table:sheet-1:A1-C4",
+      ].sort(),
+      "Tool result must contain every expected synthetic source unit.",
+    );
+    console.log("PASS 2/4 — local model executed the typed Mastra tool and returned its actual output.");
 
     const taskId = "smoke-" + randomUUID();
     const started = await runtime.request(
@@ -246,6 +260,7 @@ async function main() {
     runtime = startRuntime();
     const restartedHealth = await runtime.request("health", {}, 10000);
     assert.equal(restartedHealth.ollamaReachable, true);
+    assert.equal(restartedHealth.modelAvailable, true);
 
     const persisted = await runtime.request(
       "workflow.status",
