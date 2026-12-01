@@ -2297,8 +2297,8 @@ CSS підключено
       }
 
       if (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest && promotedAttachments.length > 0) {
-        if (!backendConfig) {
-          throw new Error("Повний аналіз через локального агента потребує доступної локальної моделі.");
+        if (!backendConfig || !generationController) {
+          throw new Error("Повний аналіз через локального агента потребує доступної локальної моделі та активної сесії.");
         }
         updateAssistant({
           visionProgress: "Локальний агент: створюю план аналізу та запускаю перевірку доказів…",
