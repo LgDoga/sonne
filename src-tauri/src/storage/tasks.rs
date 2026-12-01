@@ -349,52 +349,137 @@ fn task_document_ids(connection: &rusqlite::Connection, task_id: &str) -> Result
     let rows=statement.query_map([task_id],|r|r.get::<_,String>(0)).map_err(|e|format!("Query task documents: {e}"))?;
     rows.collect::<Result<Vec<_>,_>>().map_err(|e|format!("Read task documents: {e}"))
 }
-fn persist_task_coverage_evidence(tx:&Transaction<'_>,task_id:&str,document_id:&str,source_hash:&str,
-    unit_key:&str,unit_kind:&str,locator:&Value,evidence_kind:&str,text:Option<&str>,
-    structured:Option<&Value>,terminal:Option<(&str,&str,&str)>,timestamp:i64)->Result<(),String>{
-    validate_token(unit_key,"coverage unit key",256)?;
-    validate_token(unit_kind,"coverage unit kind",64)?;
-    validate_token(evidence_kind,"evidence kind",64)?;
-    if text.is_some_and(|v|v.len()>MAX_EVIDENCE_CONTENT_BYTES){return Err("Worker evidence exceeds size limit".into());}
-    let locator_json=serialize_bounded(locator,"Coverage locator",MAX_LOCATOR_JSON_BYTES)?;
-    tx.execute("INSERT INTO document_coverage_units
-      (id,task_id,document_id,unit_key,unit_kind,source_locator_json,required,status,created_at,updated_at)
-      VALUES(?1,?2,?3,?4,?5,?6,1,'expected',?7,?7)
-      ON CONFLICT(task_id,document_id,unit_key) DO UPDATE SET unit_kind=excluded.unit_kind,
-      source_locator_json=excluded.source_locator_json,required=1,status='expected',evidence_id=NULL,
-      error_code=NULL,error_message=NULL,completed_at=NULL,updated_at=excluded.updated_at",
-      params![Uuid::new_v4().to_string(),task_id,document_id,unit_key,unit_kind,locator_json,timestamp])
-      .map_err(|e|format!("Upsert coverage: {e}"))?;
-    if let Some((status,code,message))=terminal{
-      tx.execute("UPDATE document_coverage_units SET status=?4,error_code=?5,error_message=?6,
-        completed_at=?7,updated_at=?7 WHERE task_id=?1 AND document_id=?2 AND unit_key=?3",
-        params![task_id,document_id,unit_key,status,code,message,timestamp])
-        .map_err(|e|format!("Mark coverage: {e}"))?;return Ok(());
+fn persist_task_coverage_evidence(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    document_id: &str,
+    source_hash: &str,
+    unit_key: &str,
+    unit_kind: &str,
+    locator: &Value,
+    evidence_kind: &str,
+    text: Option<&str>,
+    structured: Option<&Value>,
+    terminal: Option<(&str, &str, &str)>,
+    timestamp: i64,
+) -> Result<(), String> {
+    validate_token(unit_key, "coverage unit key", 256)?;
+    validate_token(unit_kind, "coverage unit kind", 64)?;
+    validate_token(evidence_kind, "evidence kind", 64)?;
+    if text.is_some_and(|value| value.len() > MAX_EVIDENCE_CONTENT_BYTES) {
+        return Err("Worker evidence exceeds size limit".into());
     }
-    let structured_json=structured.map(|v|serialize_bounded(v,"Structured worker evidence",MAX_EVIDENCE_CONTENT_BYTES)).transpose()?;
-    if text.is_none()&&structured_json.is_none(){return Err("Evidence is empty".into());}
-    let mut hasher=Sha256::new();if let Some(v)=text{hasher.update(v.as_bytes());}
-    if let Some(v)=structured_json.as_deref(){hasher.update(v.as_bytes());}
-    let hash=hasher.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
-    tx.execute("INSERT INTO document_evidence
-      (id,task_id,document_id,unit_key,evidence_kind,source_blob_sha256,source_locator_json,
-       content_text,structured_content_json,content_sha256,asset_blob_sha256,created_at)
-      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,?11)
-      ON CONFLICT(document_id,evidence_kind,source_locator_json,content_sha256) DO UPDATE SET
-       task_id=excluded.task_id,unit_key=excluded.unit_key,source_blob_sha256=excluded.source_blob_sha256,
-       content_text=excluded.content_text,structured_content_json=excluded.structured_content_json",
-      params![Uuid::new_v4().to_string(),task_id,document_id,unit_key,evidence_kind,source_hash,
-        locator_json,text,structured_json,hash,timestamp])
-      .map_err(|e|format!("Save worker evidence: {e}"))?;
-    let evidence_id:String=tx.query_row("SELECT id FROM document_evidence WHERE document_id=?1
-      AND evidence_kind=?2 AND source_locator_json=?3 AND content_sha256=?4",
-      params![document_id,evidence_kind,locator_json,hash],|r|r.get(0))
-      .map_err(|e|format!("Resolve worker evidence: {e}"))?;
-    tx.execute("UPDATE document_coverage_units SET status='verified',evidence_id=?4,error_code=NULL,
-      error_message=NULL,completed_at=?5,updated_at=?5 WHERE task_id=?1 AND document_id=?2 AND unit_key=?3",
-      params![task_id,document_id,unit_key,evidence_id,timestamp])
-      .map_err(|e|format!("Verify worker evidence: {e}"))?;Ok(())
+
+    let locator_json =
+        serialize_bounded(locator, "Coverage locator", MAX_LOCATOR_JSON_BYTES)?;
+    let structured_json = structured
+        .map(|value| {
+            serialize_bounded(
+                value,
+                "Structured worker evidence",
+                MAX_EVIDENCE_CONTENT_BYTES,
+            )
+        })
+        .transpose()?;
+    if text.is_none() && structured_json.is_none() {
+        return Err("Evidence is empty".into());
+    }
+
+    tx.execute(
+        "INSERT INTO document_coverage_units (
+            id, task_id, document_id, unit_key, unit_kind,
+            source_locator_json, required, status, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'expected', ?7, ?7)
+         ON CONFLICT(task_id, document_id, unit_key) DO UPDATE SET
+            unit_kind = excluded.unit_kind,
+            source_locator_json = excluded.source_locator_json,
+            required = 1, status = 'expected', evidence_id = NULL,
+            error_code = NULL, error_message = NULL,
+            completed_at = NULL, updated_at = excluded.updated_at",
+        params![
+            Uuid::new_v4().to_string(),
+            task_id,
+            document_id,
+            unit_key,
+            unit_kind,
+            locator_json,
+            timestamp
+        ],
+    )
+    .map_err(|error| format!("Cannot upsert task coverage: {error}"))?;
+
+    let mut hasher = Sha256::new();
+    if let Some(value) = text {
+        hasher.update(value.as_bytes());
+    }
+    if let Some(value) = structured_json.as_deref() {
+        hasher.update(value.as_bytes());
+    }
+    let content_hash = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    tx.execute(
+        "INSERT INTO document_evidence (
+            id, task_id, document_id, unit_key, evidence_kind,
+            source_blob_sha256, source_locator_json, content_text,
+            structured_content_json, content_sha256, asset_blob_sha256, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)
+         ON CONFLICT(document_id, evidence_kind, source_locator_json, content_sha256)
+         DO UPDATE SET task_id = excluded.task_id, unit_key = excluded.unit_key,
+            source_blob_sha256 = excluded.source_blob_sha256,
+            content_text = excluded.content_text,
+            structured_content_json = excluded.structured_content_json",
+        params![
+            Uuid::new_v4().to_string(),
+            task_id,
+            document_id,
+            unit_key,
+            evidence_kind,
+            source_hash,
+            locator_json,
+            text,
+            structured_json,
+            content_hash,
+            timestamp
+        ],
+    )
+    .map_err(|error| format!("Cannot persist task evidence: {error}"))?;
+
+    let evidence_id: String = tx
+        .query_row(
+            "SELECT id FROM document_evidence
+             WHERE document_id = ?1 AND evidence_kind = ?2
+               AND source_locator_json = ?3 AND content_sha256 = ?4",
+            params![document_id, evidence_kind, locator_json, content_hash],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Cannot resolve persisted task evidence: {error}"))?;
+
+    let (status, error_code, error_message) = terminal
+        .unwrap_or(("verified", "", ""));
+    tx.execute(
+        "UPDATE document_coverage_units
+         SET status = ?4, evidence_id = ?5, error_code = ?6, error_message = ?7,
+             completed_at = ?8, updated_at = ?8
+         WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3",
+        params![
+            task_id,
+            document_id,
+            unit_key,
+            status,
+            evidence_id,
+            if error_code.is_empty() { None } else { Some(error_code) },
+            if error_message.is_empty() { None } else { Some(error_message) },
+            timestamp
+        ],
+    )
+    .map_err(|error| format!("Cannot link task evidence to coverage: {error}"))?;
+    Ok(())
 }
+
 impl Storage {
     fn get_task_execution_manifest_record(&self,task_id:&str)->Result<Value,String>{
         let task=query_task(&self.connection,task_id)?.ok_or_else(||"Agent task not found".to_string())?;
