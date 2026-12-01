@@ -26,6 +26,7 @@ type WorkerContext = {
     tableChunkCount: number; assetCount: number; imageAssetCount: number;
     describedImageAssetCount: number; archiveEntryCount: number;
     archiveIncompleteCount: number;
+    ocrWarnings?: string[]; assetExtractionWarnings?: string[];
   }>;
   hostBridge: HostBridgeClient;
   signal?: AbortSignal;
@@ -141,6 +142,14 @@ async function runDefaultWorker(
     case "vision": {
       const images = context.documents.reduce((sum, document) => sum + document.imageAssetCount, 0);
       const described = context.documents.reduce((sum, document) => sum + document.describedImageAssetCount, 0);
+      const ocrWarnings = context.documents.flatMap((document) => document.ocrWarnings ?? []);
+      const assetWarnings = context.documents.flatMap((document) => document.assetExtractionWarnings ?? []);
+      if (ocrWarnings.length > 0) {
+        throw new Error("OCR completed with non-fatal parser warnings; full evidence coverage is not established: " + ocrWarnings.slice(0, 5).join(" | "));
+      }
+      if (assetWarnings.length > 0) {
+        throw new Error("One or more embedded assets were not extracted: " + assetWarnings.slice(0, 5).join(" | "));
+      }
       if (images > 0 && described < images) {
         throw new Error("Vision review incomplete: " + (images - described) +
           " embedded images have no OCR, alt text, or persisted Vision description.");
