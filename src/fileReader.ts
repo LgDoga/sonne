@@ -1520,7 +1520,14 @@ export function processStoredAttachment(
   ).then((result) => {
     releaseSessionOnce();
     if (result.status === "completed" && result.documentId) {
-      void processStoredAttachmentEmbeddings(sharedAttachment).then(() => {
+      // Extraction subscribers own cancellation only until the extracted document is persisted.
+      // Semantic indexing is background work and must not be aborted when the final extraction
+      // subscriber detaches after receiving the completed extraction result.
+      const embeddingAttachment: StoredAttachmentInput = {
+        ...sharedAttachment,
+        signal: undefined,
+      };
+      void processStoredAttachmentEmbeddings(embeddingAttachment).then(() => {
         notifyStoredAttachmentProgress(entry, "");
       }).catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
