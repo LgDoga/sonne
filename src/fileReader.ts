@@ -4,6 +4,7 @@ import { encodeExtractedDocumentBinaryPayload } from "./documentBinaryIpc";
 import { OfficeParser } from "officeparser";
 import { createWorker } from "tesseract.js";
 import { createAstAssetSectionResolver } from "./officeAssetMapping";
+import { AbortableQueue } from "./abortableQueue";
 
 import {
   createBackgroundEmbeddings,
@@ -1398,86 +1399,7 @@ type StoredAttachmentProcessingResult = {
 };
 
 const MAX_PARALLEL_STORED_EXTRACTIONS = 1;
-let activeStoredExtractions = 0;
-type StoredExtractionWaiter = {
-  resolve: () => void;
-  reject: (error: Error) => void;
-  signal?: AbortSignal;
-  onAbort?: () => void;
-};
-const storedExtractionWaiters: StoredExtractionWaiter[] = [];
-
-function abortError(): DOMException {
-  return new DOMException("Операцію скасовано", "AbortError");
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError();
-}
-
-function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : abortError());
-  return new Promise<T>((resolve, reject) => {
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
-    const onAbort = () => {
-      cleanup();
-      reject(signal.reason instanceof Error ? signal.reason : abortError());
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    void promise.then(
-      (value) => { cleanup(); resolve(value); },
-      (error: unknown) => { cleanup(); reject(error); },
-    );
-  });
-}
-
-function releaseStoredExtractionSlot(): void {
-  while (storedExtractionWaiters.length > 0) {
-    const next = storedExtractionWaiters.shift()!;
-    if (next.signal?.aborted) {
-      if (next.onAbort) next.signal.removeEventListener("abort", next.onAbort);
-      next.reject(abortError());
-      continue;
-    }
-    if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
-    next.resolve();
-    return;
-  }
-  activeStoredExtractions = Math.max(0, activeStoredExtractions - 1);
-}
-
-async function withStoredExtractionSlot<T>(
-  operation: () => Promise<T>,
-  signal?: AbortSignal,
-  onQueued?: () => void,
-): Promise<T> {
-  throwIfAborted(signal);
-  if (activeStoredExtractions < MAX_PARALLEL_STORED_EXTRACTIONS) {
-    activeStoredExtractions += 1;
-  } else {
-    onQueued?.();
-    await new Promise<void>((resolve, reject) => {
-      const waiter: StoredExtractionWaiter = { resolve, reject, signal };
-      if (signal) {
-        waiter.onAbort = () => {
-          const index = storedExtractionWaiters.indexOf(waiter);
-          if (index >= 0) storedExtractionWaiters.splice(index, 1);
-          reject(abortError());
-        };
-        signal.addEventListener("abort", waiter.onAbort, { once: true });
-      }
-      storedExtractionWaiters.push(waiter);
-    });
-  }
-
-  try {
-    throwIfAborted(signal);
-    return await operation();
-  } finally {
-    releaseStoredExtractionSlot();
-  }
-}
+const storedExtractionQueue = new AbortableQueue(MAX_PARALLEL_STORED_EXTRACTIONS);
 
 const inFlightAttachmentProcessing = new Map<
   string,
@@ -1512,7 +1434,7 @@ export function processStoredAttachment(
     extractionSessionReleased = true;
     releaseExtractionSession();
   };
-  const operation = withStoredExtractionSlot(
+  const operation = storedExtractionQueue.run(
     () => processStoredAttachmentOnce(attachment),
     attachment.signal,
     () => attachment.onProgress?.("Очікування черги обробки документа…"),
