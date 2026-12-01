@@ -1423,12 +1423,12 @@ impl Storage {
         if !(5_000..=300_000).contains(&lease_duration_ms) {
             return Err("Task step lease duration must be between 5 and 300 seconds".into());
         }
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin task step claim: {error}"))?;
         let timestamp = now_timestamp()?;
         let expires_at = timestamp
             .checked_add(lease_duration_ms)
             .ok_or_else(|| "Task step lease expiry overflow".to_string())?;
-        let tx = self.connection.transaction()
-            .map_err(|error| format!("Cannot begin task step claim: {error}"))?;
         let cancelled: bool = tx.query_row(
             "SELECT cancel_requested FROM agent_tasks WHERE id = ?1",
             [task_id],
