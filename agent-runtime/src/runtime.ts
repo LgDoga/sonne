@@ -118,7 +118,9 @@ export async function createRuntime() {
       return {
         runId: taskId,
         status: result.status,
-        suspendedSteps: result.status === "suspended" ? result.suspended : [],
+        // Mastra returns suspended execution paths (string[][]), not a flat
+        // list of step IDs. Preserve that shape for nested workflows.
+        suspendedStepPaths: result.status === "suspended" ? result.suspended : [],
       };
     },
 
