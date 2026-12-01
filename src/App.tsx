@@ -2321,6 +2321,7 @@ CSS підключено
           });
         };
         generationController.signal.addEventListener("abort", cancelAgentTask, { once: true });
+        if (generationController.signal.aborted) cancelAgentTask();
         let progressPolling = true;
         const progressPoll = (async () => {
           while (progressPolling && !generationController.signal.aborted) {
