@@ -584,8 +584,8 @@ impl Storage {
         let ids = task_document_ids(&self.connection, task_id)?;
         let mut documents = Vec::new();
         for id in ids {
-            let m:(String,Option<String>,i64,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
-            "SELECT d.blob_sha256,d.detected_format,
+            let m:(String,Option<String>,Option<String>,i64,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
+            "SELECT d.blob_sha256,d.detected_format,d.metadata_json,
              (SELECT COUNT(*) FROM document_sections s WHERE s.document_id=d.id AND s.section_type='table'),
              (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id=d.id),
              (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id=d.id AND
@@ -598,12 +598,28 @@ impl Storage {
              (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
                (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
              FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",[&id],
-             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
+             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)))
              .map_err(|e|format!("Inspect document {id}: {e}"))?;
+                        let metadata = m.2.as_deref()
+                .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                .unwrap_or(Value::Null);
+            let read_warnings = |key: &str| -> Vec<String> {
+                metadata.get(key).and_then(Value::as_array)
+                    .map(|values| values.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default()
+            };
+            let ocr_warnings = read_warnings("parserWarnings").into_iter()
+                .filter(|warning| {
+                    let lower = warning.to_ascii_lowercase();
+                    lower.contains("ocr") || lower.contains("tesseract")
+                        || lower.contains("recognition") || lower.contains("timeout")
+                }).collect::<Vec<_>>();
+            let asset_warnings = read_warnings("assetExtractionWarnings");
             documents.push(
                 serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
-            "tableCount":m.2,"chunkCount":m.3,"tableChunkCount":m.4,"assetCount":m.5,
-            "imageAssetCount":m.6,"describedImageAssetCount":m.7,"archiveIncompleteCount":m.8}),
+            "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
+            "imageAssetCount":m.7,"describedImageAssetCount":m.8,"archiveIncompleteCount":m.9,
+            "ocrWarnings":ocr_warnings,"assetExtractionWarnings":asset_warnings}),
             );
         }
         let mut steps = Vec::new();
