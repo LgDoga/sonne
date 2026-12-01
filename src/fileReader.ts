@@ -1632,6 +1632,7 @@ async function extractStoredFile(
     const sourceInventory = buildOfficeSourceInventory(
       ast, extension, indexedSections, indexedChunks, assetExtraction.assets,
     );
+    sourceInventory.warnings.push(...cellExtraction.warnings);
     if (cellExtraction.ranges.length) {
       metadata.spreadsheetRanges = cellExtraction.ranges;
     }
