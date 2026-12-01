@@ -96,11 +96,12 @@ async function readTextFile(file: File): Promise<string> {
   return file.text();
 }
 
-async function readOfficeFile(file: File): Promise<string> {
+async function readOfficeFile(file: File, signal?: AbortSignal): Promise<string> {
   const extension = extensionOf(file.name);
   const bytes = new Uint8Array(await file.arrayBuffer());
 
   const ast = await OfficeParser.parseOffice(bytes, {
+    abortSignal: signal,
     fileType: (extension === "tsv" ? "csv" : extension) as "pdf" | "docx" | "odt" | "rtf" | "xlsx" | "ods" | "csv" | "pptx" | "odp" | "epub",
     allowRemoteAssets: false,
 
@@ -136,7 +137,8 @@ async function readOfficeFile(file: File): Promise<string> {
   return result.value;
 }
 
-async function readImageFile(file: File): Promise<string> {
+async function readImageFile(file: File, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal);
   const workerPromise = createWorker("eng+ukr", 1, {
     workerPath: OCR_WORKER,
     corePath: OCR_CORE,
@@ -154,9 +156,9 @@ async function readImageFile(file: File): Promise<string> {
         reject(new Error("OCR worker не завантажився за 30 секунд."));
       }, 30_000);
     });
-    worker = await Promise.race([workerPromise, loadTimeout]);
+    worker = await Promise.race([awaitWithAbort(workerPromise, signal), loadTimeout]);
   } catch (error) {
-    if (loadTimedOut) {
+    if (loadTimedOut || signal?.aborted) {
       void workerPromise.then((lateWorker) => lateWorker.terminate()).catch(() => undefined);
     }
     throw error;
@@ -165,21 +167,27 @@ async function readImageFile(file: File): Promise<string> {
   }
 
   let recognitionTimer: ReturnType<typeof setTimeout> | undefined;
+  let termination: Promise<void> | undefined;
+  const terminateWorker = () => termination ??= worker.terminate();
+  const terminateOnAbort = () => { void terminateWorker(); };
+  signal?.addEventListener("abort", terminateOnAbort, { once: true });
   try {
+    throwIfAborted(signal);
     const recognitionTimeout = new Promise<never>((_, reject) => {
       recognitionTimer = setTimeout(() => {
         reject(new Error("OCR зображення перевищив ліміт 60 секунд."));
       }, 60_000);
     });
-    const result = await Promise.race([worker.recognize(file), recognitionTimeout]);
+    const result = await Promise.race([awaitWithAbort(worker.recognize(file), signal), recognitionTimeout]);
     return result.data.text;
   } finally {
     if (recognitionTimer !== undefined) clearTimeout(recognitionTimer);
-    await worker.terminate();
+    signal?.removeEventListener("abort", terminateOnAbort);
+    await terminateWorker();
   }
 }
 
-export async function readFile(file: File): Promise<ReadFileResult> {
+export async function readFile(file: File, signal?: AbortSignal): Promise<ReadFileResult> {
   const type = getFileType(file);
   let content: string;
 
@@ -189,7 +197,7 @@ export async function readFile(file: File): Promise<ReadFileResult> {
       break;
 
     case "image":
-      content = await readImageFile(file);
+      content = await readImageFile(file, signal);
       break;
 
     case "pdf":
@@ -197,7 +205,7 @@ export async function readFile(file: File): Promise<ReadFileResult> {
     case "spreadsheet":
     case "presentation":
     case "epub":
-      content = await readOfficeFile(file);
+      content = await readOfficeFile(file, signal);
       break;
   }
 
@@ -1217,7 +1225,7 @@ async function extractStoredFile(
 
   if (type === "image") {
     // Keep OCR text even when the original image is too large to embed as an asset.
-    const ocrText = await readImageFile(file);
+    const ocrText = await readImageFile(file, signal);
     const assets: ExtractedAsset[] = [];
     const metadata: Record<string, unknown> = {
       fileName: file.name,
@@ -1262,7 +1270,7 @@ async function extractStoredFile(
     };
   }
 
-  const result = await readFile(file);
+  const result = await readFile(file, signal);
   if (!result.content.trim()) {
     throw new Error(`Файл "${file.name}" не містить доступного тексту.`);
   }
@@ -1291,7 +1299,7 @@ export async function readStoredAttachment(
   attachment: StoredAttachmentInput,
 ): Promise<ReadFileResult> {
   const file = await loadStoredAttachment(attachment);
-  return readFile(file);
+  return readFile(file, attachment.signal);
 }
 
 
