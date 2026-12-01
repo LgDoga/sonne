@@ -462,6 +462,14 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
   await mkdir(dataDirectory, { recursive: true });
 
   const mastra = createMastraRuntime(dataDirectory, hostBridge);
+  await mastra.startWorkers();
+  await mastra.restartAllActiveWorkflowRuns();
+  let workersStopped = false;
+  const stopMastraWorkers = async () => {
+    if (workersStopped) return;
+    workersStopped = true;
+    await mastra.stopWorkers();
+  };
   const checkpointWorkflow = mastra.getWorkflow("checkpointProbeWorkflow");
   const taskPlanningWorkflow = mastra.getWorkflow("taskPlanningWorkflow");
 
@@ -530,6 +538,10 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
   }
 
   return {
+    async shutdown() {
+      await stopMastraWorkers();
+      return { stopped: true };
+    },
     async health() {
       try {
         const response = await fetch(OLLAMA_TAGS_URL, {
