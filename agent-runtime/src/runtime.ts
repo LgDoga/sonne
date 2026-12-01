@@ -10,7 +10,7 @@ import {
 import { CoverageManifestSchema } from "./tools/coverage-manifest.js";
 
 
-async function executePlannedTask(taskId: string, planResult: unknown, hostBridge: HostBridgeClient) {
+export async function executePlannedTask(taskId: string, planResult: unknown, hostBridge: HostBridgeClient) {
   const taskHostRequest = <T = unknown>(method: Parameters<HostBridgeClient["request"]>[0], params: Record<string, unknown>) => hostBridge.request<T>(method, params);
   const manifestBefore = await taskHostRequest<{
     task: { status: string; cancelRequested: boolean };
