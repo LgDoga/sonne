@@ -2297,6 +2297,22 @@ mod tests {
         assert_eq!(coverage["verified"], 3);
         assert_eq!(coverage["unsupported"], 1);
         assert_eq!(coverage["failed"], 0);
+        let evidence_count: i64 = storage.connection.query_row(
+            "SELECT COUNT(*) FROM document_evidence WHERE task_id = ?1",
+            [&task.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(evidence_count, 4);
+
+        let repeated = storage.inventory_task_document_coverage_record(&task.id).unwrap();
+        assert_eq!(repeated["expected"], 4);
+        assert_eq!(repeated["verified"], 3);
+        let repeated_evidence_count: i64 = storage.connection.query_row(
+            "SELECT COUNT(*) FROM document_evidence WHERE task_id = ?1",
+            [&task.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(repeated_evidence_count, 4);
 
         let manifest = storage.get_task_execution_manifest_record(&task.id).unwrap();
         assert_eq!(manifest["documents"].as_array().unwrap().len(), 1);
