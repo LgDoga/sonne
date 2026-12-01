@@ -282,9 +282,21 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       try {
         return await executePlannedTask(taskId, result.result, hostBridge);
       } catch (error) {
+        const message = asErrorMessage(error).slice(0, 2048);
+        const manifest = await hostBridge.request<{
+          steps: Array<{ stepId: string; status: string }>;
+        }>("get_task_execution_manifest", { taskId }).catch(() => null);
+        const activeStep = manifest?.steps.find((step) => step.status === "running");
+        if (activeStep) {
+          await hostBridge.request("set_agent_task_step_status", {
+            taskId, stepId: activeStep.stepId, status: "failed",
+            output: null, checkpoint: null, errorCode: "worker_execution_failed",
+            errorMessage: message,
+          }).catch(() => undefined);
+        }
         await hostBridge.request("set_agent_task_status", {
           taskId, status: "failed", errorCode: "worker_execution_failed",
-          errorMessage: asErrorMessage(error).slice(0, 2048),
+          errorMessage: message,
         }).catch(() => undefined);
         throw error;
       }
