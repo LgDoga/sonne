@@ -1272,7 +1272,14 @@ mod tests {
         assert_eq!(summary.verified, 1);
         assert_eq!(summary.failed, 0);
 
-        let completed = storage.set_agent_task_status_record(&task.id, "completed", None, None).unwrap();
+        storage
+            .set_agent_task_status_record(&task.id, "running", None, None)
+            .unwrap();
+        storage
+            .set_agent_task_status_record(&task.id, "verifying", None, None)
+            .unwrap();
+        let completed =
+            storage.set_agent_task_status_record(&task.id, "completed", None, None).unwrap();
         assert_eq!(completed.status, "completed");
         assert_eq!(completed.progress_expected, 1);
         assert_eq!(completed.progress_processed, 1);
