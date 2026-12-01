@@ -91,7 +91,7 @@ test("aborting a queued extraction removes it without blocking the FIFO queue", 
   assert.equal(queue.pendingCount, 1);
 
   controller.abort();
-  await assert.rejects(second, /Операцію скасовано/);
+  await assert.rejects(second, /aborted/i);
   assert.equal(queue.pendingCount, 0);
   assert.equal(secondStarted, false);
 
