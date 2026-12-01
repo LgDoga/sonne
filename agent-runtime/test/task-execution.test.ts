@@ -101,6 +101,32 @@ test("executes the persisted plan with real worker dispatch and completes verifi
   assert.equal(finalStatus, "completed");
 });
 
+test("retries transient worker failures and persists attempt transitions", async () => {
+  const { bridge, calls } = fakeHost();
+  let documentAttempts = 0;
+  const result = await executePlannedTask(
+    "task-1",
+    makePlan(["document", "vision", "data", "archive", "verification"]),
+    bridge,
+    {
+      workerRunner: async (kind) => {
+        if (kind === "document" && documentAttempts++ === 0) {
+          throw new Error("ECONNRESET: local Ollama connection interrupted");
+        }
+        return kind === "data" || kind === "archive"
+          ? { skipped: true, reason: "No matching units." }
+          : { analyzed: true };
+      },
+    },
+  );
+  assert.equal(documentAttempts, 2);
+  assert.equal(result.status, "completed");
+  const documentStep = calls.filter((call) =>
+    call.method === "set_agent_task_step_status" && call.params.stepId === "step-id-1",
+  ).map((call) => call.params.status);
+  assert.deepEqual(documentStep, ["running", "failed", "queued", "running", "completed"]);
+});
+
 test("document worker paginates source chunks and persists progress checkpoints", async () => {
   const { bridge, calls } = fakeHost();
   const result = await executePlannedTask(
