@@ -68,7 +68,7 @@ pub fn run() {
             greet,
             get_runtime_instructions,
             agent_runtime::agent_runtime_health,
-            agent_runtime::agent_runtime_probe_tool_calling,
+            agent_runtime::agent_runtime_probe_tool_calling,\n            agent_runtime::agent_runtime_start_task_planning,
             agent_runtime::agent_runtime_plan_task,
             storage::commands::create_chat,
             storage::commands::list_chats,

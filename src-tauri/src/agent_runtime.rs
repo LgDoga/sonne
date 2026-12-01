@@ -371,6 +371,31 @@ impl AgentRuntimeService {
         self.request("probe.toolCalling", None, Duration::from_secs(10 * 60))
     }
 
+    pub fn start_task_planning(&self, task_id: &str) -> Result<Value, String> {
+        if task_id.trim().is_empty() || task_id.len() > 128 || task_id.chars().any(char::is_control) {
+            return Err("Invalid agent task ID".into());
+        }
+        {
+            let mut active = self.shared.active_task_id.lock()
+                .map_err(|_| "Agent task scope lock is poisoned".to_string())?;
+            if active.is_some() {
+                return Err("Another agent task is currently using the host bridge".into());
+            }
+            *active = Some(task_id.to_string());
+        }
+        let result = self.request(
+            "task.plan",
+            Some(json!({"taskId": task_id})),
+            Duration::from_secs(10 * 60),
+        );
+        if let Ok(mut active) = self.shared.active_task_id.lock() {
+            if active.as_deref() == Some(task_id) {
+                *active = None;
+            }
+        }
+        result
+    }
+
     pub fn plan_task(&self, task_id: &str, prompt: &str) -> Result<Value, String> {
         if task_id.len() != 36
             || !task_id
@@ -477,6 +502,14 @@ pub fn agent_runtime_probe_tool_calling(
     service: State<'_, AgentRuntimeService>,
 ) -> Result<Value, String> {
     service.probe_tool_calling()
+}
+
+#[tauri::command]
+pub fn agent_runtime_start_task_planning(
+    service: State<'_, AgentRuntimeService>,
+    task_id: String,
+) -> Result<Value, String> {
+    service.start_task_planning(&task_id)
 }
 
 #[tauri::command]
