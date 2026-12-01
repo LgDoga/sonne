@@ -2487,7 +2487,7 @@ mod tests {
             &task.id,
             "doc-verify-source",
             &[CoverageUnitInput {
-                unit_key: "chunk-verify-source".into(),
+                unit_key: "chunk-chunk-verify-source".into(),
                 unit_kind: "text".into(),
                 source_locator: serde_json::json!({"source":"document_chunk","chunkId":"chunk-verify-source"}),
                 required: true,
