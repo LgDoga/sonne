@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 use tauri::Manager;
 
+mod agent_runtime;
 mod storage;
 
 const CORE_SYSTEM_RULES: &str = include_str!("../../Core_System_Rules.md");
@@ -57,11 +58,20 @@ pub fn run() {
 
             app.manage(Mutex::new(storage));
 
+            let runtime = agent_runtime::AgentRuntimeService::spawn(
+                app.handle(),
+                &app_data_dir,
+            )
+            .map_err(std::io::Error::other)?;
+            app.manage(runtime);
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             greet,
             get_runtime_instructions,
+            agent_runtime::agent_runtime_health,
+            agent_runtime::agent_runtime_probe_tool_calling,
             storage::commands::create_chat,
             storage::commands::list_chats,
             storage::commands::get_chat,
