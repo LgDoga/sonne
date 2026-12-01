@@ -2664,7 +2664,8 @@ mod tests {
             .inventory_task_document_coverage_record(&task.id)
             .unwrap();
         assert_eq!(repeated["expected"], 4);
-        assert_eq!(repeated["verified"], 3);
+        assert_eq!(repeated["processed"], 3);
+        assert_eq!(repeated["verified"], 0);
         let repeated_evidence_count: i64 = storage
             .connection
             .query_row(
@@ -2674,6 +2675,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(repeated_evidence_count, 4);
+
+        let verification = storage.verify_task_document_coverage_record(&task.id).unwrap();
+        assert_eq!(verification["verifiedNow"], 3);
+        assert_eq!(verification["failedNow"], 0);
+        assert_eq!(verification["summary"]["verified"], 3);
+        assert_eq!(verification["summary"]["unsupported"], 1);
 
         let manifest = storage
             .get_task_execution_manifest_record(&task.id)
