@@ -2720,10 +2720,10 @@ mod tests {
         storage
             .connection
             .execute(
-                "INSERT INTO extracted_documents
+                r#"INSERT INTO extracted_documents
              (id,blob_sha256,extractor,extractor_version,status,metadata_json,created_at,updated_at)
              VALUES ('document-task-test',?1,'sonne-unified','test-version','completed',
-                     '{"parserWarnings":["OCR_FAILED: OCR timed out"],"assetExtractionWarnings":["asset skipped"],"archiveWarnings":["archive truncated"]}',3,3)",
+                     '{"parserWarnings":["OCR_FAILED: OCR timed out"],"assetExtractionWarnings":["asset skipped"],"archiveWarnings":["archive truncated"]}',3,3)"#,
                 [&hash],
             )
             .unwrap();
