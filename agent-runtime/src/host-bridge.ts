@@ -3,7 +3,9 @@ import { z } from "zod";
 
 const HostMethodSchema = z.enum([
   "get_task_execution_manifest",
+  "get_task_document_chunks",
   "inventory_task_document_coverage",
+  "verify_task_document_coverage",
   "get_agent_task",
   "set_agent_task_status",
   "save_agent_task_plan",

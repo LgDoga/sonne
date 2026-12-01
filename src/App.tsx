@@ -90,40 +90,6 @@ function createIdleAbortWatchdog(
   };
 }
 
-function awaitWithTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  operation: string,
-): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return Promise.reject(new Error("Invalid operation timeout."));
-  }
-
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      reject(new Error(`${operation} timed out after ${Math.ceil(timeoutMs / 1000)} seconds.`));
-    }, timeoutMs);
-
-    void promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
-}
-
 function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
@@ -731,6 +697,61 @@ export function App() {
       active = false;
     };
   }, []);
+  useEffect(() => {
+    let active = true;
+    async function resumeInterruptedAgentTasks() {
+      try {
+        const tasks = await invoke<Array<{ id: string; status: string; plan: unknown }>>(
+          "list_recoverable_agent_tasks",
+          { limit: 25 },
+        );
+        for (const task of tasks) {
+          if (!active) return;
+          if (!["queued", "planning", "running", "verifying"].includes(task.status)) continue;
+          try {
+            let resumed = false;
+            let planningStarted = false;
+            for (let attempt = 0; attempt < 5 && active; attempt += 1) {
+              try {
+                if (task.status === "queued" && !task.plan && !planningStarted) {
+                  await invoke("agent_runtime_start_task_planning", { taskId: task.id });
+                  planningStarted = true;
+                }
+                const current = await invoke<{ plan: unknown } | null>(
+                  "get_agent_task",
+                  { taskId: task.id },
+                );
+                if (!current?.plan) break;
+                const result = await invoke<{ status: string }>(
+                  "agent_runtime_execute_task",
+                  { taskId: task.id },
+                );
+                resumed = result.status === "already_running" || result.status === "completed";
+                break;
+              } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                const runtimeStarting = /sidecar|runtime.*(starting|ready)|not initialized|not available/i.test(message);
+                if (!runtimeStarting || attempt === 4) throw error;
+                await new Promise((resolve) => setTimeout(resolve, 1500));
+              }
+            }
+            if (resumed) {
+              console.info("[Sonne Agent] Відновлено перервану задачу:", task.id);
+            }
+          } catch (error) {
+            console.warn("[Sonne Agent] Не вдалося відновити задачу:", task.id, error);
+          }
+        }
+      } catch (error) {
+        console.warn("[Sonne Agent] Не вдалося відновити перервані задачі:", error);
+      }
+    }
+    void resumeInterruptedAgentTasks();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [modelActivity, setModelActivity] = useState<{
@@ -1391,21 +1412,21 @@ CSS підключено
             if (generationController?.signal.aborted) {
               throw new DOMException("Операцію скасовано", "AbortError");
             }
-            const processing = await awaitWithTimeout(
-              awaitWithAbort(
-                processStoredAttachment({
-                  id: file.id,
-                  chatId: file.chatId || chatId,
-                  attachmentVersionId: file.attachmentVersionId,
-                  versionNumber: file.versionNumber,
-                  fileName: file.fileName,
-                  mimeType: file.mimeType,
-                  originalSize: file.originalSize,
-                }),
-                generationController?.signal,
-              ),
-              180_000,
-              `Обробка вкладення ${file.fileName}`,
+            const processingSignal = generationController
+              ? AbortSignal.any([generationController.signal, AbortSignal.timeout(180_000)])
+              : AbortSignal.timeout(180_000);
+            const processing = await awaitWithAbort(
+              processStoredAttachment({
+                id: file.id,
+                chatId: file.chatId || chatId,
+                attachmentVersionId: file.attachmentVersionId,
+                versionNumber: file.versionNumber,
+                fileName: file.fileName,
+                mimeType: file.mimeType,
+                originalSize: file.originalSize,
+                signal: processingSignal,
+              }),
+              processingSignal,
             );
             if (processing.status === "completed" && processing.documentId) {
               processedDocuments.set(file.id, processing.documentId);
@@ -1696,6 +1717,7 @@ CSS підключено
                 fileName: file.fileName,
                 mimeType: file.mimeType,
                 originalSize: file.originalSize,
+                signal: generationController?.signal ?? undefined,
               }),
               generationController?.signal,
             );
@@ -2326,6 +2348,110 @@ CSS підключено
           } catch (error) {
             console.warn("[Sonne Vision] Не вдалося прочитати зображення; доступний OCR-контекст.", error);
           }
+        }
+      }
+
+      if (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest && promotedAttachments.length > 0) {
+        if (!backendConfig || !generationController) {
+          throw new Error("Повний аналіз через локального агента потребує доступної локальної моделі та активної сесії.");
+        }
+        updateAssistant({
+          visionProgress: "Локальний агент: створюю план аналізу та запускаю перевірку доказів…",
+        });
+        const agentTask = await invoke<{ id: string }>("create_agent_task", {
+          chatId,
+          messageId: savedUser.id,
+          taskType: "document-analysis",
+          request: {
+            prompt,
+            extractor: EXTRACTOR_ID,
+            extractorVersion: EXTRACTOR_VERSION,
+            sourceAttachmentIds: promotedAttachments.map((attachment) => attachment.id),
+          },
+          modelName: backendConfig.ollamaModel,
+        });
+        const cancelAgentTask = () => {
+          void invoke("request_agent_task_cancel", { taskId: agentTask.id }).catch((error) => {
+            console.warn("[Sonne Agent] Не вдалося передати скасування задачі:", error);
+          });
+        };
+        generationController.signal.addEventListener("abort", cancelAgentTask, { once: true });
+        if (generationController.signal.aborted) cancelAgentTask();
+        let progressPolling = true;
+        const progressPoll = (async () => {
+          while (progressPolling && !generationController.signal.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+            if (!progressPolling || generationController.signal.aborted) break;
+            try {
+              const manifest = await invoke<{
+                task: {
+                  status: string;
+                  progressExpected: number;
+                  progressProcessed: number;
+                  progressFailed: number;
+                };
+                steps: Array<{ stepKey: string; status: string; checkpoint: unknown }>;
+              }>("get_task_execution_manifest", { taskId: agentTask.id });
+              const activeStep = manifest.steps.find((step) => step.status === "running");
+              const checkpoint = activeStep?.checkpoint && typeof activeStep.checkpoint === "object"
+                ? activeStep.checkpoint as Record<string, unknown>
+                : null;
+              const chunkProgress = checkpoint &&
+                typeof checkpoint.chunksProcessed === "number" &&
+                typeof checkpoint.chunksTotal === "number"
+                ? ` · фрагменти ${checkpoint.chunksProcessed}/${checkpoint.chunksTotal}`
+                : "";
+              updateAssistant({
+                visionProgress: `Локальний агент: ${manifest.task.status}${activeStep ? ` · ${activeStep.stepKey}` : ""}${chunkProgress} · докази ${manifest.task.progressProcessed}/${manifest.task.progressExpected} · помилки ${manifest.task.progressFailed}`,
+              });
+            } catch (error) {
+              console.warn("[Sonne Agent] Не вдалося оновити прогрес:", error);
+              break;
+            }
+          }
+        })();
+        try {
+          await invoke("agent_runtime_start_task_planning", { taskId: agentTask.id });
+          const execution = await invoke<{
+            taskId: string;
+            status: string;
+            outputs: Array<{ worker: string; stepKey: string; status: string; output: unknown }>;
+          }>("agent_runtime_execute_task", { taskId: agentTask.id });
+          if (execution.status !== "completed") {
+            throw new Error("Локальний агент не завершив повний цикл аналізу.");
+          }
+          const agentAnalyses: string[] = [];
+          for (const worker of execution.outputs) {
+            if (worker.worker !== "document" && worker.worker !== "data") continue;
+            const output = worker.output && typeof worker.output === "object"
+              ? worker.output as Record<string, unknown>
+              : {};
+            const batches = Array.isArray(output.batches) ? output.batches : [];
+            for (const batchValue of batches) {
+              if (!batchValue || typeof batchValue !== "object") continue;
+              const batch = batchValue as Record<string, unknown>;
+              if (typeof batch.analysis !== "string" || !batch.analysis.trim()) continue;
+              agentAnalyses.push(
+                `[Локальний агент · ${worker.worker} · документ ${String(batch.documentId || "невідомий")} · фрагменти ${String(batch.firstOrdinal ?? "?")}–${String(batch.lastOrdinal ?? "?")}]
+${batch.analysis.trim()}`,
+              );
+            }
+          }
+          if (agentAnalyses.length === 0) {
+            throw new Error("Локальний агент не повернув жодного аналізу з посиланнями на джерельні фрагменти.");
+          }
+          contextSections.push({
+            label: "Доказовий аналіз локального агента",
+            content: agentAnalyses.join("\n\n"),
+            priority: 135,
+          });
+          updateAssistant({
+            visionProgress: `Локальний агент: завершено · проаналізовано ${agentAnalyses.length} пакетів джерельних фрагментів · формую відповідь…`,
+          });
+        } finally {
+          progressPolling = false;
+          generationController.signal.removeEventListener("abort", cancelAgentTask);
+          await progressPoll;
         }
       }
 

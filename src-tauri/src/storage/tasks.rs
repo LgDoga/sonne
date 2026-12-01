@@ -286,7 +286,7 @@ fn step_transition_allowed(current: &str, next: &str) -> bool {
         ("queued", "running" | "cancelled" | "failed" | "skipped")
             | (
                 "running",
-                "waiting_for_tool" | "verifying" | "completed" | "failed" | "cancelled"
+                "waiting_for_tool" | "verifying" | "completed" | "failed" | "cancelled" | "skipped"
             )
             | (
                 "waiting_for_tool",
@@ -344,9 +344,17 @@ fn task_document_ids(
               WHERE d2.blob_sha256=v.blob_sha256 AND d2.status='completed'
                 AND d2.extractor=json_extract(t.request_json,'$.extractor')
                 AND d2.extractor_version=json_extract(t.request_json,'$.extractorVersion')
-              ORDER BY d2.updated_at DESC LIMIT 1) WHERE t.id=?1
+              ORDER BY d2.updated_at DESC LIMIT 1)
+            WHERE t.id=?1
+              AND (
+                json_extract(t.request_json,'$.sourceAttachmentIds') IS NULL
+                OR EXISTS (
+                  SELECT 1 FROM json_each(json_extract(t.request_json,'$.sourceAttachmentIds')) source_id
+                  WHERE source_id.value IN (r.id, v.id, v.attachment_id)
+                )
+              )
             UNION SELECT ae.nested_document_id, docs.depth+1 FROM archive_entries ae
-            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<2
+            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<3
         ) SELECT DISTINCT id FROM docs ORDER BY id"
     ).map_err(|e|format!("Prepare task documents: {e}"))?;
     let rows = statement
@@ -463,7 +471,10 @@ fn persist_task_coverage_evidence(
         )
         .map_err(|error| format!("Cannot resolve persisted task evidence: {error}"))?;
 
-    let (status, error_code, error_message) = terminal.unwrap_or(("verified", "", ""));
+    // Inventory proves that source metadata and bytes were persisted; it does not prove
+    // that a worker independently inspected the content. Keep ordinary units
+    // processed until an explicit verification step promotes them to verified.
+    let (status, error_code, error_message) = terminal.unwrap_or(("processed", "", ""));
     tx.execute(
         "UPDATE document_coverage_units
          SET status = ?4, evidence_id = ?5, error_code = ?6, error_message = ?7,
@@ -493,6 +504,56 @@ fn persist_task_coverage_evidence(
 }
 
 impl Storage {
+    fn get_task_document_chunks_record(
+        &self,
+        task_id: &str,
+        document_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Value, String> {
+        if offset < 0 || !(1..=50).contains(&limit) {
+            return Err("Document chunk page requires offset >= 0 and limit between 1 and 50".into());
+        }
+        if !task_document_ids(&self.connection, task_id)?.iter().any(|id| id == document_id) {
+            return Err("Document is not assigned to this task".into());
+        }
+        let total: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM document_chunks WHERE document_id = ?1",
+            [document_id],
+            |row| row.get(0),
+        ).map_err(|error| format!("Count task document chunks: {error}"))?;
+        let chunks = {
+            let mut statement = self.connection.prepare(
+                "SELECT c.id, c.ordinal, c.chunk_type, c.content, c.metadata_json, s.title
+                 FROM document_chunks c
+                 LEFT JOIN document_sections s ON s.id = c.section_id
+                 WHERE c.document_id = ?1
+                 ORDER BY c.ordinal, c.id LIMIT ?2 OFFSET ?3"
+            ).map_err(|error| format!("Prepare task document chunks: {error}"))?;
+            let rows = statement.query_map(params![document_id, limit, offset], |row| {
+                let metadata: Option<String> = row.get(4)?;
+                Ok(serde_json::json!({
+                    "chunkId": row.get::<_, String>(0)?,
+                    "ordinal": row.get::<_, i64>(1)?,
+                    "chunkType": row.get::<_, String>(2)?,
+                    "content": row.get::<_, String>(3)?,
+                    "metadata": metadata.and_then(|value| serde_json::from_str::<Value>(&value).ok()),
+                    "sectionTitle": row.get::<_, Option<String>>(5)?
+                }))
+            }).map_err(|error| format!("Query task document chunks: {error}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("Read task document chunks: {error}"))?
+        };
+        Ok(serde_json::json!({
+            "documentId": document_id,
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "hasMore": offset + chunks.len() as i64 < total,
+            "chunks": chunks
+        }))
+    }
+
     fn get_task_execution_manifest_record(&self, task_id: &str) -> Result<Value, String> {
         let task = query_task(&self.connection, task_id)?
             .ok_or_else(|| "Agent task not found".to_string())?;
@@ -531,8 +592,8 @@ impl Storage {
         let ids = task_document_ids(&self.connection, task_id)?;
         let mut documents = Vec::new();
         for id in ids {
-            let m:(String,Option<String>,i64,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
-            "SELECT d.blob_sha256,d.detected_format,
+            let m:(String,Option<String>,Option<String>,i64,i64,i64,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
+            "SELECT d.blob_sha256,d.detected_format,d.metadata_json,
              (SELECT COUNT(*) FROM document_sections s WHERE s.document_id=d.id AND s.section_type='table'),
              (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id=d.id),
              (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id=d.id AND
@@ -542,21 +603,46 @@ impl Storage {
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'),
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'
                AND (a.metadata_json LIKE '%visionDescription%' OR a.metadata_json LIKE '%ocrText%' OR a.metadata_json LIKE '%altText%')),
-             (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
+             (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image' AND a.metadata_json LIKE '%visionDescription%'),
+              (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id),
+              (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
                (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
              FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",[&id],
-             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
+             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?)))
              .map_err(|e|format!("Inspect document {id}: {e}"))?;
+                        let metadata = m.2.as_deref()
+                .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                .unwrap_or(Value::Null);
+            let read_warnings = |key: &str| -> Vec<String> {
+                metadata.get(key).and_then(Value::as_array)
+                    .map(|values| values.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default()
+            };
+            let parser_warnings = read_warnings("parserWarnings");
+            let ocr_warnings = parser_warnings.iter().cloned()
+                .filter(|warning| {
+                    let lower = warning.to_ascii_lowercase();
+                    lower.contains("ocr") || lower.contains("tesseract")
+                        || lower.contains("recognition") || lower.contains("timeout")
+                }).collect::<Vec<_>>();
+            let asset_warnings = read_warnings("assetExtractionWarnings");
+            let mut archive_warnings = read_warnings("archiveWarnings");
+            let archive_warnings_omitted = metadata.get("archiveWarningsOmitted")
+                .and_then(Value::as_i64).unwrap_or(0);
+            if archive_warnings_omitted > 0 {
+                archive_warnings.push(format!("{archive_warnings_omitted} additional archive warnings were omitted"));
+            }
             documents.push(
                 serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
-            "tableCount":m.2,"chunkCount":m.3,"tableChunkCount":m.4,"assetCount":m.5,
-            "imageAssetCount":m.6,"describedImageAssetCount":m.7,"archiveIncompleteCount":m.8}),
+            "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
+            "imageAssetCount":m.7,"describedImageAssetCount":m.8,"visionDescribedImageAssetCount":m.9,"archiveEntryCount":m.10,"archiveIncompleteCount":m.11,
+            "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"archiveWarnings":archive_warnings}),
             );
         }
         let mut steps = Vec::new();
         {
             let mut s=self.connection.prepare("SELECT id,step_key,worker_kind,ordinal,status,
-            dependencies_json,input_json,output_json FROM agent_task_steps WHERE task_id=?1 ORDER BY ordinal,created_at")
+            dependencies_json,input_json,output_json,checkpoint_json,attempt_count,max_attempts FROM agent_task_steps WHERE task_id=?1 ORDER BY ordinal,created_at")
             .map_err(|e|format!("Prepare steps: {e}"))?;
             let rows = s
                 .query_map([task_id], |r| {
@@ -569,16 +655,19 @@ impl Storage {
                         r.get::<_, String>(5)?,
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
                     ))
                 })
                 .map_err(|e| format!("Query steps: {e}"))?;
             for row in rows {
-                let (id, key, kind, ordinal, status, deps, input, output) =
+                let (id, key, kind, ordinal, status, deps, input, output, checkpoint, attempt_count, max_attempts) =
                     row.map_err(|e| format!("Read step: {e}"))?;
                 steps.push(serde_json::json!({"stepId":id,"stepKey":key,"workerKind":kind,"ordinal":ordinal,
               "status":status,"dependencies":serde_json::from_str::<Value>(&deps).unwrap_or(Value::Null),
               "input":input.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
-              "output":output.and_then(|v|serde_json::from_str::<Value>(&v).ok())}));
+              "output":output.and_then(|v|serde_json::from_str::<Value>(&v).ok()),"checkpoint":checkpoint.and_then(|v|serde_json::from_str::<Value>(&v).ok()),"attemptCount":attempt_count,"maxAttempts":max_attempts}));
             }
         }
         let coverage = Storage::read_document_coverage_summary(&self.connection, task_id)?;
@@ -586,6 +675,122 @@ impl Storage {
             serde_json::json!({"task":task,"sources":sources,"documents":documents,"steps":steps,"coverage":coverage}),
         )
     }
+    fn verify_task_document_coverage_record(&mut self, task_id: &str) -> Result<Value, String> {
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Begin coverage verification: {error}"))?;
+        let units = {
+            let mut statement = tx.prepare(
+                "SELECT c.document_id, c.unit_key, c.unit_kind, c.evidence_id,
+                        d.blob_sha256, e.source_blob_sha256, e.content_text,
+                        e.structured_content_json, e.content_sha256, e.asset_blob_sha256
+                 FROM document_coverage_units c
+                 JOIN extracted_documents d ON d.id = c.document_id
+                 LEFT JOIN document_evidence e ON e.id = c.evidence_id
+                 WHERE c.task_id = ?1 AND c.required = 1 AND c.status = 'processed'
+                 ORDER BY c.document_id, c.unit_key"
+            ).map_err(|error| format!("Prepare coverage verification: {error}"))?;
+            let rows = statement.query_map([task_id], |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?, row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?, row.get::<_, Option<String>>(9)?,
+            ))).map_err(|error| format!("Query coverage verification: {error}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("Read coverage verification: {error}"))?
+        };
+
+        let mut verified = 0_i64;
+        let mut failed = 0_i64;
+        for (document_id, unit_key, unit_kind, evidence_id, source_hash,
+             evidence_source_hash, content_text, structured_json, content_hash, asset_hash) in units {
+            let mut failure: Option<(&str, String)> = None;
+            if evidence_id.is_none() || evidence_source_hash.as_deref() != Some(source_hash.as_str()) {
+                failure = Some(("evidence_source_mismatch", "Evidence is missing or belongs to a different source blob".into()));
+            } else if content_text.is_none() && structured_json.is_none() {
+                failure = Some(("evidence_empty", "Evidence has no persisted content".into()));
+            } else {
+                let mut hasher = Sha256::new();
+                if let Some(value) = content_text.as_deref() { hasher.update(value.as_bytes()); }
+                if let Some(value) = structured_json.as_deref() { hasher.update(value.as_bytes()); }
+                if let Some(value) = asset_hash.as_deref() { hasher.update(value.as_bytes()); }
+                let calculated = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                if content_hash.as_deref() != Some(calculated.as_str()) {
+                    failure = Some(("evidence_hash_mismatch", "Persisted evidence content hash does not match its content".into()));
+                }
+            }
+
+            if failure.is_none() {
+                let (prefix, source_id) = unit_key.split_once('-')
+                    .ok_or_else(|| format!("Invalid coverage unit key: {unit_key}"))?;
+                let structured = structured_json.as_deref()
+                    .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                    .unwrap_or(Value::Null);
+                let source_matches = match prefix {
+                    "chunk" => tx.query_row(
+                        "SELECT content FROM document_chunks WHERE id = ?1 AND document_id = ?2",
+                        params![source_id, document_id], |row| row.get::<_, String>(0)
+                    ).optional().map_err(|error| format!("Verify source chunk: {error}"))?
+                        .is_some_and(|source| content_text.as_deref() == Some(source.as_str())),
+                    "section" => tx.query_row(
+                        "SELECT title FROM document_sections WHERE id = ?1 AND document_id = ?2",
+                        params![source_id, document_id], |row| row.get::<_, Option<String>>(0)
+                    ).optional().map_err(|error| format!("Verify source section: {error}"))?
+                        .is_some_and(|title| content_text.as_deref() == title.as_deref()
+                            && structured.get("sectionId").and_then(Value::as_str) == Some(source_id)),
+                    "asset" => tx.query_row(
+                        "SELECT asset_type, file_name, blob_sha256 FROM document_assets WHERE id = ?1 AND document_id = ?2",
+                        params![source_id, document_id], |row| Ok((
+                            row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?
+                        ))
+                    ).optional().map_err(|error| format!("Verify source asset: {error}"))?
+                        .is_some_and(|(kind, name, hash)| {
+                            structured.get("assetId").and_then(Value::as_str) == Some(source_id)
+                                && structured.get("assetType").and_then(Value::as_str) == Some(kind.as_str())
+                                && content_text.as_deref() == name.as_deref()
+                                && structured.get("assetBlobSha256").and_then(Value::as_str) == hash.as_deref()
+                        }),
+                    "archive" => tx.query_row(
+                        "SELECT entry_path, extraction_status, entry_type FROM archive_entries WHERE id = ?1 AND document_id = ?2",
+                        params![source_id, document_id], |row| Ok((
+                            row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?
+                        ))
+                    ).optional().map_err(|error| format!("Verify archive entry: {error}"))?
+                        .is_some_and(|(path, status, kind)| {
+                            content_text.as_deref() == Some(path.as_str())
+                                && status == "completed" && kind != "unsupported"
+                                && structured.get("entryId").and_then(Value::as_str) == Some(source_id)
+                        }),
+                    _ => false,
+                };
+                if !source_matches {
+                    failure = Some(("source_evidence_mismatch", format!("Evidence does not match canonical source for {unit_key}")));
+                }
+            }
+
+            let (status, error_code, error_message) = match failure {
+                Some((code, message)) => { failed += 1; ("failed", Some(code), Some(message)) },
+                None => { verified += 1; ("verified", None, None) },
+            };
+            tx.execute(
+                "UPDATE document_coverage_units
+                 SET status = ?4, error_code = ?5, error_message = ?6,
+                     completed_at = ?7, updated_at = ?7
+                 WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3 AND status = 'processed'",
+                params![task_id, document_id, unit_key, status, error_code, error_message, timestamp],
+            ).map_err(|error| format!("Persist coverage verification: {error}"))?;
+            append_event(&tx, task_id, None, "coverage.unit-verified",
+                &serde_json::json!({"documentId":document_id,"unitKey":unit_key,"status":status,"errorCode":error_code}),
+                timestamp)?;
+        }
+        refresh_progress(&tx, task_id, timestamp)?;
+        tx.commit().map_err(|error| format!("Commit coverage verification: {error}"))?;
+        let summary = Storage::read_document_coverage_summary(&self.connection, task_id)?;
+        Ok(serde_json::json!({"verifiedNow":verified,"failedNow":failed,"summary":summary}))
+    }
+
     fn inventory_task_document_coverage_record(&mut self, task_id: &str) -> Result<Value, String> {
         let ids = task_document_ids(&self.connection, task_id)?;
         if ids.is_empty() {
@@ -1763,6 +1968,34 @@ pub fn create_agent_task(
 }
 
 #[tauri::command]
+pub fn list_recoverable_agent_tasks(
+    state: State<'_, Mutex<Storage>>,
+    limit: Option<i64>,
+) -> Result<Vec<AgentTaskRecord>, String> {
+    let limit = limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err("Recoverable task page size must be between 1 and 100".into());
+    }
+    let storage = lock_storage(&state)?;
+    let ids = {
+        let mut statement = storage.connection.prepare(
+            "SELECT id FROM agent_tasks
+             WHERE status IN ('queued', 'planning', 'running', 'verifying')
+               AND cancel_requested = 0
+               AND (status = 'queued' OR plan_json IS NOT NULL)
+             ORDER BY updated_at ASC LIMIT ?1"
+        ).map_err(|error| format!("Prepare recoverable task list: {error}"))?;
+        let rows = statement.query_map([limit], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Query recoverable task list: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Read recoverable task list: {error}"))?
+    };
+    ids.iter().map(|id| query_task(&storage.connection, id))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|tasks| tasks.into_iter().flatten().collect())
+}
+
+#[tauri::command]
 pub fn get_agent_task(
     state: State<'_, Mutex<Storage>>,
     task_id: String,
@@ -2013,8 +2246,19 @@ pub fn dispatch_agent_host_request(
         "get_task_execution_manifest" => {
             storage.get_task_execution_manifest_record(assigned_task_id)?
         }
+        "get_task_document_chunks" => {
+            storage.get_task_document_chunks_record(
+                assigned_task_id,
+                host_required_string(&params, "documentId")?,
+                params.get("offset").and_then(Value::as_i64).unwrap_or(0),
+                params.get("limit").and_then(Value::as_i64).unwrap_or(20),
+            )?
+        }
         "inventory_task_document_coverage" => {
             storage.inventory_task_document_coverage_record(assigned_task_id)?
+        }
+        "verify_task_document_coverage" => {
+            storage.verify_task_document_coverage_record(assigned_task_id)?
         }
         "get_agent_task" => {
             serde_json::to_value(query_task(&storage.connection, assigned_task_id)?)
@@ -2283,6 +2527,57 @@ mod tests {
     }
 
     #[test]
+    fn canonical_verification_rejects_evidence_that_no_longer_matches_source() {
+        let (_directory, mut storage) = test_storage();
+        let blob_hash = "d".repeat(64);
+        storage.connection.execute(
+            "INSERT INTO blobs (sha256,relative_path,original_size,stored_size,created_at,last_accessed_at)
+             VALUES (?1,'dd/verify.blob',32,32,1,1)", [&blob_hash]
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO extracted_documents
+             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
+             VALUES ('doc-verify-source',?1,'test','1','completed',1,1)", [&blob_hash]
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO document_chunks
+             (id,document_id,ordinal,content,chunk_type,metadata_json)
+             VALUES ('chunk-verify-source','doc-verify-source',0,'Original source text','text','{}')", []
+        ).unwrap();
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None
+        ).unwrap();
+        storage.upsert_document_coverage_units_record(
+            &task.id,
+            "doc-verify-source",
+            &[CoverageUnitInput {
+                unit_key: "chunk-chunk-verify-source".into(),
+                unit_kind: "text".into(),
+                source_locator: serde_json::json!({"source":"document_chunk","chunkId":"chunk-verify-source"}),
+                required: true,
+            }],
+        ).unwrap();
+        storage.save_document_evidence_record(
+            &task.id,
+            "doc-verify-source",
+            "chunk-verify-source",
+            "document_chunk",
+            Some("Original source text"),
+            Some(&serde_json::json!({"chunkId":"chunk-verify-source"})),
+            None,
+        ).unwrap();
+        storage.connection.execute(
+            "UPDATE document_chunks SET content='Changed source text' WHERE id='chunk-verify-source'", []
+        ).unwrap();
+
+        let result = storage.verify_task_document_coverage_record(&task.id).unwrap();
+        assert_eq!(result["verifiedNow"], 0);
+        assert_eq!(result["failedNow"], 1);
+        assert_eq!(result["summary"]["verified"], 0);
+        assert_eq!(result["summary"]["failed"], 1);
+    }
+
+    #[test]
     fn coverage_evidence_and_verification_are_reconciled_without_summaries() {
         let (_directory, mut storage) = test_storage();
         let blob_hash = "a".repeat(64);
@@ -2458,9 +2753,10 @@ mod tests {
         storage
             .connection
             .execute(
-                "INSERT INTO extracted_documents
-             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
-             VALUES ('document-task-test',?1,'sonne-unified','test-version','completed',3,3)",
+                r#"INSERT INTO extracted_documents
+             (id,blob_sha256,extractor,extractor_version,status,metadata_json,created_at,updated_at)
+             VALUES ('document-task-test',?1,'sonne-unified','test-version','completed',
+                     '{"parserWarnings":["OCR_FAILED: OCR timed out"],"assetExtractionWarnings":["asset skipped"],"archiveWarnings":["archive truncated"]}',3,3)"#,
                 [&hash],
             )
             .unwrap();
@@ -2517,7 +2813,8 @@ mod tests {
                 &serde_json::json!({
                     "prompt":"Analyze the attached report",
                     "extractor":"sonne-unified",
-                    "extractorVersion":"test-version"
+                    "extractorVersion":"test-version",
+                    "sourceAttachmentIds":["reference-task-test"]
                 }),
                 None,
             )
@@ -2527,7 +2824,8 @@ mod tests {
             .inventory_task_document_coverage_record(&task.id)
             .unwrap();
         assert_eq!(coverage["expected"], 4);
-        assert_eq!(coverage["verified"], 3);
+        assert_eq!(coverage["processed"], 3);
+        assert_eq!(coverage["verified"], 0);
         assert_eq!(coverage["unsupported"], 1);
         assert_eq!(coverage["failed"], 0);
         let evidence_count: i64 = storage
@@ -2544,7 +2842,8 @@ mod tests {
             .inventory_task_document_coverage_record(&task.id)
             .unwrap();
         assert_eq!(repeated["expected"], 4);
-        assert_eq!(repeated["verified"], 3);
+        assert_eq!(repeated["processed"], 3);
+        assert_eq!(repeated["verified"], 0);
         let repeated_evidence_count: i64 = storage
             .connection
             .query_row(
@@ -2555,6 +2854,12 @@ mod tests {
             .unwrap();
         assert_eq!(repeated_evidence_count, 4);
 
+        let verification = storage.verify_task_document_coverage_record(&task.id).unwrap();
+        assert_eq!(verification["verifiedNow"], 3);
+        assert_eq!(verification["failedNow"], 0);
+        assert_eq!(verification["summary"]["verified"], 3);
+        assert_eq!(verification["summary"]["unsupported"], 1);
+
         let manifest = storage
             .get_task_execution_manifest_record(&task.id)
             .unwrap();
@@ -2562,7 +2867,23 @@ mod tests {
         assert_eq!(manifest["documents"][0]["documentId"], "document-task-test");
         assert_eq!(manifest["documents"][0]["imageAssetCount"], 1);
         assert_eq!(manifest["documents"][0]["describedImageAssetCount"], 1);
+        assert_eq!(manifest["documents"][0]["visionDescribedImageAssetCount"], 1);
+        assert_eq!(manifest["documents"][0]["archiveEntryCount"], 1);
+        assert_eq!(manifest["documents"][0]["archiveIncompleteCount"], 1);
+        assert_eq!(manifest["documents"][0]["parserWarnings"][0], "OCR_FAILED: OCR timed out");
+        assert_eq!(manifest["documents"][0]["assetExtractionWarnings"][0], "asset skipped");
+        assert_eq!(manifest["documents"][0]["archiveWarnings"][0], "archive truncated");
         assert_eq!(manifest["sources"].as_array().unwrap().len(), 1);
+
+        let chunk_page = storage.get_task_document_chunks_record(
+            &task.id, "document-task-test", 0, 10
+        ).unwrap();
+        assert_eq!(chunk_page["total"], 1);
+        assert_eq!(chunk_page["chunks"][0]["chunkId"], "chunk-task-test");
+        assert_eq!(chunk_page["chunks"][0]["content"], "Page evidence");
+        assert!(storage.get_task_document_chunks_record(
+            &task.id, "document-other-extractor", 0, 10
+        ).is_err());
     }
 
     #[test]

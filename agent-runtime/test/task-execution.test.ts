@@ -3,11 +3,25 @@ import test from "node:test";
 import { executePlannedTask } from "../src/runtime.js";
 import type { HostBridgeClient, HostMethod } from "../src/host-bridge.js";
 
-function fakeHost(options: { images?: number; described?: number; failed?: number } = {}) {
+function makePlan(kinds: Array<"document" | "vision" | "data" | "archive" | "verification">) {
+  return {
+    schemaVersion: 1 as const,
+    objective: "Analyze the attached source document.",
+    steps: kinds.map((workerKind, index) => ({
+      key: "step-" + workerKind,
+      workerKind,
+      title: workerKind + " worker",
+      description: "Execute " + workerKind + " analysis against assigned source evidence.",
+      dependencies: index === 0 ? [] : ["step-" + kinds[index - 1]],
+    })),
+  };
+}
+
+function fakeHost(options: { images?: number; described?: number; visionDescribed?: number; failed?: number } = {}) {
   const calls: Array<{ method: HostMethod; params: Record<string, unknown> }> = [];
   let nextStep = 0;
   const coverage = {
-    expected: 2, processed: 2, verified: 2,
+    expected: 2, processed: 0, verified: 2,
     failed: options.failed ?? 0, unsupported: 0, pending: 0,
   };
   const bridge = {
@@ -16,13 +30,14 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
       let result: unknown = { saved: true };
       if (method === "get_task_execution_manifest") {
         result = {
-          task: { status: "planning", cancelRequested: false },
+          task: { status: "planning", cancelRequested: false, request: { prompt: "Analyze the source." }, modelName: "local-test-model" },
           sources: [],
           documents: [{
             documentId: "doc-1", chunkCount: 2, tableCount: 0,
             tableChunkCount: 0, assetCount: options.images ?? 0,
             imageAssetCount: options.images ?? 0,
             describedImageAssetCount: options.described ?? 0,
+            visionDescribedImageAssetCount: options.visionDescribed ?? 0,
             archiveEntryCount: 0, archiveIncompleteCount: 0,
           }],
           steps: [],
@@ -30,8 +45,27 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
         };
       } else if (method === "inventory_task_document_coverage") {
         result = coverage;
+      } else if (method === "verify_task_document_coverage") {
+        result = {
+          verifiedNow: coverage.verified,
+          failedNow: options.failed ?? 0,
+          summary: coverage,
+        };
+      } else if (method === "get_task_document_chunks") {
+        const offset = Number(params.offset ?? 0);
+        const allChunks = [
+          { chunkId: "chunk-1", ordinal: 0, chunkType: "text", content: "First source passage.", sectionTitle: "Page 1" },
+          { chunkId: "chunk-2", ordinal: 1, chunkType: "text", content: "Second source passage.", sectionTitle: "Page 2" },
+        ];
+        result = {
+          documentId: params.documentId,
+          offset,
+          total: allChunks.length,
+          hasMore: offset + 1 < allChunks.length,
+          chunks: allChunks.slice(offset, offset + 1),
+        };
       } else if (method === "upsert_agent_task_step") {
-        result = { stepId: "step-" + (++nextStep) };
+        result = { stepId: "step-id-" + (++nextStep) };
       } else if (method === "set_agent_task_status") {
         result = { id: "task-1", status: params.status };
       }
@@ -41,32 +75,120 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
   return { bridge, calls };
 }
 
-test("executes all worker gates and completes only evidence-backed tasks", async () => {
+const testWorkerRunner = async (kind: string) => {
+  if (kind === "data" || kind === "archive") return { skipped: true, reason: "No matching source units." };
+  return { worker: kind, analyzed: true };
+};
+
+test("executes the persisted plan with real worker dispatch and completes verified tasks", async () => {
   const { bridge, calls } = fakeHost();
-  const result = await executePlannedTask("task-1", { status: "planned" }, bridge);
+  const plan = makePlan(["document", "vision", "data", "archive", "verification"]);
+  const result = await executePlannedTask("task-1", plan, bridge, {
+    workerRunner: testWorkerRunner,
+  });
   assert.equal(result.status, "completed");
   assert.equal(result.coverage.verified, result.coverage.expected);
   const workerCalls = calls.filter((call) => call.method === "upsert_agent_task_step");
   assert.deepEqual(workerCalls.map((call) => call.params.workerKind), [
     "document", "vision", "data", "archive", "verification",
   ]);
+  const completedSteps = calls.filter((call) =>
+    call.method === "set_agent_task_step_status" && call.params.status === "completed",
+  );
+  assert.equal(completedSteps.length, 3);
   const finalStatus = calls.filter((call) => call.method === "set_agent_task_status")
     .at(-1)?.params.status;
   assert.equal(finalStatus, "completed");
 });
 
-test("fails closed when embedded images have no persisted OCR or Vision evidence", async () => {
-  const { bridge } = fakeHost({ images: 3, described: 2 });
+test("retries transient worker failures and persists attempt transitions", async () => {
+  const { bridge, calls } = fakeHost();
+  let documentAttempts = 0;
+  const result = await executePlannedTask(
+    "task-1",
+    makePlan(["document", "vision", "data", "archive", "verification"]),
+    bridge,
+    {
+      workerRunner: async (kind) => {
+        if (kind === "document" && documentAttempts++ === 0) {
+          throw new Error("ECONNRESET: local Ollama connection interrupted");
+        }
+        return kind === "data" || kind === "archive"
+          ? { skipped: true, reason: "No matching units." }
+          : { analyzed: true };
+      },
+    },
+  );
+  assert.equal(documentAttempts, 2);
+  assert.equal(result.status, "completed");
+  const documentStep = calls.filter((call) =>
+    call.method === "set_agent_task_step_status" && call.params.stepId === "step-id-1",
+  ).map((call) => call.params.status);
+  assert.deepEqual(documentStep, ["running", "failed", "queued", "running", "completed"]);
+});
+
+test("document worker paginates source chunks and persists progress checkpoints", async () => {
+  const { bridge, calls } = fakeHost();
+  const result = await executePlannedTask(
+    "task-1",
+    makePlan(["document", "vision", "data", "archive", "verification"]),
+    bridge,
+    {
+      generateAnalysis: async (prompt) => {
+        assert.match(prompt, /\[chunk:chunk-[12]\]/);
+        return "Evidence summary with source citation [chunk:chunk-1].";
+      },
+    },
+  );
+  const documentOutput = result.outputs.find((output) => output.worker === "document");
+  assert.equal(documentOutput?.status, "completed");
+  assert.equal((documentOutput?.output as { chunksAnalyzed: number }).chunksAnalyzed, 2);
+  assert.equal((documentOutput?.output as { batches: unknown[] }).batches.length, 2);
+  const checkpoints = calls.filter((call) =>
+    call.method === "set_agent_task_step_status" &&
+    call.params.status === "running" &&
+    call.params.checkpoint && typeof call.params.checkpoint === "object" &&
+    "chunksProcessed" in call.params.checkpoint,
+  );
+  assert.ok(checkpoints.length >= 2);
+  const lastCheckpoint = checkpoints.at(-1);
+  assert.ok(lastCheckpoint);
+  assert.equal(
+    (lastCheckpoint.params.checkpoint as { chunksProcessed: number }).chunksProcessed,
+    2,
+  );
+});
+
+test("automatically adds the required Vision worker to incomplete persisted plans", async () => {
+  const { bridge } = fakeHost({ images: 3, described: 3, visionDescribed: 3 });
+  const result = await executePlannedTask(
+    "task-1",
+    makePlan(["document", "verification"]),
+    bridge,
+    { workerRunner: testWorkerRunner },
+  );
+  assert.ok(result.outputs.some((output) => output.worker === "vision"));
+});
+
+test("fails closed when OCR exists but an embedded image lacks a Vision description", async () => {
+  const { bridge } = fakeHost({ images: 1, described: 1, visionDescribed: 0 });
   await assert.rejects(
-    executePlannedTask("task-1", { status: "planned" }, bridge),
-    /Vision review incomplete: 1 embedded images/,
+    executePlannedTask(
+      "task-1",
+      makePlan(["document", "vision", "data", "archive", "verification"]),
+      bridge,
+      { generateAnalysis: async () => "Source-grounded document analysis." },
+    ),
+    /persisted Vision description/,
   );
 });
 
 test("fails closed when any required coverage unit is not verified", async () => {
   const { bridge } = fakeHost({ failed: 1 });
   await assert.rejects(
-    executePlannedTask("task-1", { status: "planned" }, bridge),
-    /Coverage verification failed/,
+    executePlannedTask("task-1", makePlan(["document", "verification"]), bridge, {
+      workerRunner: testWorkerRunner,
+    }),
+    /Canonical evidence verification failed/,
   );
 });

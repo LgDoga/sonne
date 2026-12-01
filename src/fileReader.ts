@@ -3,6 +3,8 @@ import { mapOfficeChunksToIndex } from "./documentChunking";
 import { encodeExtractedDocumentBinaryPayload } from "./documentBinaryIpc";
 import { OfficeParser } from "officeparser";
 import { createWorker } from "tesseract.js";
+import { createAstAssetSectionResolver } from "./officeAssetMapping";
+import { AbortableQueue } from "./abortableQueue";
 
 import {
   createBackgroundEmbeddings,
@@ -94,11 +96,12 @@ async function readTextFile(file: File): Promise<string> {
   return file.text();
 }
 
-async function readOfficeFile(file: File): Promise<string> {
+async function readOfficeFile(file: File, signal?: AbortSignal): Promise<string> {
   const extension = extensionOf(file.name);
   const bytes = new Uint8Array(await file.arrayBuffer());
 
   const ast = await OfficeParser.parseOffice(bytes, {
+    abortSignal: signal,
     fileType: (extension === "tsv" ? "csv" : extension) as "pdf" | "docx" | "odt" | "rtf" | "xlsx" | "ods" | "csv" | "pptx" | "odp" | "epub",
     allowRemoteAssets: false,
 
@@ -134,7 +137,8 @@ async function readOfficeFile(file: File): Promise<string> {
   return result.value;
 }
 
-async function readImageFile(file: File): Promise<string> {
+async function readImageFile(file: File, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal);
   const workerPromise = createWorker("eng+ukr", 1, {
     workerPath: OCR_WORKER,
     corePath: OCR_CORE,
@@ -152,9 +156,9 @@ async function readImageFile(file: File): Promise<string> {
         reject(new Error("OCR worker не завантажився за 30 секунд."));
       }, 30_000);
     });
-    worker = await Promise.race([workerPromise, loadTimeout]);
+    worker = await Promise.race([awaitWithAbort(workerPromise, signal), loadTimeout]);
   } catch (error) {
-    if (loadTimedOut) {
+    if (loadTimedOut || signal?.aborted) {
       void workerPromise.then((lateWorker) => lateWorker.terminate()).catch(() => undefined);
     }
     throw error;
@@ -163,21 +167,27 @@ async function readImageFile(file: File): Promise<string> {
   }
 
   let recognitionTimer: ReturnType<typeof setTimeout> | undefined;
+  let termination: Promise<void> | undefined;
+  const terminateWorker = () => termination ??= worker.terminate();
+  const terminateOnAbort = () => { void terminateWorker(); };
+  signal?.addEventListener("abort", terminateOnAbort, { once: true });
   try {
+    throwIfAborted(signal);
     const recognitionTimeout = new Promise<never>((_, reject) => {
       recognitionTimer = setTimeout(() => {
         reject(new Error("OCR зображення перевищив ліміт 60 секунд."));
       }, 60_000);
     });
-    const result = await Promise.race([worker.recognize(file), recognitionTimeout]);
+    const result = await Promise.race([awaitWithAbort(worker.recognize(file), signal), recognitionTimeout]);
     return result.data.text;
   } finally {
     if (recognitionTimer !== undefined) clearTimeout(recognitionTimer);
-    await worker.terminate();
+    signal?.removeEventListener("abort", terminateOnAbort);
+    await terminateWorker();
   }
 }
 
-export async function readFile(file: File): Promise<ReadFileResult> {
+export async function readFile(file: File, signal?: AbortSignal): Promise<ReadFileResult> {
   const type = getFileType(file);
   let content: string;
 
@@ -187,7 +197,7 @@ export async function readFile(file: File): Promise<ReadFileResult> {
       break;
 
     case "image":
-      content = await readImageFile(file);
+      content = await readImageFile(file, signal);
       break;
 
     case "pdf":
@@ -195,7 +205,7 @@ export async function readFile(file: File): Promise<ReadFileResult> {
     case "spreadsheet":
     case "presentation":
     case "epub":
-      content = await readOfficeFile(file);
+      content = await readOfficeFile(file, signal);
       break;
   }
 
@@ -221,11 +231,12 @@ export interface StoredAttachmentInput {
   fileName: string;
   mimeType: string;
   originalSize: number;
+  signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }
 
 export const EXTRACTOR_ID = "sonne-unified";
-export const EXTRACTOR_VERSION = "officeparser-8.9.0_tesseract-7.0.0_assets-v5-struct-bin";
+export const EXTRACTOR_VERSION = "officeparser-8.9.0_tesseract-7.0.0_assets-v6-occurrence-abort";
 const STORED_READ_CHUNK_SIZE = 4 * 1024 * 1024;
 const INDEX_CHUNK_TARGET_TOKENS = 800;
 const INDEX_CHUNK_OVERLAP_TOKENS = 120;
@@ -538,58 +549,6 @@ function getAstMetadata(ast: unknown): Record<string, unknown> {
   return {};
 }
 
-function collectAstAssetSectionKeys(ast: unknown): Map<string, string> {
-  const result = new Map<string, string>();
-  const root = ast as Record<string, unknown>;
-  const content = Array.isArray(root?.content) ? root.content : [];
-
-  let generatedKey = 0;
-  let visited = 1;
-
-  const visit = (value: unknown, depth: number): void => {
-    if (visited >= INDEX_MAX_SECTIONS || depth > 32) return;
-
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        visit(item, depth + 1);
-        if (visited >= INDEX_MAX_SECTIONS) break;
-      }
-      return;
-    }
-
-    if (!value || typeof value !== "object") return;
-
-    const node = value as Record<string, unknown>;
-    const key = `ast-${generatedKey++}`;
-    visited++;
-
-    const metadata =
-      node.metadata &&
-      typeof node.metadata === "object" &&
-      !Array.isArray(node.metadata)
-        ? node.metadata as Record<string, unknown>
-        : {};
-
-    const attachmentName =
-      typeof metadata.attachmentName === "string"
-        ? metadata.attachmentName
-        : typeof node.attachmentName === "string"
-          ? node.attachmentName
-          : null;
-
-    if (attachmentName && !result.has(attachmentName)) {
-      result.set(attachmentName, key);
-    }
-
-    if (node.children !== undefined) {
-      visit(node.children, depth + 1);
-    }
-  };
-
-  visit(content, 0);
-  return result;
-}
-
 type OfficeAssetExtraction = {
   assets: ExtractedAsset[];
   warnings: string[];
@@ -601,7 +560,7 @@ function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
     ? root.attachments
     : [];
 
-  const sectionKeys = collectAstAssetSectionKeys(ast);
+  const resolveAstAssetSectionKey = createAstAssetSectionResolver(ast);
   const assets: ExtractedAsset[] = [];
   const warnings: string[] = [];
   let totalBytes = 0;
@@ -742,7 +701,7 @@ function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
       metadata.chartData = attachment.chartData;
     }
 
-    const astSectionKey = name ? sectionKeys.get(name) ?? null : null;
+    const astSectionKey = name ? resolveAstAssetSectionKey(name) : null;
     if (astSectionKey) metadata.astSectionKey = astSectionKey;
 
     let metadataJson: string;
@@ -857,6 +816,7 @@ async function readArchiveEntryFile(
  */
 async function extractStoredArchive(
   attachment: StoredAttachmentInput,
+  signal?: AbortSignal,
 ): Promise<{
   type: SupportedFileType;
   content: string;
@@ -894,6 +854,7 @@ async function extractStoredArchive(
     parentPath: string,
     depth: number,
   ): Promise<void> => {
+    throwIfAborted(signal);
     if (stop) return;
     if (depth > 3) {
       warn(`Перевищено глибину вкладених архівів: ${parentPath || attachment.fileName}`);
@@ -907,6 +868,7 @@ async function extractStoredArchive(
     });
 
     for (const entry of entries) {
+      throwIfAborted(signal);
       if (stop) break;
       if (entry.entryType === "directory") continue;
 
@@ -966,7 +928,8 @@ async function extractStoredArchive(
       const entrySectionKey = `archive-entry-${entry.id}`;
       try {
         const entryFile = await readArchiveEntryFile(attachment, entry);
-        const extracted = await extractStoredFile(entryFile);
+        throwIfAborted(signal);
+        const extracted = await extractStoredFile(entryFile, signal);
         const textBytes = extracted.chunks.reduce(
           (total, chunk) => total + new TextEncoder().encode(chunk.content).byteLength,
           0,
@@ -1136,6 +1099,7 @@ async function extractStoredArchive(
 
 async function extractStoredFile(
   file: File,
+  signal?: AbortSignal,
 ): Promise<{
   type: SupportedFileType;
   content: string;
@@ -1157,6 +1121,7 @@ async function extractStoredFile(
     const bytes = new Uint8Array(await file.arrayBuffer());
 
     const ast = await OfficeParser.parseOffice(bytes, {
+      abortSignal: signal,
       fileType: (extension === "tsv" ? "csv" : extension) as "pdf" | "docx" | "odt" | "rtf" | "xlsx" | "ods" | "csv" | "pptx" | "odp" | "epub",
       allowRemoteAssets: false,
       pdfWorkerSrc: PDF_WORKER,
@@ -1198,8 +1163,10 @@ async function extractStoredFile(
           : warning && typeof warning === "object" && "message" in warning && typeof warning.message === "string"
             ? warning.message
             : String(warning);
+        const code = warning && typeof warning === "object" && "code" in warning
+          && typeof warning.code === "string" ? `${warning.code}: ` : "";
         if (parserWarnings.length < MAX_ASSET_WARNING_MESSAGES) {
-          parserWarnings.push(`${source}: ${message.slice(0, 1000)}`);
+          parserWarnings.push(`${source}: ${code}${message.slice(0, 1000)}`);
         }
       }
     };
@@ -1258,7 +1225,7 @@ async function extractStoredFile(
 
   if (type === "image") {
     // Keep OCR text even when the original image is too large to embed as an asset.
-    const ocrText = await readImageFile(file);
+    const ocrText = await readImageFile(file, signal);
     const assets: ExtractedAsset[] = [];
     const metadata: Record<string, unknown> = {
       fileName: file.name,
@@ -1303,7 +1270,7 @@ async function extractStoredFile(
     };
   }
 
-  const result = await readFile(file);
+  const result = await readFile(file, signal);
   if (!result.content.trim()) {
     throw new Error(`Файл "${file.name}" не містить доступного тексту.`);
   }
@@ -1332,7 +1299,7 @@ export async function readStoredAttachment(
   attachment: StoredAttachmentInput,
 ): Promise<ReadFileResult> {
   const file = await loadStoredAttachment(attachment);
-  return readFile(file);
+  return readFile(file, attachment.signal);
 }
 
 
@@ -1448,28 +1415,7 @@ type StoredAttachmentProcessingResult = {
 };
 
 const MAX_PARALLEL_STORED_EXTRACTIONS = 1;
-let activeStoredExtractions = 0;
-const storedExtractionWaiters: Array<() => void> = [];
-
-async function withStoredExtractionSlot<T>(
-  operation: () => Promise<T>,
-  onQueued?: () => void,
-): Promise<T> {
-  if (activeStoredExtractions < MAX_PARALLEL_STORED_EXTRACTIONS) {
-    activeStoredExtractions += 1;
-  } else {
-    onQueued?.();
-    await new Promise<void>((resolve) => storedExtractionWaiters.push(resolve));
-  }
-
-  try {
-    return await operation();
-  } finally {
-    const next = storedExtractionWaiters.shift();
-    if (next) next();
-    else activeStoredExtractions = Math.max(0, activeStoredExtractions - 1);
-  }
-}
+const storedExtractionQueue = new AbortableQueue(MAX_PARALLEL_STORED_EXTRACTIONS);
 
 const inFlightAttachmentProcessing = new Map<
   string,
@@ -1495,7 +1441,7 @@ export function processStoredAttachment(
 ): Promise<StoredAttachmentProcessingResult> {
   const key = storedAttachmentProcessingKey(attachment);
   const existing = inFlightAttachmentProcessing.get(key);
-  if (existing) return existing;
+  if (existing) return awaitWithAbort(existing, attachment.signal);
 
   const releaseExtractionSession = reserveInteractiveOllamaSession();
   let extractionSessionReleased = false;
@@ -1504,8 +1450,9 @@ export function processStoredAttachment(
     extractionSessionReleased = true;
     releaseExtractionSession();
   };
-  const operation = withStoredExtractionSlot(
+  const operation = storedExtractionQueue.run(
     () => processStoredAttachmentOnce(attachment),
+    attachment.signal,
     () => attachment.onProgress?.("Очікування черги обробки документа…"),
   ).then((result) => {
     releaseSessionOnce();
@@ -1725,6 +1672,8 @@ export async function retryStoredAttachmentEmbeddings(
 async function processStoredAttachmentOnce(
   attachment: StoredAttachmentInput,
 ): Promise<StoredAttachmentProcessingResult> {
+  const signal = attachment.signal;
+  throwIfAborted(signal);
   const onProgress = attachment.onProgress;
   onProgress?.("Витягування тексту, структури та зображень…");
 
@@ -1851,9 +1800,13 @@ async function processStoredAttachmentOnce(
 
       await renewClaim();
 
+      throwIfAborted(signal);
       const extracted = isArchiveName(attachment.fileName)
-        ? await extractStoredArchive(attachment)
-        : await extractStoredFile(await loadStoredAttachment(attachment));
+        ? await extractStoredArchive(attachment, signal)
+        : await extractStoredFile(await loadStoredAttachment(attachment), signal);
+      // Parser workers are not always cooperatively cancellable. Never persist
+      // their result after the owning operation has been cancelled.
+      throwIfAborted(signal);
       // Image bytes and OCR/alt-text metadata are persisted immediately.
       // Expensive Gemma Vision is reserved for explicit image-analysis requests.
       const visionAssets = extracted.assets;
@@ -1883,6 +1836,7 @@ async function processStoredAttachmentOnce(
       }
 
       await renewClaim();
+      throwIfAborted(signal);
 
       const binaryPayload = encodeExtractedDocumentBinaryPayload({
         ...statusArgs,
@@ -1934,13 +1888,18 @@ async function processStoredAttachmentOnce(
   } catch (error) {
     const message =
       error instanceof Error ? error.message : String(error);
+    const cancellationReason = signal?.reason;
+    const errorCode = signal?.aborted
+      ? cancellationReason && typeof cancellationReason === "object" && "name" in cancellationReason
+        && cancellationReason.name === "TimeoutError" ? "extraction_timeout" : "cancelled"
+      : "extraction_failed";
 
     if (processingToken) {
       try {
         await invoke("mark_attachment_processing_failed", {
           ...statusArgs,
           processingToken,
-          errorCode: "extraction_failed",
+          errorCode,
           errorMessage: message,
         });
       } catch {

@@ -7,7 +7,7 @@ import { createLocalLanguageModel } from "../local-gateway.js";
 import { getModelName, OLLAMA_TAGS_URL } from "../config.js";
 import type { HostBridge } from "../host-bridge.js";
 
-const PlanSchema = z.object({
+export const TaskPlanSchema = z.object({
   schemaVersion: z.literal(1),
   objective: z.string().min(1).max(2000),
   steps: z.array(z.object({
@@ -20,10 +20,10 @@ const PlanSchema = z.object({
   })).min(1),
 });
 
-type Plan = z.infer<typeof PlanSchema>;
+type Plan = z.infer<typeof TaskPlanSchema>;
 
-function validatePlan(value: unknown): Plan {
-  const plan = PlanSchema.parse(value);
+export function validatePlan(value: unknown): Plan {
+  const plan = TaskPlanSchema.parse(value);
   const seen = new Set<string>();
   for (const step of plan.steps) {
     if (seen.has(step.key)) throw new Error("Duplicate task step key: " + step.key);
@@ -34,6 +34,43 @@ function validatePlan(value: unknown): Plan {
     }
     seen.add(step.key);
   }
+  if (!plan.steps.some((step) => step.workerKind === "document")) {
+    throw new Error("A document-analysis plan must include a document worker.");
+  }
+
+  const verificationSteps = plan.steps.filter((step) => step.workerKind === "verification");
+  if (verificationSteps.length > 1) {
+    throw new Error("A task plan may contain only one final verification step.");
+  }
+  const contentSteps = plan.steps.filter((step) => step.workerKind !== "verification");
+  for (const workerKind of ["vision", "data", "archive"] as const) {
+    if (contentSteps.some((step) => step.workerKind === workerKind)) continue;
+    const previous = contentSteps.at(-1)!;
+    const key = "required-" + workerKind;
+    if (seen.has(key)) throw new Error("Reserved required worker key is already used: " + key);
+    const requiredStep = {
+      key,
+      workerKind,
+      title: workerKind + " evidence review",
+      description: "Inspect the persisted " + workerKind + " source evidence; explicitly skip only when no such source units exist.",
+      dependencies: [previous.key],
+    };
+    contentSteps.push(requiredStep);
+    seen.add(key);
+  }
+
+  const previous = contentSteps.at(-1)!;
+  const verification = verificationSteps[0];
+  const finalVerification = verification
+    ? { ...verification, dependencies: [...new Set([...verification.dependencies, previous.key])] }
+    : {
+        key: "verify-coverage",
+        workerKind: "verification" as const,
+        title: "Verify source evidence and coverage",
+        description: "Independently verify persisted evidence against canonical SQLite source records and fail closed on incomplete coverage.",
+        dependencies: [previous.key],
+      };
+  plan.steps = [...contentSteps, finalVerification];
   return plan;
 }
 
@@ -41,7 +78,7 @@ export function createPersistTaskPlanTool(host: HostBridge, taskId: string) {
   return createTool({
     id: "persist-task-plan",
     description: "Persist the ordered task plan and all worker steps into Sonne's canonical Rust SQLite task store. Call exactly once.",
-    inputSchema: PlanSchema,
+    inputSchema: TaskPlanSchema,
     outputSchema: z.object({
       saved: z.literal(true),
       stepCount: z.number().int().positive(),
@@ -99,6 +136,11 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
       const request = typeof task.request === "string" ? task.request :
         JSON.stringify(task.request);
       const modelName = task.modelName ?? getModelName();
+      const cancellation = new AbortController();
+      const relayAbort = () => cancellation.abort(abortSignal?.reason ?? new Error("Task planning cancelled."));
+      abortSignal?.addEventListener("abort", relayAbort, { once: true });
+      if (abortSignal?.aborted) relayAbort();
+      let cancellationPoll: ReturnType<typeof setInterval> | undefined;
       const planner = new Agent({
         id: "sonne-task-planner",
         name: "Sonne Task Planner",
@@ -133,11 +175,22 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
             `Selected local Ollama model "${modelName}" is not installed. Available: ${availableModels.join(", ") || "none"}`,
           );
         }
+        cancellationPoll = setInterval(() => {
+          void host.request<{ task: { cancelRequested: boolean } }>(
+            "get_task_execution_manifest", { taskId },
+          ).then((manifest) => {
+            if (manifest.task.cancelRequested && !cancellation.signal.aborted) {
+              cancellation.abort(new Error("Task planning cancelled by the user."));
+            }
+          }).catch((error: unknown) => {
+            console.error("Task planner cancellation poll failed:", error);
+          });
+        }, 1000);
         const response = await planner.generate(
           "Task type: " + task.taskType + "\nUser request: " + request,
           {
             activeTools: ["persistTaskPlan"],
-            abortSignal,
+            abortSignal: cancellation.signal,
             maxSteps: 2,
             modelSettings: {
               timeout: { totalMs: 90_000, stepMs: 80_000 },
@@ -159,12 +212,20 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
         return {taskId, runId: taskId, status: "planned" as const,
           modelName, stepCount: persisted.stepCount, stepIds: persisted.stepIds};
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const cancelled = cancellation.signal.aborted || abortSignal?.aborted === true;
+        const message = cancelled
+          ? "Task planning cancelled by the user."
+          : error instanceof Error ? error.message : String(error);
         await host.request("set_agent_task_status", {
-          taskId, status: "failed", errorCode: "planning_failed",
+          taskId,
+          status: cancelled ? "cancelled" : "failed",
+          errorCode: cancelled ? "cancelled" : "planning_failed",
           errorMessage: message.slice(0, 2048),
         }).catch(() => undefined);
         throw error;
+      } finally {
+        if (cancellationPoll) clearInterval(cancellationPoll);
+        abortSignal?.removeEventListener("abort", relayAbort);
       }
     },
   });

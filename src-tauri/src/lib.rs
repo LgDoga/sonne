@@ -122,6 +122,7 @@ pub fn run() {
             storage::tasks::create_agent_task,
             storage::tasks::get_agent_task,
             storage::tasks::list_agent_tasks,
+            storage::tasks::list_recoverable_agent_tasks,
             storage::tasks::set_agent_task_status,
             storage::tasks::save_agent_task_plan,
             storage::tasks::set_agent_task_runtime_run,

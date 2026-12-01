@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - work/mastra-orchestrator-spike-20261201
+      - fix/full-file-pipeline-20261201
     paths:
       - "agent-runtime/**"
       - "src-tauri/**"
@@ -22,6 +23,10 @@ on:
       - ".gitignore"
       - ".github/workflows/agent-runtime.yml"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
