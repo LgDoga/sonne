@@ -5,6 +5,7 @@ import { OfficeParser } from "officeparser";
 import { createWorker } from "tesseract.js";
 import { createAstAssetSectionResolver } from "./officeAssetMapping";
 import { AbortableQueue } from "./abortableQueue";
+import { getReusableSharedOperation, releaseSharedOperationProgress, subscribeToSharedOperation, type SharedOperationEntry, type SharedOperationSubscriber } from "./sharedOperation";
 
 import {
   createBackgroundEmbeddings,
@@ -28,6 +29,34 @@ export type ReadFileResult = {
 };
 
 const RESOURCE_ROOT = "/resources";
+
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Операцію скасовано", "AbortError");
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortReason(signal));
+    };
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { cleanup(); resolve(value); },
+      (error: unknown) => { cleanup(); reject(error); },
+    );
+  });
+}
 
 const PDF_WORKER = `${RESOURCE_ROOT}/pdfjs/pdf.worker.min.mjs`;
 const PDF_CMAPS = `${RESOURCE_ROOT}/pdfjs/cmaps/`;
@@ -168,7 +197,7 @@ async function readImageFile(file: File, signal?: AbortSignal): Promise<string> 
 
   let recognitionTimer: ReturnType<typeof setTimeout> | undefined;
   let termination: Promise<void> | undefined;
-  const terminateWorker = () => termination ??= worker.terminate();
+  const terminateWorker = () => termination ??= worker.terminate().then(() => undefined);
   const terminateOnAbort = () => { void terminateWorker(); };
   signal?.addEventListener("abort", terminateOnAbort, { once: true });
   try {
@@ -1417,10 +1446,20 @@ type StoredAttachmentProcessingResult = {
 const MAX_PARALLEL_STORED_EXTRACTIONS = 1;
 const storedExtractionQueue = new AbortableQueue(MAX_PARALLEL_STORED_EXTRACTIONS);
 
-const inFlightAttachmentProcessing = new Map<
-  string,
-  Promise<StoredAttachmentProcessingResult>
->();
+const inFlightAttachmentProcessing = new Map<string, SharedOperationEntry<StoredAttachmentProcessingResult>>();
+
+function notifyStoredAttachmentProgress(
+  entry: SharedOperationEntry<StoredAttachmentProcessingResult>,
+  message: string,
+): void {
+  for (const subscriber of entry.progressSubscribers.keys()) {
+    try {
+      subscriber.onProgress?.(message);
+    } catch (error) {
+      console.warn("[Sonne] Attachment progress subscriber failed:", error);
+    }
+  }
+}
 
 function storedAttachmentProcessingKey(attachment: StoredAttachmentInput): string {
   return [
@@ -1439,10 +1478,35 @@ function storedAttachmentProcessingKey(attachment: StoredAttachmentInput): strin
 export function processStoredAttachment(
   attachment: StoredAttachmentInput,
 ): Promise<StoredAttachmentProcessingResult> {
+  try {
+    throwIfAborted(attachment.signal);
+  } catch (error) {
+    return Promise.reject(error);
+  }
   const key = storedAttachmentProcessingKey(attachment);
-  const existing = inFlightAttachmentProcessing.get(key);
-  if (existing) return awaitWithAbort(existing, attachment.signal);
+  const existing = getReusableSharedOperation(inFlightAttachmentProcessing, key);
+  if (existing) {
+    return subscribeToSharedOperation(existing, {
+      signal: attachment.signal,
+      onProgress: attachment.onProgress,
+    });
+  }
 
+  const controller = new AbortController();
+  const entry: SharedOperationEntry<StoredAttachmentProcessingResult> = {
+    controller,
+    promise: Promise.resolve<StoredAttachmentProcessingResult>({ status: "skipped" }),
+    subscribers: new Set<SharedOperationSubscriber>(),
+    progressSubscribers: new Map<SharedOperationSubscriber, () => void>(),
+    settled: false,
+  };
+  inFlightAttachmentProcessing.set(key, entry);
+
+  const sharedAttachment: StoredAttachmentInput = {
+    ...attachment,
+    signal: controller.signal,
+    onProgress: (message) => notifyStoredAttachmentProgress(entry, message),
+  };
   const releaseExtractionSession = reserveInteractiveOllamaSession();
   let extractionSessionReleased = false;
   const releaseSessionOnce = () => {
@@ -1451,29 +1515,44 @@ export function processStoredAttachment(
     releaseExtractionSession();
   };
   const operation = storedExtractionQueue.run(
-    () => processStoredAttachmentOnce(attachment),
-    attachment.signal,
-    () => attachment.onProgress?.("Очікування черги обробки документа…"),
+    () => processStoredAttachmentOnce(sharedAttachment),
+    controller.signal,
+    () => notifyStoredAttachmentProgress(entry, "Очікування черги обробки документа…"),
   ).then((result) => {
     releaseSessionOnce();
     if (result.status === "completed" && result.documentId) {
-      void processStoredAttachmentEmbeddings(attachment).then(() => {
-        attachment.onProgress?.("");
+      // Extraction subscribers own cancellation only until the extracted document is persisted.
+      // Semantic indexing is background work and must not be aborted when the final extraction
+      // subscriber detaches after receiving the completed extraction result.
+      const embeddingAttachment: StoredAttachmentInput = {
+        ...sharedAttachment,
+        signal: undefined,
+      };
+      void processStoredAttachmentEmbeddings(embeddingAttachment).then(() => {
+        notifyStoredAttachmentProgress(entry, "");
       }).catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        attachment.onProgress?.(`Текст і повнотекстовий пошук доступні; семантичний індекс відкладено: ${message}`);
+        notifyStoredAttachmentProgress(entry, `Текст і повнотекстовий пошук доступні; семантичний індекс відкладено: ${message}`);
         console.warn(`[Sonne] Фонове embedding-індексування ${attachment.fileName} не завершилося:`, error);
+      }).finally(() => {
+        releaseSharedOperationProgress(entry);
       });
+    } else {
+      releaseSharedOperationProgress(entry);
     }
     return result;
   }).finally(() => {
     releaseSessionOnce();
-    if (inFlightAttachmentProcessing.get(key) === operation) {
+    entry.settled = true;
+    if (inFlightAttachmentProcessing.get(key) === entry) {
       inFlightAttachmentProcessing.delete(key);
     }
   });
-  inFlightAttachmentProcessing.set(key, operation);
-  return operation;
+  entry.promise = operation;
+  return subscribeToSharedOperation(entry, {
+    signal: attachment.signal,
+    onProgress: attachment.onProgress,
+  });
 }
 
 

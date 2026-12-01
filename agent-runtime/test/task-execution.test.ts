@@ -66,6 +66,12 @@ function fakeHost(options: { images?: number; described?: number; visionDescribe
         };
       } else if (method === "upsert_agent_task_step") {
         result = { stepId: "step-id-" + (++nextStep) };
+      } else if (method === "claim_agent_task_step") {
+        result = { claimed: true };
+      } else if (method === "renew_agent_task_step_lease") {
+        result = { renewed: true };
+      } else if (method === "release_agent_task_step_lease") {
+        result = { released: true };
       } else if (method === "set_agent_task_status") {
         result = { id: "task-1", status: params.status };
       }
@@ -96,6 +102,13 @@ test("executes the persisted plan with real worker dispatch and completes verifi
     call.method === "set_agent_task_step_status" && call.params.status === "completed",
   );
   assert.equal(completedSteps.length, 3);
+  const claims = calls.filter((call) => call.method === "claim_agent_task_step");
+  const releases = calls.filter((call) => call.method === "release_agent_task_step_lease");
+  const stepStatusUpdates = calls.filter((call) => call.method === "set_agent_task_step_status");
+  assert.equal(claims.length, 5);
+  assert.equal(releases.length, 5);
+  assert.ok(stepStatusUpdates.every((call) => typeof call.params.leaseToken === "string"));
+  assert.ok(claims.every((call) => typeof call.params.leaseToken === "string"));
   const finalStatus = calls.filter((call) => call.method === "set_agent_task_status")
     .at(-1)?.params.status;
   assert.equal(finalStatus, "completed");

@@ -1,5 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createMastraRuntime } from "./mastra.js";
 import type { HostBridgeClient } from "./host-bridge.js";
@@ -362,75 +362,124 @@ export async function executePlannedTask(
 
     const stepId = stepIds.get(step.key)!;
     const maxAttempts = prior?.maxAttempts ?? 3;
-    let attemptsUsed = prior?.attemptCount ?? 0;
-    if (prior && ["running", "failed", "waiting_for_tool", "verifying"].includes(prior.status)) {
-      if (prior.status !== "failed") {
-        await taskHostRequest("set_agent_task_step_status", {
-          stepId, status: "failed", output: null,
-          checkpoint: { recoveredInterruptedStep: true, attemptsUsed },
-          errorCode: "interrupted_execution",
-          errorMessage: "Recovered a step left active by an interrupted runtime.",
-        });
-      }
-      if (attemptsUsed >= maxAttempts) {
-        throw new Error("Task step " + step.key + " exhausted its " + maxAttempts + " attempts.");
-      }
-      await taskHostRequest("set_agent_task_step_status", {
-        stepId, status: "queued", output: null, checkpoint: null,
-        errorCode: null, errorMessage: null,
-      });
-    } else if (prior?.status === "cancelled") {
-      throw new Error("Task step " + step.key + " was previously cancelled.");
+    const leaseToken = randomUUID();
+    const claimed = await taskHostRequest<{ claimed: boolean }>("claim_agent_task_step", {
+      stepId, leaseToken, leaseDurationMs: 90_000,
+    });
+    if (!claimed.claimed) {
+      throw new Error("Task step " + step.key + " is leased by another runtime; concurrent execution was prevented.");
     }
 
-    const stepContext: WorkerContext = { ...context, stepId };
-    while (true) {
-      if (options.signal?.aborted) {
-        throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Task cancelled.");
-      }
-      await taskHostRequest("set_agent_task_step_status", {
-        stepId, status: "running", output: null,
-        checkpoint: { worker: step.workerKind, attempt: attemptsUsed + 1, maxAttempts },
-        errorCode: null, errorMessage: null,
+    let leaseLost = false;
+    let heartbeatInFlight = false;
+    const renewLease = async (): Promise<void> => {
+      if (leaseLost) throw new Error("Task step lease was lost.");
+      const renewed = await taskHostRequest<{ renewed: boolean }>("renew_agent_task_step_lease", {
+        stepId, leaseToken, leaseDurationMs: 90_000,
       });
-      attemptsUsed += 1;
-      try {
-        const output = await (options.workerRunner ?? runDefaultWorker)(step.workerKind, step, stepContext);
+      if (!renewed.renewed) {
+        leaseLost = true;
+        throw new Error("Task step lease expired or was claimed by another runtime.");
+      }
+    };
+    const heartbeat = setInterval(() => {
+      if (heartbeatInFlight || leaseLost) return;
+      heartbeatInFlight = true;
+      void renewLease().catch((error: unknown) => {
+        leaseLost = true;
+        console.error("Agent task step lease heartbeat failed:", error);
+      }).finally(() => { heartbeatInFlight = false; });
+    }, 25_000);
+    const setStepStatus = (
+      status: string,
+      extra: Record<string, unknown> = {},
+    ) => taskHostRequest("set_agent_task_step_status", {
+      stepId, status, leaseToken, ...extra,
+    });
+
+    try {
+      const attemptsUsedInitial = prior?.attemptCount ?? 0;
+      let attemptsUsed = attemptsUsedInitial;
+      if (prior && ["running", "failed", "waiting_for_tool", "verifying"].includes(prior.status)) {
+        if (prior.status !== "failed") {
+          await setStepStatus("failed", {
+            output: null,
+            checkpoint: { recoveredInterruptedStep: true, attemptsUsed },
+            errorCode: "interrupted_execution",
+            errorMessage: "Recovered a step whose previous lease had expired.",
+          });
+        }
+        if (attemptsUsed >= maxAttempts) {
+          throw new Error("Task step " + step.key + " exhausted its " + maxAttempts + " attempts.");
+        }
+        await setStepStatus("queued", {
+          output: null, checkpoint: null, errorCode: null, errorMessage: null,
+        });
+      } else if (prior?.status === "cancelled") {
+        throw new Error("Task step " + step.key + " was previously cancelled.");
+      }
+
+      const stepContext: WorkerContext = { ...context, stepId };
+      while (true) {
         if (options.signal?.aborted) {
           throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Task cancelled.");
         }
-        const skipped = output.skipped === true;
-        await taskHostRequest("set_agent_task_step_status", {
-          stepId, status: skipped ? "skipped" : "completed",
-          output, checkpoint: null, errorCode: null, errorMessage: null,
-        });
-        completedKeys.add(step.key);
-        outputs.push({ worker: step.workerKind, stepKey: step.key, status: skipped ? "skipped" : "completed", output });
-        break;
-      } catch (error) {
-        if (options.signal?.aborted || !isRetryableWorkerError(error) || attemptsUsed >= maxAttempts) {
-          throw error;
-        }
-        const message = asErrorMessage(error).slice(0, 2048);
-        await taskHostRequest("set_agent_task_step_status", {
-          stepId, status: "failed", output: null,
-          checkpoint: { attempt: attemptsUsed, maxAttempts, retryable: true },
-          errorCode: "transient_worker_error", errorMessage: message,
-        });
-        await taskHostRequest("set_agent_task_step_status", {
-          stepId, status: "queued", output: null, checkpoint: null,
+        await renewLease();
+        await setStepStatus("running", {
+          output: null,
+          checkpoint: { worker: step.workerKind, attempt: attemptsUsed + 1, maxAttempts },
           errorCode: null, errorMessage: null,
         });
+        attemptsUsed += 1;
         try {
-          await delayWithAbort(Math.min(8_000, 1_000 * (2 ** (attemptsUsed - 1))), options.signal);
-        } catch (abortError) {
-          await taskHostRequest("set_agent_task_step_status", {
-            stepId, status: "cancelled", output: null, checkpoint: null,
-            errorCode: "cancelled", errorMessage: asErrorMessage(abortError),
-          }).catch(() => undefined);
-          throw abortError;
+          const output = await (options.workerRunner ?? runDefaultWorker)(step.workerKind, step, stepContext);
+          if (options.signal?.aborted) {
+            throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Task cancelled.");
+          }
+          await renewLease();
+          const skipped = output.skipped === true;
+          await setStepStatus(skipped ? "skipped" : "completed", {
+            output, checkpoint: null, errorCode: null, errorMessage: null,
+          });
+          completedKeys.add(step.key);
+          outputs.push({ worker: step.workerKind, stepKey: step.key, status: skipped ? "skipped" : "completed", output });
+          break;
+        } catch (error) {
+          if (leaseLost) throw error;
+          if (options.signal?.aborted || !isRetryableWorkerError(error) || attemptsUsed >= maxAttempts) {
+            const cancelled = options.signal?.aborted === true;
+            await setStepStatus(cancelled ? "cancelled" : "failed", {
+              output: null,
+              checkpoint: { attempt: attemptsUsed, maxAttempts },
+              errorCode: cancelled ? "cancelled" : "worker_execution_failed",
+              errorMessage: asErrorMessage(error).slice(0, 2048),
+            }).catch(() => undefined);
+            throw error;
+          }
+          const message = asErrorMessage(error).slice(0, 2048);
+          await setStepStatus("failed", {
+            output: null,
+            checkpoint: { attempt: attemptsUsed, maxAttempts, retryable: true },
+            errorCode: "transient_worker_error", errorMessage: message,
+          });
+          await setStepStatus("queued", {
+            output: null, checkpoint: null, errorCode: null, errorMessage: null,
+          });
+          try {
+            await delayWithAbort(Math.min(8_000, 1_000 * (2 ** (attemptsUsed - 1))), options.signal);
+          } catch (abortError) {
+            await setStepStatus("cancelled", {
+              output: null, checkpoint: null,
+              errorCode: "cancelled", errorMessage: asErrorMessage(abortError),
+            }).catch(() => undefined);
+            throw abortError;
+          }
         }
       }
+    } finally {
+      clearInterval(heartbeat);
+      await taskHostRequest("release_agent_task_step_lease", { stepId, leaseToken })
+        .catch((error: unknown) => console.warn("Could not release task step lease:", error));
     }
   }
 
