@@ -1495,6 +1495,11 @@ function storedAttachmentProcessingKey(attachment: StoredAttachmentInput): strin
 export function processStoredAttachment(
   attachment: StoredAttachmentInput,
 ): Promise<StoredAttachmentProcessingResult> {
+  try {
+    throwIfAborted(attachment.signal);
+  } catch (error) {
+    return Promise.reject(error);
+  }
   const key = storedAttachmentProcessingKey(attachment);
   const existing = inFlightAttachmentProcessing.get(key);
   if (existing) return subscribeToStoredAttachmentProcessing(existing, attachment);
@@ -1507,7 +1512,6 @@ export function processStoredAttachment(
     settled: false,
   };
   inFlightAttachmentProcessing.set(key, entry);
-  const firstSubscriber = subscribeToStoredAttachmentProcessing(entry, attachment);
 
   const sharedAttachment: StoredAttachmentInput = {
     ...attachment,
@@ -1545,7 +1549,7 @@ export function processStoredAttachment(
     }
   });
   entry.promise = operation;
-  return firstSubscriber;
+  return subscribeToStoredAttachmentProcessing(entry, attachment);
 }
 
 
