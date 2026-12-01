@@ -69,12 +69,19 @@ export function createHostBridge(options: HostBridgeOptions) {
     }
 
     const requestId = randomUUID();
-    const event = HostRequestEventSchema.parse({
-      kind: "host.request",
-      requestId,
-      method,
-      params,
-    });
+    let event: HostRequestEvent;
+    try {
+      event = HostRequestEventSchema.parse({
+        kind: "host.request",
+        requestId,
+        method,
+        params,
+      });
+    } catch (error) {
+      return Promise.reject(
+        error instanceof Error ? error : new Error(String(error)),
+      );
+    }
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
