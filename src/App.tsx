@@ -1352,6 +1352,34 @@ CSS підключено
           }
         }));
 
+        // Persist an orchestrated analysis task against the exact sent message
+        // only after the canonical File Engine has completed extraction.
+        if (processedDocuments.size > 0) {
+          try {
+            const task = await invoke<{ id: string }>("create_agent_task", {
+              chatId,
+              messageId: savedUser.id,
+              taskType: "document-analysis",
+              request: {
+                prompt,
+                sourceAttachmentIds: [...processedDocuments.keys()],
+                extractor: EXTRACTOR_ID,
+                extractorVersion: EXTRACTOR_VERSION,
+              },
+              modelName: backendConfig?.ollamaModel ?? null,
+            });
+            const execution = await invoke<{
+              status?: string;
+              coverage?: { expected: number; verified: number; failed: number; unsupported: number };
+            }>("agent_runtime_start_task_planning", { taskId: task.id });
+            if (execution.status !== "completed") {
+              console.warn("[Sonne Agents] Task execution did not complete:", task.id, execution);
+            }
+          } catch (error) {
+            console.warn("[Sonne Agents] Durable document task was not completed:", error);
+          }
+        }
+
         if (!imageOnlyAnalysisRequest && !fullDocumentSummaryRequest) {
           try {
             let queryEmbedding: number[] | null = null;
