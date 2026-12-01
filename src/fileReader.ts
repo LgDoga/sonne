@@ -585,11 +585,11 @@ type OfficeSourceInventory = {
   visitedNodes: number;
   expected: {
     pages: number; sheets: number; slides: number; tables: number;
-    headings: number; images: number; charts: number;
+    headings: number; images: number; charts: number; rows: number; cells: number; formulas: number;
   };
   observed: {
     pages: number; sheets: number; slides: number; tables: number;
-    headings: number; images: number; charts: number;
+    headings: number; images: number; charts: number; rows: number; cells: number; formulas: number;
   };
   warnings: string[];
 };
@@ -612,6 +612,9 @@ function buildOfficeSourceInventory(
   let slideNodes = 0;
   let tables = 0;
   let headings = 0;
+  let rows = 0;
+  let cells = 0;
+  let formulas = 0;
   let contentImages = 0;
   let contentCharts = 0;
   let visitedNodes = 0;
@@ -647,6 +650,11 @@ function buildOfficeSourceInventory(
     if (type === "slide") slideNodes++;
     if (type === "table") tables++;
     if (type === "heading") headings++;
+    if (type === "row") rows++;
+    if (type === "cell") {
+      cells++;
+      if (typeof metadata.formula === "string" && metadata.formula.trim()) formulas++;
+    }
     if (type === "image") contentImages++;
     if (type === "chart") contentCharts++;
     const page = metadata.pageNumber;
@@ -673,6 +681,9 @@ function buildOfficeSourceInventory(
   const nativeSheets = new Set<string>();
   const nativeSlides = new Set<number>();
   let nativeTableChunks = 0;
+  const nativeRows = new Set<string>();
+  const nativeCells = new Set<string>();
+  let nativeFormulas = 0;
   for (const chunk of chunks) {
     const metadata = chunk.metadata ?? {};
     const page = metadata.pageNumber;
@@ -682,6 +693,16 @@ function buildOfficeSourceInventory(
     const slide = metadata.slideNumber;
     if (typeof slide === "number" && Number.isSafeInteger(slide) && slide > 0) nativeSlides.add(slide);
     if (metadata.isTableChunk === true || chunk.chunkType === "table") nativeTableChunks++;
+    const row = metadata.row;
+    const col = metadata.col;
+    const sheetName = typeof metadata.sheetName === "string" ? metadata.sheetName : "";
+    if (typeof row === "number" && Number.isSafeInteger(row)) {
+      nativeRows.add(sheetName + ":" + row);
+      if (typeof col === "number" && Number.isSafeInteger(col)) {
+        nativeCells.add(sheetName + ":" + row + ":" + col);
+      }
+    }
+    if (typeof metadata.formula === "string" && metadata.formula.trim()) nativeFormulas++;
   }
 
   const attachmentImages = attachments.filter((item) =>
@@ -709,6 +730,9 @@ function buildOfficeSourceInventory(
     headings,
     images: attachmentImages || contentImages,
     charts: attachmentCharts || contentCharts,
+    rows,
+    cells,
+    formulas,
   };
   const observedHeadings = sections.filter((section) =>
     section.metadata?.sourceNodeType === "heading" || section.metadata?.nativeRole === "heading",
@@ -721,6 +745,9 @@ function buildOfficeSourceInventory(
     headings: observedHeadings,
     images: assets.filter((asset) => asset.assetType === "image").length,
     charts: assets.filter((asset) => asset.assetType === "chart").length,
+    rows: nativeRows.size,
+    cells: nativeCells.size,
+    formulas: nativeFormulas,
   };
   const warnings: string[] = [];
   if (!complete) warnings.push("OfficeParser source inventory exceeded the safe AST traversal budget; inventory is incomplete.");
@@ -733,6 +760,15 @@ function buildOfficeSourceInventory(
   if (tables > 0 && nativeTableChunks === 0) {
     warnings.push("tables: source inventory found " + tables +
       " table(s), but no structured table chunks were produced.");
+  }
+  const isSpreadsheet = ["xlsx", "xlsm", "ods", "csv", "tsv"].includes(extension);
+  if (isSpreadsheet && cells > 0 && nativeCells.size === 0) {
+    warnings.push("spreadsheet cells: source inventory found " + cells +
+      " cells, but extracted chunks contain no cell coordinates.");
+  }
+  if (isSpreadsheet && formulas > nativeFormulas) {
+    warnings.push("spreadsheet formulas: source inventory found " + formulas +
+      " formulas, but extracted chunks exposed " + nativeFormulas + ".");
   }
   return { version: 1, format: extension, complete, visitedNodes, expected, observed, warnings };
 }
