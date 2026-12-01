@@ -17,6 +17,7 @@ import { TaskPlanSchema } from "./workflows/task-planning.js";
 type TaskPlan = z.infer<typeof TaskPlanSchema>;
 type WorkerKind = TaskPlan["steps"][number]["workerKind"];
 type WorkerContext = {
+  stepId: string;
   taskId: string;
   objective: string;
   request: string;
@@ -31,6 +32,7 @@ type WorkerContext = {
   hostBridge: HostBridgeClient;
   signal?: AbortSignal | undefined;
 };
+type WorkerBaseContext = Omit<WorkerContext, "stepId">;
 
 type WorkerRunner = (
   kind: WorkerKind,
@@ -122,6 +124,19 @@ async function runLocalAnalysisWorker(
       }
 
       offset += page.chunks.length;
+      await context.hostBridge.request("set_agent_task_step_status", {
+        stepId: context.stepId,
+        status: "running",
+        output: null,
+        checkpoint: {
+          documentId: document.documentId,
+          chunksProcessed: offset,
+          chunksTotal: page.total,
+          batchesCompleted: analyses.filter((batch) => batch.documentId === document.documentId).length,
+        },
+        errorCode: null,
+        errorMessage: null,
+      });
       if (!page.hasMore) break;
     }
   }
@@ -255,7 +270,7 @@ export async function executePlannedTask(
   }
   if (!hasWorker("verification")) throw new Error("Task plan is missing its mandatory verification step.");
 
-  const context: WorkerContext = {
+  const context: WorkerBaseContext = {
     taskId,
     objective: plan.objective,
     request: typeof manifestBefore.task.request === "string"
@@ -314,7 +329,8 @@ export async function executePlannedTask(
       stepId, status: "running", output: null, checkpoint: { worker: step.workerKind },
       errorCode: null, errorMessage: null,
     });
-    const output = await (options.workerRunner ?? runDefaultWorker)(step.workerKind, step, context);
+    const stepContext: WorkerContext = { ...context, stepId };
+    const output = await (options.workerRunner ?? runDefaultWorker)(step.workerKind, step, stepContext);
     const skipped = output.skipped === true;
     await taskHostRequest("set_agent_task_step_status", {
       stepId, status: skipped ? "skipped" : "completed",
