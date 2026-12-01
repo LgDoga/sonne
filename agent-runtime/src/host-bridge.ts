@@ -15,7 +15,8 @@ const HostMethodSchema = z.enum([
   "get_document_coverage_summary",
 ]);
 
-export type HostMethod = z.infer<typeof HostMethodSchema>;\nexport type HostBridge = ReturnType<typeof createHostBridge>;
+export type HostMethod = z.infer<typeof HostMethodSchema>;
+export type HostBridge = ReturnType<typeof createHostBridge>;
 
 export const HostResponseSchema = z.discriminatedUnion("ok", [
   z.object({
@@ -158,10 +159,8 @@ export function createHostBridge(options: HostBridgeOptions) {
 }
 
 
-export type HostBridgeClient = Pick<
-  ReturnType<typeof createHostBridge>,
-  "request"
->;
+export type HostBridge = Pick<ReturnType<typeof createHostBridge>, "request">;
+export type HostBridgeClient = HostBridge;
 
 /**
  * Binds host calls to the UUID assigned by Rust. Model-generated tool arguments
