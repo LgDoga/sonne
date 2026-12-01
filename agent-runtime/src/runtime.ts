@@ -33,7 +33,8 @@ type WorkerContext = {
       assetBlobSha256: string; sizeBytes: number;
     }>;
     archiveIncompleteCount: number;
-    ocrWarnings?: string[]; parserWarnings?: string[]; assetExtractionWarnings?: string[]; archiveWarnings?: string[];
+    ocrWarnings?: string[]; parserWarnings?: string[]; assetExtractionWarnings?: string[];
+    sourceInventoryWarnings?: string[]; archiveWarnings?: string[];
   }>;
   hostBridge: HostBridgeClient;
   signal?: AbortSignal | undefined;
@@ -219,6 +220,11 @@ async function runDefaultWorker(
         : { entries, incomplete, source: "sqlite-archive-index" };
     }
     case "verification": {
+      const inventoryWarnings = context.documents.flatMap((document) => document.sourceInventoryWarnings ?? []);
+      if (inventoryWarnings.length > 0) {
+        throw new Error("Independent source inventory detected incomplete extraction: " +
+          inventoryWarnings.slice(0, 12).join(" | "));
+      }
       const result = await context.hostBridge.request<{
         verifiedNow: number; failedNow: number;
         summary: { expected: number; verified: number; failed: number; unsupported: number; pending: number };

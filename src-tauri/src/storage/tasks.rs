@@ -661,6 +661,7 @@ impl Storage {
                 })
                 .collect::<Vec<_>>();
             let asset_warnings = read_warnings("assetExtractionWarnings");
+            let source_inventory_warnings = read_warnings("sourceInventoryWarnings");
             let mut archive_warnings = read_warnings("archiveWarnings");
             let archive_warnings_omitted = metadata
                 .get("archiveWarningsOmitted")
@@ -731,7 +732,7 @@ impl Storage {
             "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
             "imageAssetCount":m.7,"describedImageAssetCount":m.8,"visionDescribedImageAssetCount":m.9,"archiveEntryCount":m.10,"archiveIncompleteCount":m.11,
             "imageAssets":image_assets,
-            "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"archiveWarnings":archive_warnings}),
+            "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"sourceInventoryWarnings":source_inventory_warnings,"archiveWarnings":archive_warnings}),
             );
         }
         let mut steps = Vec::new();

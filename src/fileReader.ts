@@ -578,6 +578,165 @@ function getAstMetadata(ast: unknown): Record<string, unknown> {
   return {};
 }
 
+type OfficeSourceInventory = {
+  version: 1;
+  format: string;
+  complete: boolean;
+  visitedNodes: number;
+  expected: {
+    pages: number; sheets: number; slides: number; tables: number;
+    headings: number; images: number; charts: number;
+  };
+  observed: {
+    pages: number; sheets: number; slides: number; tables: number;
+    headings: number; images: number; charts: number;
+  };
+  warnings: string[];
+};
+
+function buildOfficeSourceInventory(
+  ast: unknown,
+  extension: string,
+  sections: IndexSection[],
+  chunks: IndexChunk[],
+  assets: ExtractedAsset[],
+): OfficeSourceInventory {
+  const root = ast as Record<string, unknown>;
+  const content = Array.isArray(root?.content) ? root.content : [];
+  const attachments = Array.isArray(root?.attachments) ? root.attachments : [];
+  const pageNumbers = new Set<number>();
+  const sheetNames = new Set<string>();
+  const slideNumbers = new Set<number>();
+  let pageNodes = 0;
+  let sheetNodes = 0;
+  let slideNodes = 0;
+  let tables = 0;
+  let headings = 0;
+  let contentImages = 0;
+  let contentCharts = 0;
+  let visitedNodes = 0;
+  let complete = true;
+  const seen = new WeakSet<object>();
+  const maxNodes = 500_000;
+  const maxDepth = 64;
+
+  const visit = (value: unknown, depth: number): void => {
+    if (!complete) return;
+    if (Array.isArray(value)) {
+      for (const child of value) {
+        visit(child, depth + 1);
+        if (!complete) break;
+      }
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    if (seen.has(value)) return;
+    seen.add(value);
+    visitedNodes++;
+    if (visitedNodes > maxNodes || depth > maxDepth) {
+      complete = false;
+      return;
+    }
+    const node = value as Record<string, unknown>;
+    const type = typeof node.type === "string" ? node.type.toLowerCase() : "";
+    const metadata = node.metadata && typeof node.metadata === "object"
+      ? node.metadata as Record<string, unknown>
+      : {};
+    if (type === "page" || type === "pdf_page") pageNodes++;
+    if (type === "sheet" || type === "worksheet") sheetNodes++;
+    if (type === "slide") slideNodes++;
+    if (type === "table") tables++;
+    if (type === "heading") headings++;
+    if (type === "image") contentImages++;
+    if (type === "chart") contentCharts++;
+    const page = metadata.pageNumber;
+    if (typeof page === "number" && Number.isSafeInteger(page) && page > 0) pageNumbers.add(page);
+    const sheet = metadata.sheetName;
+    if (typeof sheet === "string" && sheet.trim()) sheetNames.add(sheet.trim());
+    const slide = metadata.slideNumber;
+    if (typeof slide === "number" && Number.isSafeInteger(slide) && slide > 0) slideNumbers.add(slide);
+    for (const key of ["children", "notes", "comments"]) {
+      if (Array.isArray(node[key])) visit(node[key], depth + 1);
+    }
+  };
+  visit(content, 0);
+
+  const auxiliary = root?.auxiliary;
+  if (auxiliary && typeof auxiliary === "object") {
+    const parts = auxiliary as Record<string, unknown>;
+    for (const key of ["headers", "footers", "slideMasters"]) {
+      if (Array.isArray(parts[key])) visit(parts[key], 0);
+    }
+  }
+
+  const nativePages = new Set<number>();
+  const nativeSheets = new Set<string>();
+  const nativeSlides = new Set<number>();
+  let nativeTableChunks = 0;
+  for (const chunk of chunks) {
+    const metadata = chunk.metadata ?? {};
+    const page = metadata.pageNumber;
+    if (typeof page === "number" && Number.isSafeInteger(page) && page > 0) nativePages.add(page);
+    const sheet = metadata.sheetName;
+    if (typeof sheet === "string" && sheet.trim()) nativeSheets.add(sheet.trim());
+    const slide = metadata.slideNumber;
+    if (typeof slide === "number" && Number.isSafeInteger(slide) && slide > 0) nativeSlides.add(slide);
+    if (metadata.isTableChunk === true || chunk.chunkType === "table") nativeTableChunks++;
+  }
+
+  const attachmentImages = attachments.filter((item) =>
+    !!item && typeof item === "object" &&
+    (((item as Record<string, unknown>).type === "image") ||
+      (typeof (item as Record<string, unknown>).mimeType === "string" &&
+       ((item as Record<string, unknown>).mimeType as string).startsWith("image/"))),
+  ).length;
+  const attachmentCharts = attachments.filter((item) =>
+    !!item && typeof item === "object" && (item as Record<string, unknown>).type === "chart",
+  ).length;
+  const rootMetadata = root?.metadata && typeof root.metadata === "object"
+    ? root.metadata as Record<string, unknown>
+    : {};
+  const nativeProperties = rootMetadata.nativeProperties && typeof rootMetadata.nativeProperties === "object"
+    ? rootMetadata.nativeProperties as Record<string, unknown>
+    : {};
+  const metadataPageCount = [rootMetadata.pageCount, nativeProperties.pageCount]
+    .find((value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0);
+  const expected = {
+    pages: pageNumbers.size || (pageNodes > 0 ? pageNodes : metadataPageCount ?? 0),
+    sheets: sheetNames.size || sheetNodes,
+    slides: slideNumbers.size || slideNodes,
+    tables,
+    headings,
+    images: attachmentImages || contentImages,
+    charts: attachmentCharts || contentCharts,
+  };
+  const observedHeadings = sections.filter((section) =>
+    section.metadata?.sourceNodeType === "heading" || section.metadata?.nativeRole === "heading",
+  ).length;
+  const observed = {
+    pages: nativePages.size || sections.filter((section) => section.sectionType === "page").length,
+    sheets: nativeSheets.size || sections.filter((section) => section.sectionType === "sheet").length,
+    slides: nativeSlides.size || sections.filter((section) => section.sectionType === "slide").length,
+    tables: nativeTableChunks,
+    headings: observedHeadings,
+    images: assets.filter((asset) => asset.assetType === "image").length,
+    charts: assets.filter((asset) => asset.assetType === "chart").length,
+  };
+  const warnings: string[] = [];
+  if (!complete) warnings.push("OfficeParser source inventory exceeded the safe AST traversal budget; inventory is incomplete.");
+  for (const kind of ["pages", "sheets", "slides", "headings", "images", "charts"] as const) {
+    if (expected[kind] > observed[kind]) {
+      warnings.push(kind + ": source inventory expected " + expected[kind] +
+        ", but extraction exposed " + observed[kind] + ".");
+    }
+  }
+  if (tables > 0 && nativeTableChunks === 0) {
+    warnings.push("tables: source inventory found " + tables +
+      " table(s), but no structured table chunks were produced.");
+  }
+  return { version: 1, format: extension, complete, visitedNodes, expected, observed, warnings };
+}
+
 type OfficeAssetExtraction = {
   assets: ExtractedAsset[];
   warnings: string[];
@@ -1242,11 +1401,21 @@ async function extractStoredFile(
     if (nativeWarnings.length) metadata.chunkingWarnings = nativeWarnings;
     if (assetExtraction.warnings.length) metadata.assetExtractionWarnings = assetExtraction.warnings;
 
+    const indexedSections = [...sections, ...nativeSections];
+    const indexedChunks = nativeChunks.length ? nativeChunks : splitIntoChunks(result.value);
+    const sourceInventory = buildOfficeSourceInventory(
+      ast, extension, indexedSections, indexedChunks, assetExtraction.assets,
+    );
+    metadata.sourceInventory = sourceInventory;
+    if (sourceInventory.warnings.length) {
+      metadata.sourceInventoryWarnings = sourceInventory.warnings;
+    }
+
     return {
       type,
       content: result.value,
-      sections: [...sections, ...nativeSections],
-      chunks: nativeChunks.length ? nativeChunks : splitIntoChunks(result.value),
+      sections: indexedSections,
+      chunks: indexedChunks,
       assets: assetExtraction.assets,
       metadata,
     };
