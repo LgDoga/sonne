@@ -2402,6 +2402,57 @@ mod tests {
     }
 
     #[test]
+    fn canonical_verification_rejects_evidence_that_no_longer_matches_source() {
+        let (_directory, mut storage) = test_storage();
+        let blob_hash = "d".repeat(64);
+        storage.connection.execute(
+            "INSERT INTO blobs (sha256,relative_path,original_size,stored_size,created_at,last_accessed_at)
+             VALUES (?1,'dd/verify.blob',32,32,1,1)", [&blob_hash]
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO extracted_documents
+             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
+             VALUES ('doc-verify-source',?1,'test','1','completed',1,1)", [&blob_hash]
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO document_chunks
+             (id,document_id,ordinal,content,chunk_type,metadata_json)
+             VALUES ('chunk-verify-source','doc-verify-source',0,'Original source text','text','{}')", []
+        ).unwrap();
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None
+        ).unwrap();
+        storage.upsert_document_coverage_units_record(
+            &task.id,
+            "doc-verify-source",
+            &[CoverageUnitInput {
+                unit_key: "chunk-verify-source".into(),
+                unit_kind: "text".into(),
+                source_locator: serde_json::json!({"source":"document_chunk","chunkId":"chunk-verify-source"}),
+                required: true,
+            }],
+        ).unwrap();
+        storage.save_document_evidence_record(
+            &task.id,
+            "doc-verify-source",
+            "chunk-verify-source",
+            "document_chunk",
+            Some("Original source text"),
+            Some(&serde_json::json!({"chunkId":"chunk-verify-source"})),
+            None,
+        ).unwrap();
+        storage.connection.execute(
+            "UPDATE document_chunks SET content='Changed source text' WHERE id='chunk-verify-source'", []
+        ).unwrap();
+
+        let result = storage.verify_task_document_coverage_record(&task.id).unwrap();
+        assert_eq!(result["verifiedNow"], 0);
+        assert_eq!(result["failedNow"], 1);
+        assert_eq!(result["summary"]["verified"], 0);
+        assert_eq!(result["summary"]["failed"], 1);
+    }
+
+    #[test]
     fn coverage_evidence_and_verification_are_reconciled_without_summaries() {
         let (_directory, mut storage) = test_storage();
         let blob_hash = "a".repeat(64);
