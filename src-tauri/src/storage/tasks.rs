@@ -1,4 +1,6 @@
 use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -18,6 +20,8 @@ const MAX_LOCATOR_JSON_BYTES: usize = 256 * 1024;
 const MAX_EVIDENCE_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_COVERAGE_UNITS_PER_OPERATION: usize = 500;
 const MAX_TASK_PAGE_SIZE: i64 = 200;
+const MAX_AGENT_ASSET_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_AGENT_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -354,7 +358,7 @@ fn task_document_ids(
                 )
               )
             UNION SELECT ae.nested_document_id, docs.depth+1 FROM archive_entries ae
-            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<3
+            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<32
         ) SELECT DISTINCT id FROM docs ORDER BY id"
     ).map_err(|e|format!("Prepare task documents: {e}"))?;
     let rows = statement
@@ -614,11 +618,17 @@ impl Storage {
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'),
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'
                AND (a.metadata_json LIKE '%visionDescription%' OR a.metadata_json LIKE '%ocrText%' OR a.metadata_json LIKE '%altText%')),
-             (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image' AND a.metadata_json LIKE '%visionDescription%'),
+             (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'
+               AND (a.metadata_json LIKE '%visionDescription%' OR EXISTS (
+                 SELECT 1 FROM document_evidence e
+                 WHERE e.task_id = ?2 AND e.document_id = d.id
+                   AND e.unit_key = 'asset-' || a.id
+                   AND e.evidence_kind = 'vision_description'
+               ))),
               (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id),
               (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
                (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
-             FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",[&id],
+             FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",params![&id, task_id],
              |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?)))
              .map_err(|e|format!("Inspect document {id}: {e}"))?;
             let metadata =
@@ -651,6 +661,7 @@ impl Storage {
                 })
                 .collect::<Vec<_>>();
             let asset_warnings = read_warnings("assetExtractionWarnings");
+            let source_inventory_warnings = read_warnings("sourceInventoryWarnings");
             let mut archive_warnings = read_warnings("archiveWarnings");
             let archive_warnings_omitted = metadata
                 .get("archiveWarningsOmitted")
@@ -661,11 +672,79 @@ impl Storage {
                     "{archive_warnings_omitted} additional archive warnings were omitted"
                 ));
             }
+            let mut image_assets = Vec::new();
+            {
+                let mut assets = self
+                    .connection
+                    .prepare(
+                        "SELECT a.id, a.mime_type, a.file_name, a.ordinal, a.metadata_json,
+                            b.sha256, b.original_size,
+                            (SELECT e.content_text FROM document_evidence e
+                             WHERE e.task_id = ?2 AND e.document_id = a.document_id
+                               AND e.unit_key = 'asset-' || a.id
+                               AND e.evidence_kind = 'vision_description'
+                             ORDER BY e.created_at DESC LIMIT 1),
+                            (SELECT e.structured_content_json FROM document_evidence e
+                             WHERE e.task_id = ?2 AND e.document_id = a.document_id
+                               AND e.unit_key = 'asset-' || a.id
+                               AND e.evidence_kind = 'vision_description'
+                             ORDER BY e.created_at DESC LIMIT 1)
+                     FROM document_assets a
+                     JOIN blobs b ON b.sha256 = a.blob_sha256
+                     WHERE a.document_id = ?1 AND a.asset_type = 'image'
+                     ORDER BY a.ordinal, a.id",
+                    )
+                    .map_err(|error| format!("Prepare task image assets: {error}"))?;
+                let rows = assets
+                    .query_map(params![&id, task_id], |row| {
+                        let metadata_json: Option<String> = row.get(4)?;
+                        let mut metadata = metadata_json
+                            .as_deref()
+                            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                        if let Some(description) = row.get::<_, Option<String>>(7)? {
+                            if let Some(object) = metadata.as_object_mut() {
+                                object
+                                    .insert("visionDescription".into(), Value::String(description));
+                                if let Some(structured) = row
+                                    .get::<_, Option<String>>(8)?
+                                    .as_deref()
+                                    .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                                {
+                                    if let Some(model) = structured.get("model") {
+                                        object.insert("visionModel".into(), model.clone());
+                                    }
+                                    if let Some(version) = structured.get("promptVersion") {
+                                        object
+                                            .insert("visionPromptVersion".into(), version.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Ok(serde_json::json!({
+                            "assetId": row.get::<_, String>(0)?,
+                            "mimeType": row.get::<_, Option<String>>(1)?,
+                            "fileName": row.get::<_, Option<String>>(2)?,
+                            "ordinal": row.get::<_, i64>(3)?,
+                            "metadata": metadata,
+                            "assetBlobSha256": row.get::<_, String>(5)?,
+                            "sizeBytes": row.get::<_, i64>(6)?
+                        }))
+                    })
+                    .map_err(|error| format!("Query task image assets: {error}"))?;
+                image_assets = rows
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| format!("Read task image assets: {error}"))?;
+            }
             documents.push(
                 serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
             "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
             "imageAssetCount":m.7,"describedImageAssetCount":m.8,"visionDescribedImageAssetCount":m.9,"archiveEntryCount":m.10,"archiveIncompleteCount":m.11,
-            "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"archiveWarnings":archive_warnings}),
+            "imageAssets":image_assets,
+            "sourceInventory":metadata.get("sourceInventory").cloned().unwrap_or(Value::Null),
+            "spreadsheetRanges":metadata.get("spreadsheetRanges").cloned().unwrap_or(Value::Null),
+            "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"sourceInventoryWarnings":source_inventory_warnings,"archiveWarnings":archive_warnings}),
             );
         }
         let mut steps = Vec::new();
@@ -2533,6 +2612,81 @@ pub fn dispatch_agent_host_request(
             params.get("offset").and_then(Value::as_i64).unwrap_or(0),
             params.get("limit").and_then(Value::as_i64).unwrap_or(20),
         )?,
+        "read_task_document_asset_chunk" => {
+            let document_id = host_required_string(&params, "documentId")?;
+            let asset_id = host_required_string(&params, "assetId")?;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let allowed_documents = task_document_ids(&storage.connection, assigned_task_id)?;
+            if !allowed_documents.iter().any(|id| id == document_id) {
+                return Err("Image asset is outside the assigned task document scope".into());
+            }
+            let (relative_path, mime_type, expected_size, asset_hash): (
+                String,
+                Option<String>,
+                u64,
+                String,
+            ) = storage
+                .connection
+                .query_row(
+                    "SELECT b.relative_path, a.mime_type, b.original_size, b.sha256
+                     FROM document_assets a
+                     JOIN extracted_documents d ON d.id = a.document_id
+                     JOIN blobs b ON b.sha256 = a.blob_sha256
+                     WHERE a.id = ?1 AND a.document_id = ?2
+                       AND a.asset_type = 'image' AND d.status = 'completed'",
+                    params![asset_id, document_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get::<_, i64>(2)? as u64,
+                            row.get(3)?,
+                        ))
+                    },
+                )
+                .map_err(|error| format!("Cannot resolve task image asset: {error}"))?;
+            if expected_size == 0 || expected_size > MAX_AGENT_ASSET_BYTES {
+                return Err(format!(
+                    "Image asset size {expected_size} is outside the supported 1..={MAX_AGENT_ASSET_BYTES} byte range"
+                ));
+            }
+            if offset >= expected_size {
+                return Err("Image asset read offset is at or beyond end of file".into());
+            }
+            let path = storage.resolve_blob_path(&relative_path)?;
+            let mut file = File::open(path)
+                .map_err(|error| format!("Cannot open task image asset: {error}"))?;
+            let actual_size = file
+                .metadata()
+                .map_err(|error| format!("Cannot inspect task image asset: {error}"))?
+                .len();
+            if actual_size != expected_size {
+                return Err("Image asset size differs from its registered blob metadata".into());
+            }
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|error| format!("Cannot seek task image asset: {error}"))?;
+            let remaining = (expected_size - offset) as usize;
+            let mut bytes = vec![0_u8; remaining.min(MAX_AGENT_ASSET_CHUNK_BYTES)];
+            let read = file
+                .read(&mut bytes)
+                .map_err(|error| format!("Cannot read task image asset: {error}"))?;
+            bytes.truncate(read);
+            if bytes.is_empty() {
+                return Err("Image asset read returned an empty chunk before EOF".into());
+            }
+            serde_json::json!({
+                "documentId": document_id,
+                "assetId": asset_id,
+                "offset": offset,
+                "totalBytes": expected_size,
+                "nextOffset": offset + bytes.len() as u64,
+                "hasMore": (offset + bytes.len() as u64) < expected_size,
+                "mimeType": mime_type,
+                "assetBlobSha256": asset_hash,
+                "bytes": bytes
+            })
+        }
+
         "inventory_task_document_coverage" => {
             storage.inventory_task_document_coverage_record(assigned_task_id)?
         }

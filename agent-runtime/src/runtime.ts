@@ -12,6 +12,7 @@ import { CoverageManifestSchema } from "./tools/coverage-manifest.js";
 import { Agent } from "@mastra/core/agent";
 import { createLocalLanguageModel } from "./local-gateway.js";
 import { TaskPlanSchema, validatePlan } from "./workflows/task-planning.js";
+import { runVisionWorker } from "./workers/vision.js";
 
 
 type TaskPlan = z.infer<typeof TaskPlanSchema>;
@@ -26,8 +27,22 @@ type WorkerContext = {
     documentId: string; chunkCount: number; tableCount: number;
     tableChunkCount: number; assetCount: number; imageAssetCount: number;
     describedImageAssetCount: number; visionDescribedImageAssetCount: number; archiveEntryCount: number;
+    imageAssets: Array<{
+      assetId: string; mimeType: string | null; fileName: string | null;
+      ordinal: number; metadata: Record<string, unknown> | null;
+      assetBlobSha256: string; sizeBytes: number;
+    }>;
+    sourceInventory?: {
+      version: number; format: string; complete: boolean; visitedNodes: number;
+      expected: Record<string, number>; observed: Record<string, number>; warnings: string[];
+    } | null;
+    spreadsheetRanges?: Array<{
+      sheetName: string; range: string; minRow: number; maxRow: number;
+      minColumn: number; maxColumn: number; cells: number; formulas: number;
+    }> | null;
     archiveIncompleteCount: number;
-    ocrWarnings?: string[]; parserWarnings?: string[]; assetExtractionWarnings?: string[]; archiveWarnings?: string[];
+    ocrWarnings?: string[]; parserWarnings?: string[]; assetExtractionWarnings?: string[];
+    sourceInventoryWarnings?: string[]; archiveWarnings?: string[];
   }>;
   hostBridge: HostBridgeClient;
   signal?: AbortSignal | undefined;
@@ -166,30 +181,37 @@ async function runDefaultWorker(
       return runLocalAnalysisWorker("data", context, step);
     case "vision": {
       const images = context.documents.reduce((sum, document) => sum + document.imageAssetCount, 0);
-      const described = context.documents.reduce((sum, document) => sum + document.describedImageAssetCount, 0);
-      const visionDescribed = context.documents.reduce((sum, document) => sum + document.visionDescribedImageAssetCount, 0);
-      const ocrWarnings = context.documents.flatMap((document) => document.ocrWarnings ?? []);
       const parserWarnings = context.documents.flatMap((document) => document.parserWarnings ?? []);
       const incompleteParserWarnings = parserWarnings.filter((warning) =>
         /OCR_FAILED|OCR_REQUIRES_ATTACHMENTS|IMAGE_EXTRACTION_FAILED|IMAGE_PROCESSING_FAILED|ATTACHMENT_EXTRACTION_FAILED|PDF_ASSET_UNAVAILABLE|PDF_CONTENT_LIMIT_EXCEEDED|PDF_FONT_UNMAPPED|PDF_TEXT_ENCODING_SUSPECT/i.test(warning),
       );
+      const ocrWarnings = context.documents.flatMap((document) => document.ocrWarnings ?? []);
       const assetWarnings = context.documents.flatMap((document) => document.assetExtractionWarnings ?? []);
-      if (incompleteParserWarnings.length > 0) {
-        throw new Error("The parser reported missing or degraded document content: " + incompleteParserWarnings.slice(0, 5).join(" | "));
+      if (incompleteParserWarnings.length > 0 || ocrWarnings.length > 0 || assetWarnings.length > 0) {
+        throw new Error("Vision cannot certify full image coverage while extraction warnings remain: " +
+          [...incompleteParserWarnings, ...ocrWarnings, ...assetWarnings].slice(0, 8).join(" | "));
       }
-      if (ocrWarnings.length > 0) {
-        throw new Error("OCR completed with non-fatal parser warnings; full evidence coverage is not established: " + ocrWarnings.slice(0, 5).join(" | "));
+      const result = await runVisionWorker({
+        documents: context.documents,
+        hostBridge: context.hostBridge,
+        signal: context.signal,
+        onProgress: async (progress) => {
+          await context.hostBridge.request("set_agent_task_step_status", {
+            stepId: context.stepId,
+            status: "running",
+            output: null,
+            checkpoint: progress,
+            errorCode: null,
+            errorMessage: null,
+          });
+        },
+      });
+      if (result.expected !== images) {
+        throw new Error("Vision worker image inventory does not match the canonical document manifest.");
       }
-      if (assetWarnings.length > 0) {
-        throw new Error("One or more embedded assets were not extracted: " + assetWarnings.slice(0, 5).join(" | "));
-      }
-      if (images > 0 && visionDescribed < images) {
-        throw new Error("Vision review incomplete: " + (images - visionDescribed) +
-          " embedded images have not received a persisted Vision description (OCR/alt text alone is not visual analysis).");
-      }
-      return images === 0
-        ? { skipped: true, reason: "No embedded images were inventoried.", images: 0, described: 0 }
-        : { images, described, source: "persisted-ocr-alt-text-or-vision-evidence" };
+      return result.expected === 0
+        ? { skipped: true, reason: "No embedded images were inventoried.", ...result }
+        : { ...result, source: "local-ollama-vision", complete: true };
     }
     case "archive": {
       const entries = context.documents.reduce((sum, document) => sum + document.archiveEntryCount, 0);
@@ -206,16 +228,34 @@ async function runDefaultWorker(
         : { entries, incomplete, source: "sqlite-archive-index" };
     }
     case "verification": {
+      const inventoryWarnings = context.documents.flatMap((document) => document.sourceInventoryWarnings ?? []);
       const result = await context.hostBridge.request<{
         verifiedNow: number; failedNow: number;
         summary: { expected: number; verified: number; failed: number; unsupported: number; pending: number };
       }>("verify_task_document_coverage", {});
+      if (inventoryWarnings.length > 0) {
+        throw new Error("Independent source inventory detected incomplete extraction: " +
+          inventoryWarnings.slice(0, 12).join(" | ") +
+          ". Evidence coverage: expected=" + result.summary.expected +
+          ", verified=" + result.summary.verified + ", failed=" + result.summary.failed +
+          ", unsupported=" + result.summary.unsupported + ", pending=" + result.summary.pending + ".");
+      }
       if (result.failedNow > 0 || result.summary.expected === 0 ||
           result.summary.verified !== result.summary.expected - result.summary.unsupported ||
           result.summary.failed > 0 || result.summary.pending > 0 || result.summary.unsupported > 0) {
         throw new Error("Final evidence verification is incomplete.");
       }
-      return { ...result.summary, verifiedNow: result.verifiedNow, evidenceBacked: true, complete: true };
+      return {
+        ...result.summary,
+        verifiedNow: result.verifiedNow,
+        sourceInventory: context.documents.map((document) => ({
+          documentId: document.documentId,
+          inventory: document.sourceInventory ?? null,
+          spreadsheetRanges: document.spreadsheetRanges ?? [],
+        })),
+        evidenceBacked: true,
+        complete: true,
+      };
     }
   }
   throw new Error("Unsupported task worker kind: " + String(kind));

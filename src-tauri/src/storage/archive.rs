@@ -16,7 +16,7 @@ use super::Storage;
 pub(super) const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 pub(super) const MAX_ARCHIVE_TOTAL_SIZE: u64 = 1024 * 1024 * 1024;
 pub(super) const MAX_ARCHIVE_ENTRY_SIZE: u64 = 512 * 1024 * 1024;
-pub(super) const MAX_NESTED_ARCHIVE_DEPTH: u8 = 2;
+pub(super) const MAX_NESTED_ARCHIVE_DEPTH: u8 = 32;
 
 #[derive(Debug)]
 pub(super) struct ArchiveBudget {
