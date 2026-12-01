@@ -1080,7 +1080,7 @@ async function extractStoredArchive(
   ): Promise<void> => {
     throwIfAborted(signal);
     if (stop) return;
-    if (depth > 3) {
+    if (depth > 32) {
       warn(`Перевищено глибину вкладених архівів: ${parentPath || attachment.fileName}`);
       return;
     }

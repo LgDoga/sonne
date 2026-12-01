@@ -358,7 +358,7 @@ fn task_document_ids(
                 )
               )
             UNION SELECT ae.nested_document_id, docs.depth+1 FROM archive_entries ae
-            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<3
+            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<32
         ) SELECT DISTINCT id FROM docs ORDER BY id"
     ).map_err(|e|format!("Prepare task documents: {e}"))?;
     let rows = statement
