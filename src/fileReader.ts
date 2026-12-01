@@ -1438,6 +1438,11 @@ function subscribeToStoredAttachmentProcessing(
   entry: SharedStoredAttachmentProcessing,
   attachment: StoredAttachmentInput,
 ): Promise<StoredAttachmentProcessingResult> {
+  if (entry.controller.signal.aborted) {
+    return Promise.reject(
+      entry.controller.signal.reason ?? new DOMException("Операцію скасовано", "AbortError"),
+    );
+  }
   try {
     throwIfAborted(attachment.signal);
   } catch (error) {
