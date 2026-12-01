@@ -1,4 +1,5 @@
 import { mkdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { createMastraRuntime } from "./mastra.js";
 import type { HostBridgeClient } from "./host-bridge.js";
 import {
@@ -8,11 +9,159 @@ import {
 } from "./config.js";
 import { CoverageManifestSchema } from "./tools/coverage-manifest.js";
 
+
+async function executePlannedTask(taskId: string, planResult: unknown) {
+  const manifestBefore = await taskHostRequest<{
+    task: { status: string; cancelRequested: boolean };
+    steps: Array<{ stepId: string; stepKey: string; workerKind: string; status: string }>;
+  }>("get_task_execution_manifest", { taskId });
+  if (manifestBefore.task.cancelRequested) throw new Error("Task cancellation requested.");
+  if (manifestBefore.task.status === "planning") {
+    await taskHostRequest("set_agent_task_status", {
+      taskId, status: "running", errorCode: null, errorMessage: null,
+    });
+  }
+
+  const inventory = await taskHostRequest<{
+    expected: number; processed: number; verified: number;
+    failed: number; unsupported: number; pending: number;
+  }>("inventory_task_document_coverage", { taskId });
+
+  const manifest = await taskHostRequest<{
+    documents: Array<{
+      documentId: string; chunkCount: number; tableCount: number;
+      tableChunkCount: number; assetCount: number; imageAssetCount: number;
+      describedImageAssetCount: number; archiveEntryCount: number;
+      archiveIncompleteCount: number;
+    }>;
+    steps: Array<{ stepId: string; stepKey: string; workerKind: string; status: string }>;
+    coverage: { expected: number; verified: number; failed: number; unsupported: number; pending: number };
+    task: { cancelRequested: boolean };
+  }>("get_task_execution_manifest", { taskId });
+
+  const requiredWorkers = [
+    { kind: "document", key: "worker-document", title: "Document extraction review" },
+    { kind: "vision", key: "worker-vision", title: "Image and Vision review" },
+    { kind: "data", key: "worker-data", title: "Table and structured data review" },
+    { kind: "archive", key: "worker-archive", title: "Archive completeness review" },
+    { kind: "verification", key: "worker-verification", title: "Evidence and coverage verification" },
+  ] as const;
+
+  let previousKey: string | null = null;
+  const workerSteps = [];
+  for (const [ordinal, worker] of requiredWorkers.entries()) {
+    const idempotencyKey = createHash("sha256")
+      .update(taskId + "\0" + worker.key).digest("hex");
+    const stored = await taskHostRequest<{ stepId: string }>("upsert_agent_task_step", {
+      taskId, stepKey: worker.key, workerKind: worker.kind, ordinal,
+      idempotencyKey, dependencies: previousKey ? [previousKey] : [],
+      input: { title: worker.title, source: "canonical-file-engine" }, maxAttempts: 3,
+    });
+    workerSteps.push({ ...worker, stepId: stored.stepId });
+    previousKey = worker.key;
+  }
+
+  const outputs: Array<{ worker: string; status: string; output: unknown }> = [];
+  for (const worker of workerSteps) {
+    const current = await taskHostRequest<{
+      task: { cancelRequested: boolean };
+    }>("get_task_execution_manifest", { taskId });
+    if (current.task.cancelRequested) {
+      await taskHostRequest("set_agent_task_status", {
+        taskId, status: "cancelled", errorCode: "cancelled", errorMessage: "Cancellation requested",
+      });
+      throw new Error("Task cancellation requested.");
+    }
+
+    await taskHostRequest("set_agent_task_step_status", {
+      taskId, stepId: worker.stepId, status: "running",
+      output: null, checkpoint: { worker: worker.kind }, errorCode: null, errorMessage: null,
+    });
+
+    let output: Record<string, unknown>;
+    let skipped = false;
+    switch (worker.kind) {
+      case "document": {
+        const chunks = manifest.documents.reduce((n, d) => n + d.chunkCount, 0);
+        if (manifest.documents.length === 0 || chunks === 0) {
+          throw new Error("Document worker found no completed extracted document chunks.");
+        }
+        output = { documents: manifest.documents.length, chunks, source: "sqlite-file-engine" };
+        break;
+      }
+      case "vision": {
+        const images = manifest.documents.reduce((n, d) => n + d.imageAssetCount, 0);
+        const described = manifest.documents.reduce((n, d) => n + d.describedImageAssetCount, 0);
+        skipped = images === 0;
+        if (images > 0 && described < images) {
+          throw new Error("Vision review incomplete: " + (images - described) +
+            " embedded images have no OCR, alt text, or persisted Vision description.");
+        }
+        output = { images, described, source: "persisted-vision-metadata" };
+        break;
+      }
+      case "data": {
+        const tables = manifest.documents.reduce((n, d) => n + d.tableCount, 0);
+        const chunks = manifest.documents.reduce((n, d) => n + d.tableChunkCount, 0);
+        skipped = tables === 0 && chunks === 0;
+        output = { tableSections: tables, structuredChunks: chunks, source: "sqlite-file-engine" };
+        break;
+      }
+      case "archive": {
+        const entries = manifest.documents.reduce((n, d) => n + d.archiveEntryCount, 0);
+        const incomplete = manifest.documents.reduce((n, d) => n + d.archiveIncompleteCount, 0);
+        skipped = entries === 0;
+        if (incomplete > 0) {
+          throw new Error("Archive review found " + incomplete + " incomplete or unsupported entries.");
+        }
+        output = { entries, incomplete, source: "sqlite-archive-index" };
+        break;
+      }
+      case "verification": {
+        const coverage = manifest.coverage;
+        if (coverage.expected === 0 || coverage.verified !== coverage.expected ||
+            coverage.failed > 0 || coverage.unsupported > 0 || coverage.pending > 0) {
+          throw new Error("Coverage verification failed: expected=" + coverage.expected +
+            ", verified=" + coverage.verified + ", failed=" + coverage.failed +
+            ", unsupported=" + coverage.unsupported + ", pending=" + coverage.pending);
+        }
+        output = { ...coverage, evidenceBacked: true, complete: true };
+        break;
+      }
+    }
+
+    await taskHostRequest("set_agent_task_step_status", {
+      taskId, stepId: worker.stepId, status: skipped ? "skipped" : "completed",
+      output, checkpoint: null, errorCode: null, errorMessage: null,
+    });
+    outputs.push({ worker: worker.kind, status: skipped ? "skipped" : "completed", output });
+  }
+
+  await taskHostRequest("set_agent_task_status", {
+    taskId, status: "verifying", errorCode: null, errorMessage: null,
+  });
+  const finalManifest = await taskHostRequest<{
+    coverage: { expected: number; verified: number; failed: number; unsupported: number; pending: number };
+  }>("get_task_execution_manifest", { taskId });
+  const coverage = finalManifest.coverage;
+  if (coverage.expected === 0 || coverage.verified !== coverage.expected ||
+      coverage.failed > 0 || coverage.unsupported > 0 || coverage.pending > 0) {
+    throw new Error("Final evidence coverage is incomplete.");
+  }
+  const completed = await taskHostRequest("set_agent_task_status", {
+    taskId, status: "completed", errorCode: null, errorMessage: null,
+  });
+  return { taskId, status: "completed", plan: planResult, inventory, outputs, coverage, completed };
+}
+
 function asErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 export async function createRuntime(hostBridge: HostBridgeClient) {
+  const taskHostRequest = <T = unknown>(method: Parameters<HostBridgeClient["request"]>[0], params: Record<string, unknown>) =>
+    hostBridge.request<T>(method, params);
+
   const dataDirectory = getDataDirectory();
   const configuredModel = getModelName();
   await mkdir(dataDirectory, { recursive: true });
@@ -120,7 +269,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       if (result.status !== "success") {
         throw new Error("Task planning workflow did not complete: " + result.status);
       }
-      return result.result;
+      return await executePlannedTask(taskId, result.result);
     },
 
     async taskPlanningStatus(taskId: string) {
