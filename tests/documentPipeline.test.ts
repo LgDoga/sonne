@@ -3,6 +3,7 @@ import test from "node:test";
 import { mapOfficeChunksToIndex } from "../src/documentChunking.ts";
 import { encodeExtractedDocumentBinaryPayload } from "../src/documentBinaryIpc.ts";
 import { createAstAssetSectionResolver } from "../src/officeAssetMapping.ts";
+import { AbortableQueue } from "../src/abortableQueue.ts";
 
 test("OfficeParser chunks retain page and heading provenance", () => {
   const result = mapOfficeChunksToIndex([{ text: "Revenue increased.", metadata: { pageNumber: 2, closestHeading: "Results" }, startIndex: 12, endIndex: 31 }]);
@@ -76,4 +77,25 @@ test("repeated Office attachment names resolve to distinct section occurrences",
   assert.equal(resolveSection("duplicate.png"), "ast-0");
   assert.equal(resolveSection("duplicate.png"), "ast-1");
   assert.equal(resolveSection("duplicate.png"), null);
+});
+
+
+test("aborting a queued extraction removes it without blocking the FIFO queue", async () => {
+  const queue = new AbortableQueue(1);
+  let releaseFirst!: () => void;
+  let secondStarted = false;
+  const first = queue.run(() => new Promise<void>((resolve) => { releaseFirst = resolve; }));
+  const controller = new AbortController();
+  const second = queue.run(async () => { secondStarted = true; }, controller.signal);
+  assert.equal(queue.activeCount, 1);
+  assert.equal(queue.pendingCount, 1);
+
+  controller.abort();
+  await assert.rejects(second, /Операцію скасовано/);
+  assert.equal(queue.pendingCount, 0);
+  assert.equal(secondStarted, false);
+
+  releaseFirst();
+  await first;
+  assert.equal(queue.activeCount, 0);
 });
