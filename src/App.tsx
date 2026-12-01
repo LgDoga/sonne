@@ -697,6 +697,46 @@ export function App() {
       active = false;
     };
   }, []);
+  useEffect(() => {
+    let active = true;
+    async function resumeInterruptedAgentTasks() {
+      try {
+        const tasks = await invoke<Array<{ id: string; status: string; plan: unknown }>>(
+          "list_recoverable_agent_tasks",
+          { limit: 25 },
+        );
+        for (const task of tasks) {
+          if (!active) return;
+          if (!task.plan || !["planning", "running", "verifying"].includes(task.status)) continue;
+          let resumed = false;
+          for (let attempt = 0; attempt < 5 && active; attempt += 1) {
+            try {
+              const result = await invoke<{ status: string }>(
+                "agent_runtime_execute_task",
+                { taskId: task.id },
+              );
+              if (result.status === "already_running" || result.status === "completed") resumed = true;
+              else resumed = result.status === "completed";
+              break;
+            } catch (error) {
+              if (attempt === 4) throw error;
+              await new Promise((resolve) => setTimeout(resolve, 1500));
+            }
+          }
+          if (resumed) {
+            console.info("[Sonne Agent] Відновлено перервану задачу:", task.id);
+          }
+        }
+      } catch (error) {
+        console.warn("[Sonne Agent] Не вдалося відновити перервані задачі:", error);
+      }
+    }
+    void resumeInterruptedAgentTasks();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [modelActivity, setModelActivity] = useState<{
