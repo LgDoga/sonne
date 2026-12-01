@@ -1,0 +1,38 @@
+name: Agent Runtime
+
+on:
+  push:
+    branches:
+      - work/mastra-orchestrator-spike-20261201
+    paths:
+      - "agent-runtime/**"
+      - ".github/workflows/agent-runtime.yml"
+  pull_request:
+    branches:
+      - work/mastra-orchestrator-spike-20261201
+    paths:
+      - "agent-runtime/**"
+      - ".github/workflows/agent-runtime.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.12.0"
+      - name: Install agent runtime dependencies
+        working-directory: agent-runtime
+        run: npm install --no-audit --no-fund
+      - name: Run tests and TypeScript build
+        working-directory: agent-runtime
+        run: npm run check
+      - name: Audit production dependencies
+        working-directory: agent-runtime
+        run: npm audit --omit=dev --audit-level=high
