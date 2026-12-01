@@ -1,0 +1,27 @@
+{
+  "name": "@sonne/agent-runtime",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.12.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "test": "tsx --test test/*.test.ts",
+    "check": "npm run test && npm run build"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "3.0.96",
+    "@mastra/core": "1.86.0",
+    "@mastra/libsql": "1.32.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "tsx": "4.20.6",
+    "typescript": "6.0.3"
+  }
+}
