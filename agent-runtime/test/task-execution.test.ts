@@ -141,6 +141,19 @@ test("fails closed when the persisted plan omits Vision review for embedded imag
   );
 });
 
+test("fails closed when OCR exists but an embedded image lacks a Vision description", async () => {
+  const { bridge } = fakeHost({ images: 1, described: 1, visionDescribed: 0 });
+  await assert.rejects(
+    executePlannedTask(
+      "task-1",
+      makePlan(["document", "vision", "data", "archive", "verification"]),
+      bridge,
+      { generateAnalysis: async () => "Source-grounded document analysis." },
+    ),
+    /persisted Vision description/,
+  );
+});
+
 test("fails closed when any required coverage unit is not verified", async () => {
   const { bridge } = fakeHost({ failed: 1 });
   await assert.rejects(
