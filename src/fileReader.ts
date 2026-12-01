@@ -29,6 +29,34 @@ export type ReadFileResult = {
 
 const RESOURCE_ROOT = "/resources";
 
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Операцію скасовано", "AbortError");
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortReason(signal));
+    };
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { cleanup(); resolve(value); },
+      (error: unknown) => { cleanup(); reject(error); },
+    );
+  });
+}
+
 const PDF_WORKER = `${RESOURCE_ROOT}/pdfjs/pdf.worker.min.mjs`;
 const PDF_CMAPS = `${RESOURCE_ROOT}/pdfjs/cmaps/`;
 const PDF_DECODERS = `${RESOURCE_ROOT}/pdfjs/wasm/`;
@@ -168,7 +196,7 @@ async function readImageFile(file: File, signal?: AbortSignal): Promise<string> 
 
   let recognitionTimer: ReturnType<typeof setTimeout> | undefined;
   let termination: Promise<void> | undefined;
-  const terminateWorker = () => termination ??= worker.terminate();
+  const terminateWorker = () => termination ??= worker.terminate().then(() => undefined);
   const terminateOnAbort = () => { void terminateWorker(); };
   signal?.addEventListener("abort", terminateOnAbort, { once: true });
   try {
