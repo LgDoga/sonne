@@ -50,7 +50,18 @@ test("model name validation rejects control characters", () => {
   assert.throws(() => getModelName({ SONNE_AGENT_MODEL: "bad\nmodel" }), /invalid/i);
 });
 
-test("Mastra uses its own file-backed runtime database", () => {
+test("cloud-backed Ollama model tags are rejected", () => {
+  assert.throws(
+    () => getModelName({ SONNE_AGENT_MODEL: "gemma4:cloud" }),
+    /cloud-backed.*disabled/i,
+  );
+  assert.throws(
+    () => getModelName({ SONNE_AGENT_MODEL: "qwen3-cloud" }),
+    /cloud-backed.*disabled/i,
+  );
+});
+
+test("Mastra uses its own file-backed workflow snapshot database", () => {
   assert.equal(
     getMastraDatabaseUrl("/tmp/sonne-agent"),
     "file:/tmp/sonne-agent/mastra-runtime.db",
