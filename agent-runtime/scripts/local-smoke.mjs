@@ -246,9 +246,14 @@ async function main() {
       30000,
     );
     assert.equal(started.status, "suspended");
+    const suspendedStepPaths = started.suspendedStepPaths;
     assert.ok(
-      started.suspendedSteps.includes("wait-for-resume"),
-      "Workflow did not suspend at the expected checkpoint",
+      Array.isArray(suspendedStepPaths) &&
+        suspendedStepPaths.some(
+          (path) => Array.isArray(path) && path.includes("wait-for-resume"),
+        ),
+      "Workflow did not suspend at the expected checkpoint. " +
+        "Mastra suspended paths: " + JSON.stringify(suspendedStepPaths),
     );
     console.log("PASS 3/4 — workflow checkpoint persisted and suspended.");
 
