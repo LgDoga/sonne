@@ -3,7 +3,9 @@ import { LibSQLStore } from "@mastra/libsql";
 import { supervisorAgent } from "./agents/supervisor.js";
 import { getLocalGateway } from "./local-gateway.js";
 import { getMastraDatabaseUrl } from "./config.js";
-import { checkpointProbeWorkflow } from "./workflows/checkpoint-probe.js";\nimport { createTaskPlanningWorkflow } from "./workflows/task-planning.js";\nimport type { HostBridge } from "./host-bridge.js";
+import { checkpointProbeWorkflow } from "./workflows/checkpoint-probe.js";
+import { createTaskPlanningWorkflow } from "./workflows/task-planning.js";
+import type { HostBridge } from "./host-bridge.js";
 import { createAgentTaskPlanningWorkflow } from "./workflows/task-planning.js";
 import type { HostBridgeClient } from "./host-bridge.js";
 
@@ -23,7 +25,8 @@ export function createMastraRuntime(
       supervisorAgent,
     },
     workflows: {
-      checkpointProbeWorkflow,\n      taskPlanningWorkflow: createTaskPlanningWorkflow(hostBridge),
+      checkpointProbeWorkflow,
+      taskPlanningWorkflow: createTaskPlanningWorkflow(hostBridge),
       agentTaskPlanningWorkflow: createAgentTaskPlanningWorkflow(hostBridge),
     },
   });

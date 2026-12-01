@@ -38,10 +38,7 @@ export const RuntimeCommandSchema = z.discriminatedUnion("method", [
   z.object({
     ...RequestBase,
     method: z.literal("task.plan"),
-    params: z.object({
-      taskId: z.string().uuid(),
-      prompt: z.string().min(1).max(24000),
-    }),
+    params: z.object({ taskId: z.string().uuid() }),
   }),
   z.object({
     ...RequestBase,

@@ -38,7 +38,9 @@ fn get_runtime_instructions(model: &str) -> Result<String, String> {
         intelligence,
         final_instructions,
     ]
-    .join("\n\n"))
+    .join("
+
+"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -68,8 +70,8 @@ pub fn run() {
             greet,
             get_runtime_instructions,
             agent_runtime::agent_runtime_health,
-            agent_runtime::agent_runtime_probe_tool_calling,\n            agent_runtime::agent_runtime_start_task_planning,
-            agent_runtime::agent_runtime_plan_task,
+            agent_runtime::agent_runtime_probe_tool_calling,
+            agent_runtime::agent_runtime_start_task_planning,
             storage::commands::create_chat,
             storage::commands::list_chats,
             storage::commands::get_chat,
