@@ -26,7 +26,7 @@ type WorkerContext = {
     tableChunkCount: number; assetCount: number; imageAssetCount: number;
     describedImageAssetCount: number; archiveEntryCount: number;
     archiveIncompleteCount: number;
-    ocrWarnings?: string[]; assetExtractionWarnings?: string[];
+    ocrWarnings?: string[]; assetExtractionWarnings?: string[]; archiveWarnings?: string[];
   }>;
   hostBridge: HostBridgeClient;
   signal?: AbortSignal;
@@ -161,6 +161,10 @@ async function runDefaultWorker(
     case "archive": {
       const entries = context.documents.reduce((sum, document) => sum + document.archiveEntryCount, 0);
       const incomplete = context.documents.reduce((sum, document) => sum + document.archiveIncompleteCount, 0);
+      const warnings = context.documents.flatMap((document) => document.archiveWarnings ?? []);
+      if (warnings.length > 0) {
+        throw new Error("Archive extraction was partial: " + warnings.slice(0, 5).join(" | "));
+      }
       if (incomplete > 0) {
         throw new Error("Archive review found " + incomplete + " incomplete or unsupported entries.");
       }
