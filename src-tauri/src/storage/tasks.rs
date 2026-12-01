@@ -2247,7 +2247,7 @@ pub fn set_agent_task_step_status(
     checkpoint: Option<Value>,
     error_code: Option<String>,
     error_message: Option<String>,
-    lease_token: Option<String>,
+    lease_token: String,
 ) -> Result<(), String> {
     lock_storage(&state)?.set_agent_task_step_status_record(
         &task_id,
@@ -2257,7 +2257,7 @@ pub fn set_agent_task_step_status(
         checkpoint.as_ref(),
         error_code.as_deref(),
         error_message.as_deref(),
-        lease_token.as_deref(),
+        Some(lease_token.as_str()),
     )
 }
 
