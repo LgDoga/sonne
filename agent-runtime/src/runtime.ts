@@ -65,7 +65,9 @@ export async function createRuntime() {
       );
 
       const toolResults = response.toolResults ?? [];
-      const called = toolResults.some((result) => result.toolName === "readCoverageManifest");
+      const called = toolResults.some(
+        (result) => result.payload.toolName === "readCoverageManifest",
+      );
       if (!called) {
         throw new Error(
           "The local model did not execute readCoverageManifest. Inspect the returned model steps and Ollama logs.",
