@@ -1880,13 +1880,18 @@ async function processStoredAttachmentOnce(
   } catch (error) {
     const message =
       error instanceof Error ? error.message : String(error);
+    const cancellationReason = signal?.reason;
+    const errorCode = signal?.aborted
+      ? cancellationReason && typeof cancellationReason === "object" && "name" in cancellationReason
+        && cancellationReason.name === "TimeoutError" ? "extraction_timeout" : "cancelled"
+      : "extraction_failed";
 
     if (processingToken) {
       try {
         await invoke("mark_attachment_processing_failed", {
           ...statusArgs,
           processingToken,
-          errorCode: "extraction_failed",
+          errorCode,
           errorMessage: message,
         });
       } catch {
