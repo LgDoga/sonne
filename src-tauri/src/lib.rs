@@ -38,9 +38,11 @@ fn get_runtime_instructions(model: &str) -> Result<String, String> {
         intelligence,
         final_instructions,
     ]
-    .join("
+    .join(
+        "
 
-"))
+",
+    ))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

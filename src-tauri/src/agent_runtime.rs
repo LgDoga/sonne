@@ -14,8 +14,8 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use uuid::Uuid;
 use tauri::{AppHandle, Manager, State};
+use uuid::Uuid;
 
 use crate::storage::{Storage, tasks::dispatch_agent_host_request};
 
@@ -375,7 +375,10 @@ impl AgentRuntimeService {
     pub fn start_task_planning(&self, task_id: &str) -> Result<Value, String> {
         Uuid::parse_str(task_id).map_err(|_| "Invalid agent task ID".to_string())?;
         {
-            let mut active = self.shared.active_task_id.lock()
+            let mut active = self
+                .shared
+                .active_task_id
+                .lock()
                 .map_err(|_| "Agent task scope lock is poisoned".to_string())?;
             if active.is_some() {
                 return Err("Another agent task is currently using the host bridge".into());
@@ -394,8 +397,6 @@ impl AgentRuntimeService {
         }
         result
     }
-
-
 }
 
 fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
@@ -473,7 +474,6 @@ pub fn agent_runtime_start_task_planning(
 ) -> Result<Value, String> {
     service.start_task_planning(&task_id)
 }
-
 
 impl Drop for AgentRuntimeService {
     fn drop(&mut self) {
