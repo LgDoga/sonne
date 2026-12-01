@@ -18,7 +18,7 @@ The manifest tool is synthetic. Passing this spike does not prove real document 
 - Existing Rust-owned `sonne.db` remains authoritative for files, blobs, chats, tasks, document evidence, and coverage.
 - Set `SONNE_AGENT_DATA_DIR` to Tauri's app-data subdirectory before launching. Manual runs default to `agent-runtime/.data`.
 
-No hosted Mastra Gateway, cloud LLM provider, telemetry exporter, MCP server, or external service is configured.
+No hosted Mastra Gateway, cloud LLM provider, telemetry exporter, MCP server, or external service is configured. The runtime also forces Mastra telemetry, OpenTelemetry SDK export, and generic Do Not Track defaults off before importing Mastra modules.
 
 ## Install and validate
 

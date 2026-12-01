@@ -1,7 +1,10 @@
 import { createInterface } from "node:readline";
-import { createRuntime } from "./runtime.js";
-import { parseRuntimeCommand, type RuntimeResponse } from "./protocol.js";
+import { enforceLocalPrivacyDefaults } from "./privacy.js";
+import type { RuntimeResponse } from "./protocol.js";
 import { HostResponseSchema, createHostBridge } from "./host-bridge.js";
+
+// Set privacy defaults before dynamically loading Mastra or model-provider modules.
+enforceLocalPrivacyDefaults();
 
 const stderr = (...values: unknown[]) => {
   const message = values
@@ -24,6 +27,11 @@ function writeResponse(response: RuntimeResponse): void {
 }
 
 async function main(): Promise<void> {
+  const [{ createRuntime }, { parseRuntimeCommand }] = await Promise.all([
+    import("./runtime.js"),
+    import("./protocol.js"),
+  ]);
+
   const hostBridge = createHostBridge({
     send: (event) => {
       process.stdout.write(JSON.stringify(event) + "\n");
