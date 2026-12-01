@@ -1490,13 +1490,6 @@ fn host_required_i64(params: &Value, key: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("Missing or invalid host RPC parameter: {key}"))
 }
 
-fn host_required_bool(params: &Value, key: &str) -> Result<bool, String> {
-    params
-        .get(key)
-        .and_then(Value::as_bool)
-        .ok_or_else(|| format!("Missing or invalid host RPC parameter: {key}"))
-}
-
 /// Dispatches a narrowly allowlisted Node/Mastra host request against the
 /// canonical Rust-owned SQLite store. The assigned task ID is injected by the
 /// host context and cannot be changed by model-generated tool arguments.
@@ -1919,5 +1912,68 @@ mod tests {
             None,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn host_dispatch_is_allowlisted_and_cannot_cross_assigned_task_scope() {
+        let (_directory, mut storage) = test_storage();
+        let first = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
+        ).unwrap();
+        let second = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
+        ).unwrap();
+
+        let own_task = dispatch_agent_host_request(
+            &mut storage,
+            &first.id,
+            "get_agent_task",
+            serde_json::json!({"taskId": first.id}),
+        ).unwrap();
+        assert_eq!(own_task["id"], first.id);
+
+        let cross_task = dispatch_agent_host_request(
+            &mut storage,
+            &first.id,
+            "get_agent_task",
+            serde_json::json!({"taskId": second.id}),
+        );
+        assert!(cross_task.unwrap_err().contains("scope violation"));
+
+        let unknown = dispatch_agent_host_request(
+            &mut storage,
+            &first.id,
+            "filesystem.read",
+            serde_json::json!({"taskId": first.id}),
+        );
+        assert!(unknown.unwrap_err().contains("not allowlisted"));
+    }
+
+    #[test]
+    fn host_dispatch_persists_plans_only_for_the_assigned_task() {
+        let (_directory, mut storage) = test_storage();
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
+        ).unwrap();
+
+        let saved = dispatch_agent_host_request(
+            &mut storage,
+            &task.id,
+            "save_agent_task_plan",
+            serde_json::json!({
+                "taskId": task.id,
+                "plan": {"steps": [{"key": "extract", "worker": "document"}]}
+            }),
+        ).unwrap();
+        assert_eq!(saved["saved"], true);
+
+        let updated = dispatch_agent_host_request(
+            &mut storage,
+            &task.id,
+            "get_agent_task",
+            serde_json::json!({"taskId": task.id}),
+        ).unwrap();
+        assert_eq!(updated["status"], "planning");
+        assert_eq!(updated["plan"]["steps"][0]["key"], "extract");
     }
 }
