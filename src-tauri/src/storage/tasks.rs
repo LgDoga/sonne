@@ -1412,6 +1412,98 @@ impl Storage {
         Ok(step_id)
     }
 
+    fn claim_agent_task_step_record(
+        &mut self,
+        task_id: &str,
+        step_id: &str,
+        lease_owner: &str,
+        lease_duration_ms: i64,
+    ) -> Result<bool, String> {
+        validate_token(lease_owner, "task step lease token", 128)?;
+        if !(5_000..=300_000).contains(&lease_duration_ms) {
+            return Err("Task step lease duration must be between 5 and 300 seconds".into());
+        }
+        let timestamp = now_timestamp()?;
+        let expires_at = timestamp
+            .checked_add(lease_duration_ms)
+            .ok_or_else(|| "Task step lease expiry overflow".to_string())?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin task step claim: {error}"))?;
+        let cancelled: bool = tx.query_row(
+            "SELECT cancel_requested FROM agent_tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok(row.get::<_, i64>(0)? != 0),
+        ).optional().map_err(|error| format!("Cannot inspect task cancellation: {error}"))?
+          .ok_or_else(|| "Agent task not found".to_string())?;
+        if cancelled {
+            return Err("Cannot claim a step for a task with cancellation requested".into());
+        }
+        let changed = tx.execute(
+            "UPDATE agent_task_steps
+             SET lease_owner = ?3, lease_expires_at = ?4, updated_at = ?5
+             WHERE id = ?1 AND task_id = ?2
+               AND status IN ('queued', 'failed', 'running', 'waiting_for_tool', 'verifying')
+               AND (lease_owner = ?3 OR lease_owner IS NULL
+                    OR lease_expires_at IS NULL OR lease_expires_at <= ?5)",
+            params![step_id, task_id, lease_owner, expires_at, timestamp],
+        ).map_err(|error| format!("Cannot claim task step: {error}"))?;
+        if changed == 1 {
+            append_event(&tx, task_id, Some(step_id), "task.step-lease-claimed",
+                &serde_json::json!({"leaseExpiresAt": expires_at}), timestamp)?;
+        }
+        tx.commit().map_err(|error| format!("Cannot commit task step claim: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    fn renew_agent_task_step_lease_record(
+        &mut self,
+        task_id: &str,
+        step_id: &str,
+        lease_owner: &str,
+        lease_duration_ms: i64,
+    ) -> Result<bool, String> {
+        validate_token(lease_owner, "task step lease token", 128)?;
+        if !(5_000..=300_000).contains(&lease_duration_ms) {
+            return Err("Task step lease duration must be between 5 and 300 seconds".into());
+        }
+        let timestamp = now_timestamp()?;
+        let expires_at = timestamp.checked_add(lease_duration_ms)
+            .ok_or_else(|| "Task step lease expiry overflow".to_string())?;
+        let changed = self.connection.execute(
+            "UPDATE agent_task_steps
+             SET lease_expires_at = ?4, updated_at = ?5
+             WHERE id = ?1 AND task_id = ?2 AND lease_owner = ?3
+               AND lease_expires_at > ?5
+               AND status IN ('running', 'waiting_for_tool', 'verifying')",
+            params![step_id, task_id, lease_owner, expires_at, timestamp],
+        ).map_err(|error| format!("Cannot renew task step lease: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    fn release_agent_task_step_lease_record(
+        &mut self,
+        task_id: &str,
+        step_id: &str,
+        lease_owner: &str,
+    ) -> Result<bool, String> {
+        validate_token(lease_owner, "task step lease token", 128)?;
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin task step lease release: {error}"))?;
+        let changed = tx.execute(
+            "UPDATE agent_task_steps
+             SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?4
+             WHERE id = ?1 AND task_id = ?2 AND lease_owner = ?3",
+            params![step_id, task_id, lease_owner, timestamp],
+        ).map_err(|error| format!("Cannot release task step lease: {error}"))?;
+        if changed == 1 {
+            append_event(&tx, task_id, Some(step_id), "task.step-lease-released",
+                &serde_json::json!({}), timestamp)?;
+        }
+        tx.commit().map_err(|error| format!("Cannot commit task step lease release: {error}"))?;
+        Ok(changed == 1)
+    }
+
     fn set_agent_task_step_status_record(
         &mut self,
         task_id: &str,
@@ -1421,6 +1513,7 @@ impl Storage {
         checkpoint: Option<&Value>,
         error_code: Option<&str>,
         error_message: Option<&str>,
+        lease_owner: Option<&str>,
     ) -> Result<(), String> {
         if !matches!(
             next_status,
@@ -1452,15 +1545,22 @@ impl Storage {
             .connection
             .transaction()
             .map_err(|error| format!("Cannot begin task step status transaction: {error}"))?;
-        let current: String = tx
+        let (current, current_owner, lease_expires_at): (String, Option<String>, Option<i64>) = tx
             .query_row(
-                "SELECT status FROM agent_task_steps WHERE id = ?1 AND task_id = ?2",
+                "SELECT status, lease_owner, lease_expires_at
+                 FROM agent_task_steps WHERE id = ?1 AND task_id = ?2",
                 params![step_id, task_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|error| format!("Cannot read task step status: {error}"))?
             .ok_or_else(|| "Task step not found".to_string())?;
+        if current_owner.as_deref() != lease_owner {
+            return Err("Task step lease is not owned by this runtime".into());
+        }
+        if current_owner.is_some() && lease_expires_at.is_none_or(|expiry| expiry <= timestamp) {
+            return Err("Task step lease expired before the status update".into());
+        }
         if !step_transition_allowed(&current, next_status) {
             return Err(format!(
                 "Invalid task step transition: {current} -> {next_status}"
@@ -1479,12 +1579,12 @@ impl Storage {
                                    THEN COALESCE(started_at, ?8) ELSE started_at END,
                  completed_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
                                      THEN ?8 ELSE NULL END,
-                 lease_owner = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
+                 lease_owner = CASE WHEN ?3 IN ('completed', 'cancelled', 'skipped')
                                     THEN NULL ELSE lease_owner END,
-                 lease_expires_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
+                 lease_expires_at = CASE WHEN ?3 IN ('completed', 'cancelled', 'skipped')
                                          THEN NULL ELSE lease_expires_at END,
                  updated_at = ?8
-             WHERE id = ?1 AND task_id = ?2",
+             WHERE id = ?1 AND task_id = ?2 AND lease_owner IS ?9",
             params![
                 step_id,
                 task_id,
@@ -1493,10 +1593,14 @@ impl Storage {
                 checkpoint_json,
                 error_code,
                 error_message,
-                timestamp
+                timestamp,
+                lease_owner
             ],
         )
         .map_err(|error| format!("Cannot update task step: {error}"))?;
+        if tx.changes() != 1 {
+            return Err("Task step lease changed during the status update".into());
+        }
 
         append_event(
             &tx,
@@ -2051,6 +2155,7 @@ pub fn set_agent_task_status(
         &status,
         error_code.as_deref(),
         error_message.as_deref(),
+        lease_token.as_deref(),
     )
 }
 
@@ -2106,6 +2211,7 @@ pub fn set_agent_task_step_status(
     checkpoint: Option<Value>,
     error_code: Option<String>,
     error_message: Option<String>,
+    lease_token: Option<String>,
 ) -> Result<(), String> {
     lock_storage(&state)?.set_agent_task_step_status_record(
         &task_id,
@@ -2314,6 +2420,35 @@ pub fn dispatch_agent_host_request(
             serde_json::json!({"stepId": step_id})
         }
 
+        "claim_agent_task_step" => {
+            let claimed = storage.claim_agent_task_step_record(
+                assigned_task_id,
+                host_required_string(&params, "stepId")?,
+                host_required_string(&params, "leaseToken")?,
+                params.get("leaseDurationMs").and_then(Value::as_i64).unwrap_or(90_000),
+            )?;
+            serde_json::json!({"claimed": claimed})
+        }
+
+        "renew_agent_task_step_lease" => {
+            let renewed = storage.renew_agent_task_step_lease_record(
+                assigned_task_id,
+                host_required_string(&params, "stepId")?,
+                host_required_string(&params, "leaseToken")?,
+                params.get("leaseDurationMs").and_then(Value::as_i64).unwrap_or(90_000),
+            )?;
+            serde_json::json!({"renewed": renewed})
+        }
+
+        "release_agent_task_step_lease" => {
+            let released = storage.release_agent_task_step_lease_record(
+                assigned_task_id,
+                host_required_string(&params, "stepId")?,
+                host_required_string(&params, "leaseToken")?,
+            )?;
+            serde_json::json!({"released": released})
+        }
+
         "set_agent_task_step_status" => {
             storage.set_agent_task_step_status_record(
                 assigned_task_id,
@@ -2323,6 +2458,7 @@ pub fn dispatch_agent_host_request(
                 host_optional_value(&params, "checkpoint"),
                 host_optional_string(&params, "errorCode")?,
                 host_optional_string(&params, "errorMessage")?,
+                Some(host_required_string(&params, "leaseToken")?.as_str()),
             )?;
             serde_json::json!({"saved": true})
         }
