@@ -17,7 +17,7 @@ function makePlan(kinds: Array<"document" | "vision" | "data" | "archive" | "ver
   };
 }
 
-function fakeHost(options: { images?: number; described?: number; failed?: number } = {}) {
+function fakeHost(options: { images?: number; described?: number; visionDescribed?: number; failed?: number } = {}) {
   const calls: Array<{ method: HostMethod; params: Record<string, unknown> }> = [];
   let nextStep = 0;
   const coverage = {
@@ -37,6 +37,7 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
             tableChunkCount: 0, assetCount: options.images ?? 0,
             imageAssetCount: options.images ?? 0,
             describedImageAssetCount: options.described ?? 0,
+            visionDescribedImageAssetCount: options.visionDescribed ?? 0,
             archiveEntryCount: 0, archiveIncompleteCount: 0,
           }],
           steps: [],
