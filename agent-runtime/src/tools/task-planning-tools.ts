@@ -41,7 +41,7 @@ export function createTaskPlanningTools(host: HostBridgeClient) {
       outputSchema: z.object({
         saved: z.literal(true),
       }),
-      execute: async ({ inputData }) => {
+      execute: async (inputData) => {
         await host.request("save_agent_task_plan", {
           plan: inputData.plan,
         });

@@ -30,7 +30,7 @@ export function createAgentTaskPlanningWorkflow(hostBridge: HostBridgeClient) {
         id?: string;
         status?: string;
         request?: unknown;
-      } | null>("get_agent_task");
+      } | null>("get_agent_task", {});
 
       if (!task || task.id !== inputData.taskId) {
         throw new Error("Assigned task was not found in the Rust storage.");
