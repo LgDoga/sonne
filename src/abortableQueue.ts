@@ -10,7 +10,10 @@ export class AbortableQueue {
   private active = 0;
   private readonly waiters: QueueWaiter[] = [];
 
-  constructor(private readonly concurrency = 1) {
+  private readonly concurrency: number;
+
+  constructor(concurrency = 1) {
+    this.concurrency = concurrency;
     if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
       throw new Error("Queue concurrency must be a positive integer.");
     }
