@@ -7,6 +7,7 @@ export type SharedOperationEntry<T> = {
   controller: AbortController;
   promise: Promise<T>;
   subscribers: Set<SharedOperationSubscriber>;
+  progressSubscribers: Map<SharedOperationSubscriber, () => void>;
   settled: boolean;
 };
 
@@ -46,6 +47,11 @@ export function getReusableSharedOperation<T>(
   return undefined;
 }
 
+/** Releases progress callbacks after the shared operation's background phase is complete. */
+export function releaseSharedOperationProgress<T>(entry: SharedOperationEntry<T>): void {
+  for (const release of [...entry.progressSubscribers.values()]) release();
+}
+
 /** Detaches one consumer independently and aborts shared work only after the final consumer leaves. */
 export function subscribeToSharedOperation<T>(
   entry: SharedOperationEntry<T>,
@@ -58,10 +64,16 @@ export function subscribeToSharedOperation<T>(
 
   entry.subscribers.add(subscriber);
   let detached = false;
+  let progressReleased = false;
+  const releaseProgress = () => {
+    if (progressReleased) return;
+    progressReleased = true;
+    subscriber.signal?.removeEventListener("abort", onAbort);
+    entry.progressSubscribers.delete(subscriber);
+  };
   const detach = () => {
     if (detached) return;
     detached = true;
-    subscriber.signal?.removeEventListener("abort", onAbort);
     entry.subscribers.delete(subscriber);
     if (!entry.settled && entry.subscribers.size === 0 && !entry.controller.signal.aborted) {
       entry.controller.abort(
@@ -69,7 +81,22 @@ export function subscribeToSharedOperation<T>(
       );
     }
   };
-  const onAbort = () => detach();
+  const onAbort = () => {
+    detach();
+    releaseProgress();
+  };
+  entry.progressSubscribers.set(subscriber, releaseProgress);
   subscriber.signal?.addEventListener("abort", onAbort, { once: true });
-  return awaitWithAbort(entry.promise, subscriber.signal).finally(detach);
+  return awaitWithAbort(entry.promise, subscriber.signal).then(
+    (value) => {
+      // Extraction is complete, but its background embedding phase may still report progress.
+      detach();
+      return value;
+    },
+    (error: unknown) => {
+      detach();
+      releaseProgress();
+      throw error;
+    },
+  );
 }
