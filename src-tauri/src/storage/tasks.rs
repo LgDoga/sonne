@@ -2721,8 +2721,9 @@ mod tests {
             .connection
             .execute(
                 "INSERT INTO extracted_documents
-             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
-             VALUES ('document-task-test',?1,'sonne-unified','test-version','completed',3,3)",
+             (id,blob_sha256,extractor,extractor_version,status,metadata_json,created_at,updated_at)
+             VALUES ('document-task-test',?1,'sonne-unified','test-version','completed',
+                     '{"parserWarnings":["OCR_FAILED: OCR timed out"],"assetExtractionWarnings":["asset skipped"],"archiveWarnings":["archive truncated"]}',3,3)",
                 [&hash],
             )
             .unwrap();
@@ -2833,6 +2834,9 @@ mod tests {
         assert_eq!(manifest["documents"][0]["documentId"], "document-task-test");
         assert_eq!(manifest["documents"][0]["imageAssetCount"], 1);
         assert_eq!(manifest["documents"][0]["describedImageAssetCount"], 1);
+        assert_eq!(manifest["documents"][0]["parserWarnings"][0], "OCR_FAILED: OCR timed out");
+        assert_eq!(manifest["documents"][0]["assetExtractionWarnings"][0], "asset skipped");
+        assert_eq!(manifest["documents"][0]["archiveWarnings"][0], "archive truncated");
         assert_eq!(manifest["sources"].as_array().unwrap().len(), 1);
 
         let chunk_page = storage.get_task_document_chunks_record(
