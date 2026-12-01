@@ -22,7 +22,7 @@ export const TaskPlanSchema = z.object({
 
 type Plan = z.infer<typeof TaskPlanSchema>;
 
-function validatePlan(value: unknown): Plan {
+export function validatePlan(value: unknown): Plan {
   const plan = TaskPlanSchema.parse(value);
   const seen = new Set<string>();
   for (const step of plan.steps) {
