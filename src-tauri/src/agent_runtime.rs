@@ -373,7 +373,9 @@ impl AgentRuntimeService {
 
     pub fn plan_task(&self, task_id: &str, prompt: &str) -> Result<Value, String> {
         if task_id.len() != 36
-            || !task_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+            || !task_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
         {
             return Err("Invalid assigned task ID".into());
         }
