@@ -70,7 +70,7 @@ test("executes the persisted plan with real worker dispatch and completes verifi
   const { bridge, calls } = fakeHost();
   const plan = makePlan(["document", "vision", "data", "archive", "verification"]);
   const result = await executePlannedTask("task-1", plan, bridge, {
-    workerRunner: testWorkerRunner as never,
+    workerRunner: testWorkerRunner,
   });
   assert.equal(result.status, "completed");
   assert.equal(result.coverage.verified, result.coverage.expected);
@@ -91,7 +91,7 @@ test("fails closed when the persisted plan omits Vision review for embedded imag
   const { bridge } = fakeHost({ images: 3, described: 3 });
   await assert.rejects(
     executePlannedTask("task-1", makePlan(["document", "verification"]), bridge, {
-      workerRunner: testWorkerRunner as never,
+      workerRunner: testWorkerRunner,
     }),
     /omitted the required Vision evidence review/,
   );
@@ -101,7 +101,7 @@ test("fails closed when any required coverage unit is not verified", async () =>
   const { bridge } = fakeHost({ failed: 1 });
   await assert.rejects(
     executePlannedTask("task-1", makePlan(["document", "verification"]), bridge, {
-      workerRunner: testWorkerRunner as never,
+      workerRunner: testWorkerRunner,
     }),
     /Canonical evidence verification failed/,
   );
