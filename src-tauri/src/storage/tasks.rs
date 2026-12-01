@@ -2799,6 +2799,16 @@ mod tests {
         assert_eq!(manifest["documents"][0]["imageAssetCount"], 1);
         assert_eq!(manifest["documents"][0]["describedImageAssetCount"], 1);
         assert_eq!(manifest["sources"].as_array().unwrap().len(), 1);
+
+        let chunk_page = storage.get_task_document_chunks_record(
+            &task.id, "document-task-test", 0, 10
+        ).unwrap();
+        assert_eq!(chunk_page["total"], 1);
+        assert_eq!(chunk_page["chunks"][0]["chunkId"], "chunk-task-test");
+        assert_eq!(chunk_page["chunks"][0]["content"], "Page evidence");
+        assert!(storage.get_task_document_chunks_record(
+            &task.id, "document-other-extractor", 0, 10
+        ).is_err());
     }
 
     #[test]
