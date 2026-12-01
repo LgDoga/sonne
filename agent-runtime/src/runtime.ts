@@ -145,6 +145,10 @@ async function runLocalAnalysisWorker(
     throw new Error("Document worker found no source chunks to analyze.");
   }
   if (kind === "data" && totalChunks === 0) {
+    const expectedTables = context.documents.reduce((sum, document) => sum + document.tableCount, 0);
+    if (expectedTables > 0) {
+      throw new Error("Structured tables were inventoried but no table/row/cell chunks were available to analyze.");
+    }
     return { skipped: true, reason: "No table, row, cell, or chart chunks were found.", chunks: 0 };
   }
   return { chunksAnalyzed: totalChunks, batches: analyses };
