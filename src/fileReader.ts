@@ -598,7 +598,7 @@ type OfficeAssetExtraction = {
   warnings: string[];
 };
 
-function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
+export function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
   const root = ast as Record<string, unknown>;
   const attachments = Array.isArray(root?.attachments)
     ? root.attachments
