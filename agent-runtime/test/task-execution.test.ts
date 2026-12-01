@@ -38,6 +38,7 @@ function fakeHost(options: { images?: number; described?: number; visionDescribe
             imageAssetCount: options.images ?? 0,
             describedImageAssetCount: options.described ?? 0,
             visionDescribedImageAssetCount: options.visionDescribed ?? 0,
+            imageAssets: [],
             archiveEntryCount: 0, archiveIncompleteCount: 0,
           }],
           steps: [],
@@ -192,7 +193,7 @@ test("fails closed when OCR exists but an embedded image lacks a Vision descript
       bridge,
       { generateAnalysis: async () => "Source-grounded document analysis." },
     ),
-    /persisted Vision description/,
+    /Canonical image asset inventory/,
   );
 });
 
