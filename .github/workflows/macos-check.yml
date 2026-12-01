@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - work/stage2-document-pipeline-20261201
+      - fix/full-file-pipeline-20261201
   pull_request:
     branches:
       - main
