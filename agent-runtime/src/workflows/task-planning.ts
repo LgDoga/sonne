@@ -34,19 +34,43 @@ function validatePlan(value: unknown): Plan {
     }
     seen.add(step.key);
   }
-  if (!plan.steps.some((step) => step.workerKind !== "verification")) {
-    throw new Error("A task plan must contain at least one content-analysis worker.");
+  if (!plan.steps.some((step) => step.workerKind === "document")) {
+    throw new Error("A document-analysis plan must include a document worker.");
   }
-  if (!plan.steps.some((step) => step.workerKind === "verification")) {
-    const previous = plan.steps.at(-1)!;
-    plan.steps.push({
-      key: "verify-coverage",
-      workerKind: "verification",
-      title: "Verify source evidence and coverage",
-      description: "Independently verify persisted evidence against canonical SQLite source records and fail closed on incomplete coverage.",
+
+  const verificationSteps = plan.steps.filter((step) => step.workerKind === "verification");
+  if (verificationSteps.length > 1) {
+    throw new Error("A task plan may contain only one final verification step.");
+  }
+  const contentSteps = plan.steps.filter((step) => step.workerKind !== "verification");
+  for (const workerKind of ["vision", "data", "archive"] as const) {
+    if (contentSteps.some((step) => step.workerKind === workerKind)) continue;
+    const previous = contentSteps.at(-1)!;
+    const key = "required-" + workerKind;
+    if (seen.has(key)) throw new Error("Reserved required worker key is already used: " + key);
+    const requiredStep = {
+      key,
+      workerKind,
+      title: workerKind + " evidence review",
+      description: "Inspect the persisted " + workerKind + " source evidence; explicitly skip only when no such source units exist.",
       dependencies: [previous.key],
-    });
+    };
+    contentSteps.push(requiredStep);
+    seen.add(key);
   }
+
+  const previous = contentSteps.at(-1)!;
+  const verification = verificationSteps[0];
+  const finalVerification = verification
+    ? { ...verification, dependencies: [...new Set([...verification.dependencies, previous.key])] }
+    : {
+        key: "verify-coverage",
+        workerKind: "verification" as const,
+        title: "Verify source evidence and coverage",
+        description: "Independently verify persisted evidence against canonical SQLite source records and fail closed on incomplete coverage.",
+        dependencies: [previous.key],
+      };
+  plan.steps = [...contentSteps, finalVerification];
   return plan;
 }
 
