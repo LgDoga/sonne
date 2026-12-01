@@ -11,7 +11,7 @@ import {
 import { CoverageManifestSchema } from "./tools/coverage-manifest.js";
 import { Agent } from "@mastra/core/agent";
 import { createLocalLanguageModel } from "./local-gateway.js";
-import { TaskPlanSchema } from "./workflows/task-planning.js";
+import { validatePlan } from "./workflows/task-planning.js";
 
 
 type TaskPlan = z.infer<typeof TaskPlanSchema>;
@@ -251,7 +251,7 @@ export async function executePlannedTask(
   hostBridge: HostBridgeClient,
   options: { modelName?: string | undefined; signal?: AbortSignal | undefined; workerRunner?: WorkerRunner; generateAnalysis?: ((prompt: string, signal?: AbortSignal) => Promise<string>) | undefined } = {},
 ) {
-  const plan = TaskPlanSchema.parse(planResult);
+  const plan = validatePlan(planResult);
   const scopedHostBridge: HostBridgeClient = {
     request: <T = unknown>(method: Parameters<HostBridgeClient["request"]>[0], params: Record<string, unknown> = {}) =>
       hostBridge.request<T>(method, { ...params, taskId }),
