@@ -1474,7 +1474,7 @@ impl Storage {
              SET lease_expires_at = ?4, updated_at = ?5
              WHERE id = ?1 AND task_id = ?2 AND lease_owner = ?3
                AND lease_expires_at > ?5
-               AND status IN ('running', 'waiting_for_tool', 'verifying')",
+               AND status IN ('queued', 'running', 'waiting_for_tool', 'verifying', 'failed')",
             params![step_id, task_id, lease_owner, expires_at, timestamp],
         ).map_err(|error| format!("Cannot renew task step lease: {error}"))?;
         Ok(changed == 1)
