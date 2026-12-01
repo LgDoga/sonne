@@ -2838,6 +2838,8 @@ mod tests {
         assert_eq!(manifest["documents"][0]["imageAssetCount"], 1);
         assert_eq!(manifest["documents"][0]["describedImageAssetCount"], 1);
         assert_eq!(manifest["documents"][0]["visionDescribedImageAssetCount"], 1);
+        assert_eq!(manifest["documents"][0]["archiveEntryCount"], 1);
+        assert_eq!(manifest["documents"][0]["archiveIncompleteCount"], 1);
         assert_eq!(manifest["documents"][0]["parserWarnings"][0], "OCR_FAILED: OCR timed out");
         assert_eq!(manifest["documents"][0]["assetExtractionWarnings"][0], "asset skipped");
         assert_eq!(manifest["documents"][0]["archiveWarnings"][0], "archive truncated");
