@@ -1578,9 +1578,9 @@ impl Storage {
                                    THEN COALESCE(started_at, ?8) ELSE started_at END,
                  completed_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
                                      THEN ?8 ELSE NULL END,
-                 lease_owner = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
+                 lease_owner = CASE WHEN ?3 IN ('completed', 'cancelled', 'skipped')
                                     THEN NULL ELSE lease_owner END,
-                 lease_expires_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
+                 lease_expires_at = CASE WHEN ?3 IN ('completed', 'cancelled', 'skipped')
                                          THEN NULL ELSE lease_expires_at END,
                  updated_at = ?8
              WHERE id = ?1 AND task_id = ?2
