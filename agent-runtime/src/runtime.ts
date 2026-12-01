@@ -31,6 +31,7 @@ type WorkerContext = {
   }>;
   hostBridge: HostBridgeClient;
   signal?: AbortSignal | undefined;
+  generateAnalysis?: ((prompt: string, signal?: AbortSignal) => Promise<string>) | undefined;
 };
 type WorkerBaseContext = Omit<WorkerContext, "stepId">;
 
@@ -45,7 +46,7 @@ async function runLocalAnalysisWorker(
   context: WorkerContext,
   step: TaskPlan["steps"][number],
 ): Promise<Record<string, unknown>> {
-  const agent = new Agent({
+  const agent = context.generateAnalysis ? null : new Agent({
     id: kind === "document" ? "sonne-document-analysis-worker" : "sonne-structured-data-worker",
     name: kind === "document" ? "Sonne Document Analysis Worker" : "Sonne Data Analysis Worker",
     description: kind === "document"
@@ -94,22 +95,21 @@ async function runLocalAnalysisWorker(
             chunk.content,
           ].filter(Boolean).join("\n"),
         ).join("\n\n--- SOURCE CHUNK ---\n\n");
-        const response = await agent.generate(
-          [
-            "User objective: " + context.objective,
-            "Original user request: " + context.request,
-            "Planned step: " + step.title + "\n" + step.description,
-            "Step-specific input: " + JSON.stringify(step.input ?? {}),
-            "Document ID: " + document.documentId,
-            "Analyze only this batch of source chunks. Preserve exact values and cite chunk IDs.",
-            source,
-          ].join("\n\n"),
-          {
-            abortSignal: context.signal,
-            modelSettings: { timeout: { totalMs: 120_000, stepMs: 110_000 } },
-          },
-        );
-        const analysis = response.text.trim();
+        const analysisPrompt = [
+          "User objective: " + context.objective,
+          "Original user request: " + context.request,
+          "Planned step: " + step.title + "\n" + step.description,
+          "Step-specific input: " + JSON.stringify(step.input ?? {}),
+          "Document ID: " + document.documentId,
+          "Analyze only this batch of source chunks. Preserve exact values and cite chunk IDs.",
+          source,
+        ].join("\n\n");
+        const analysis = (context.generateAnalysis
+          ? await context.generateAnalysis(analysisPrompt, context.signal)
+          : (await agent!.generate(analysisPrompt, {
+              abortSignal: context.signal,
+              modelSettings: { timeout: { totalMs: 120_000, stepMs: 110_000 } },
+            })).text).trim();
         if (!analysis) throw new Error("Local analysis worker returned an empty result.");
         const firstChunk = selected[0];
         const lastChunk = selected.at(-1);
@@ -220,7 +220,7 @@ export async function executePlannedTask(
   taskId: string,
   planResult: unknown,
   hostBridge: HostBridgeClient,
-  options: { modelName?: string | undefined; signal?: AbortSignal | undefined; workerRunner?: WorkerRunner } = {},
+  options: { modelName?: string | undefined; signal?: AbortSignal | undefined; workerRunner?: WorkerRunner; generateAnalysis?: ((prompt: string, signal?: AbortSignal) => Promise<string>) | undefined } = {},
 ) {
   const plan = TaskPlanSchema.parse(planResult);
   const scopedHostBridge: HostBridgeClient = {
@@ -280,6 +280,7 @@ export async function executePlannedTask(
     documents: manifest.documents,
     hostBridge: scopedHostBridge,
     signal: options.signal,
+    generateAnalysis: options.generateAnalysis,
   };
 
   const priorSteps = new Map(manifestBefore.steps.map((step) => [step.stepKey, step]));
