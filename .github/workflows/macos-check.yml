@@ -14,7 +14,7 @@ on:
       - fix/agent-runtime-reliability-stage1-20261201
 
 concurrency:
-  group: \${{ github.workflow }}-\${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

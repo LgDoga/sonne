@@ -720,7 +720,7 @@ function buildOfficeSourceInventory(
   const nativeProperties = rootMetadata.nativeProperties && typeof rootMetadata.nativeProperties === "object"
     ? rootMetadata.nativeProperties as Record<string, unknown>
     : {};
-  const metadataPageCount = [rootMetadata.pageCount, nativeProperties.pageCount]
+  const metadataPageCount = [rootMetadata.pageCount, nativeProperties.pageCount, nativeProperties.Pages, nativeProperties.pages]
     .find((value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0);
   const expected = {
     pages: pageNumbers.size || (pageNodes > 0 ? pageNodes : metadataPageCount ?? 0),
