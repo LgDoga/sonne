@@ -3,7 +3,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -330,7 +330,213 @@ fn refresh_progress(
     Ok(())
 }
 
+fn task_document_ids(connection: &rusqlite::Connection, task_id: &str) -> Result<Vec<String>, String> {
+    let mut statement = connection.prepare(
+        "WITH RECURSIVE docs(id, depth) AS (
+            SELECT d.id, 0 FROM agent_tasks t
+            JOIN messages m ON m.id=t.message_id AND m.chat_id=t.chat_id AND m.role='user'
+            JOIN attachment_references r ON r.message_id=m.id AND r.chat_id=m.chat_id AND r.purpose='message'
+            JOIN attachment_versions v ON v.id=r.attachment_version_id
+            JOIN extracted_documents d ON d.id=(SELECT d2.id FROM extracted_documents d2
+              WHERE d2.blob_sha256=v.blob_sha256 AND d2.status='completed'
+              ORDER BY d2.updated_at DESC LIMIT 1) WHERE t.id=?1
+            UNION SELECT ae.nested_document_id, docs.depth+1 FROM archive_entries ae
+            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<2
+        ) SELECT DISTINCT id FROM docs ORDER BY id"
+    ).map_err(|e|format!("Prepare task documents: {e}"))?;
+    let rows=statement.query_map([task_id],|r|r.get::<_,String>(0)).map_err(|e|format!("Query task documents: {e}"))?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(|e|format!("Read task documents: {e}"))
+}
+fn persist_task_coverage_evidence(tx:&Transaction<'_>,task_id:&str,document_id:&str,source_hash:&str,
+    unit_key:&str,unit_kind:&str,locator:&Value,evidence_kind:&str,text:Option<&str>,
+    structured:Option<&Value>,terminal:Option<(&str,&str,&str)>,timestamp:i64)->Result<(),String>{
+    validate_token(unit_key,"coverage unit key",256)?;
+    validate_token(unit_kind,"coverage unit kind",64)?;
+    validate_token(evidence_kind,"evidence kind",64)?;
+    if text.is_some_and(|v|v.len()>MAX_EVIDENCE_CONTENT_BYTES){return Err("Worker evidence exceeds size limit".into());}
+    let locator_json=serialize_bounded(locator,"Coverage locator",MAX_LOCATOR_JSON_BYTES)?;
+    tx.execute("INSERT INTO document_coverage_units
+      (id,task_id,document_id,unit_key,unit_kind,source_locator_json,required,status,created_at,updated_at)
+      VALUES(?1,?2,?3,?4,?5,?6,1,'expected',?7,?7)
+      ON CONFLICT(task_id,document_id,unit_key) DO UPDATE SET unit_kind=excluded.unit_kind,
+      source_locator_json=excluded.source_locator_json,required=1,status='expected',evidence_id=NULL,
+      error_code=NULL,error_message=NULL,completed_at=NULL,updated_at=excluded.updated_at",
+      params![Uuid::new_v4().to_string(),task_id,document_id,unit_key,unit_kind,locator_json,timestamp])
+      .map_err(|e|format!("Upsert coverage: {e}"))?;
+    if let Some((status,code,message))=terminal{
+      tx.execute("UPDATE document_coverage_units SET status=?4,error_code=?5,error_message=?6,
+        completed_at=?7,updated_at=?7 WHERE task_id=?1 AND document_id=?2 AND unit_key=?3",
+        params![task_id,document_id,unit_key,status,code,message,timestamp])
+        .map_err(|e|format!("Mark coverage: {e}"))?;return Ok(());
+    }
+    let structured_json=structured.map(|v|serialize_bounded(v,"Structured worker evidence",MAX_EVIDENCE_CONTENT_BYTES)).transpose()?;
+    if text.is_none()&&structured_json.is_none(){return Err("Evidence is empty".into());}
+    let mut hasher=Sha256::new();if let Some(v)=text{hasher.update(v.as_bytes());}
+    if let Some(v)=structured_json.as_deref(){hasher.update(v.as_bytes());}
+    let hash=hasher.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
+    tx.execute("INSERT INTO document_evidence
+      (id,task_id,document_id,unit_key,evidence_kind,source_blob_sha256,source_locator_json,
+       content_text,structured_content_json,content_sha256,asset_blob_sha256,created_at)
+      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,?11)
+      ON CONFLICT(document_id,evidence_kind,source_locator_json,content_sha256) DO UPDATE SET
+       task_id=excluded.task_id,unit_key=excluded.unit_key,source_blob_sha256=excluded.source_blob_sha256,
+       content_text=excluded.content_text,structured_content_json=excluded.structured_content_json",
+      params![Uuid::new_v4().to_string(),task_id,document_id,unit_key,evidence_kind,source_hash,
+        locator_json,text,structured_json,hash,timestamp])
+      .map_err(|e|format!("Save worker evidence: {e}"))?;
+    let evidence_id:String=tx.query_row("SELECT id FROM document_evidence WHERE document_id=?1
+      AND evidence_kind=?2 AND source_locator_json=?3 AND content_sha256=?4",
+      params![document_id,evidence_kind,locator_json,hash],|r|r.get(0))
+      .map_err(|e|format!("Resolve worker evidence: {e}"))?;
+    tx.execute("UPDATE document_coverage_units SET status='verified',evidence_id=?4,error_code=NULL,
+      error_message=NULL,completed_at=?5,updated_at=?5 WHERE task_id=?1 AND document_id=?2 AND unit_key=?3",
+      params![task_id,document_id,unit_key,evidence_id,timestamp])
+      .map_err(|e|format!("Verify worker evidence: {e}"))?;Ok(())
+}
 impl Storage {
+    fn get_task_execution_manifest_record(&self,task_id:&str)->Result<Value,String>{
+        let task=query_task(&self.connection,task_id)?.ok_or_else(||"Agent task not found".to_string())?;
+        let mut sources=Vec::new();
+        {
+          let mut s=self.connection.prepare("SELECT r.id,r.attachment_version_id,v.version_number,v.file_name,
+            v.extension,v.mime_type,b.original_size,(SELECT d.id FROM extracted_documents d WHERE
+            d.blob_sha256=v.blob_sha256 AND d.status='completed' ORDER BY d.updated_at DESC LIMIT 1)
+            FROM messages m JOIN attachment_references r ON r.message_id=m.id AND r.chat_id=m.chat_id
+            AND r.purpose='message' JOIN attachment_versions v ON v.id=r.attachment_version_id
+            JOIN blobs b ON b.sha256=v.blob_sha256 WHERE m.id=?1 AND m.chat_id=?2 AND m.role='user'
+            ORDER BY r.position,r.created_at").map_err(|e|format!("Prepare sources: {e}"))?;
+          let rows=s.query_map(params![task.message_id.as_deref().unwrap_or(""),task.chat_id],|r|Ok(serde_json::json!({
+            "referenceId":r.get::<_,String>(0)?,"attachmentVersionId":r.get::<_,String>(1)?,
+            "versionNumber":r.get::<_,i64>(2)?,"fileName":r.get::<_,String>(3)?,
+            "extension":r.get::<_,String>(4)?,"mimeType":r.get::<_,String>(5)?,
+            "originalSize":r.get::<_,i64>(6)?,"documentId":r.get::<_,Option<String>>(7)?})))
+            .map_err(|e|format!("Query sources: {e}"))?;
+          sources=rows.collect::<Result<Vec<_>,_>>().map_err(|e|format!("Read sources: {e}"))?;
+        }
+        let ids=task_document_ids(&self.connection,task_id)?;let mut documents=Vec::new();
+        for id in ids{
+          let m:(String,Option<String>,i64,i64,i64,i64,i64,i64)=self.connection.query_row(
+            "SELECT d.blob_sha256,d.detected_format,
+             (SELECT COUNT(*) FROM document_sections s WHERE s.document_id=d.id AND s.section_type='table'),
+             (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id=d.id),
+             (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id=d.id AND
+               (lower(c.chunk_type) LIKE '%table%' OR lower(c.chunk_type) LIKE '%row%' OR
+                lower(c.chunk_type) LIKE '%cell%' OR lower(c.chunk_type) LIKE '%chart%')),
+             (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id),
+             (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'),
+             (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
+               (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
+             FROM extracted_documents d WHERE d.id=?1 AND d.status='completed",[&id],
+             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))
+             .map_err(|e|format!("Inspect document {id}: {e}"))?;
+          documents.push(serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
+            "tableCount":m.2,"chunkCount":m.3,"tableChunkCount":m.4,"assetCount":m.5,
+            "imageAssetCount":m.6,"archiveIncompleteCount":m.7}));
+        }
+        let mut steps=Vec::new();
+        {
+          let mut s=self.connection.prepare("SELECT id,step_key,worker_kind,ordinal,status,
+            dependencies_json,input_json,output_json FROM agent_task_steps WHERE task_id=?1 ORDER BY ordinal,created_at")
+            .map_err(|e|format!("Prepare steps: {e}"))?;
+          let rows=s.query_map([task_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+            r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,
+            r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?)))
+            .map_err(|e|format!("Query steps: {e}"))?;
+          for row in rows{
+            let(id,key,kind,ordinal,status,deps,input,output)=row.map_err(|e|format!("Read step: {e}"))?;
+            steps.push(serde_json::json!({"stepId":id,"stepKey":key,"workerKind":kind,"ordinal":ordinal,
+              "status":status,"dependencies":serde_json::from_str::<Value>(&deps).unwrap_or(Value::Null),
+              "input":input.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
+              "output":output.and_then(|v|serde_json::from_str::<Value>(&v).ok())}));
+          }
+        }
+        let coverage=Storage::read_document_coverage_summary(&self.connection,task_id)?;
+        Ok(serde_json::json!({"task":task,"sources":sources,"documents":documents,"steps":steps,"coverage":coverage}))
+    }
+    fn inventory_task_document_coverage_record(&mut self,task_id:&str)->Result<Value,String>{
+      let ids=task_document_ids(&self.connection,task_id)?;
+      if ids.is_empty(){return Err("No completed extracted documents linked to this task message".into());}
+      let timestamp=now_timestamp()?;let tx=self.connection.transaction().map_err(|e|format!("Begin inventory: {e}"))?;
+      let mut count=0_i64;
+      for doc in &ids{
+        let source_hash:String=tx.query_row("SELECT blob_sha256 FROM extracted_documents WHERE id=?1 AND status='completed'",
+          [doc],|r|r.get(0)).map_err(|e|format!("Missing extracted document: {e}"))?;
+        {
+          let mut s=tx.prepare("SELECT id,section_type,title,ordinal,metadata_json FROM document_sections
+            WHERE document_id=?1 AND section_type<>'root' ORDER BY ordinal,id").map_err(|e|format!("Prepare sections: {e}"))?;
+          let rows=s.query_map([doc],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,
+            r.get::<_,i64>(3)?,r.get::<_,Option<String>>(4)?))).map_err(|e|format!("Query sections: {e}"))?;
+          for row in rows{
+            let(id,kind,title,ord,meta)=row.map_err(|e|format!("Read section: {e}"))?;
+            let metadata=meta.and_then(|v|serde_json::from_str::<Value>(&v).ok());
+            let loc=serde_json::json!({"source":"document_section","sectionId":id,"ordinal":ord,"sectionType":kind});
+            let data=serde_json::json!({"sectionId":id,"sectionType":kind,"title":title,"ordinal":ord,"metadata":metadata});
+            persist_task_coverage_evidence(&tx,task_id,doc,&source_hash,&format!("section-{id}"),&kind,&loc,
+              "document_section",title.as_deref(),Some(&data),None,timestamp)?;count+=1;
+          }
+        }
+        {
+          let mut s=tx.prepare("SELECT id,ordinal,content,chunk_type,section_id,metadata_json FROM document_chunks
+            WHERE document_id=?1 ORDER BY ordinal").map_err(|e|format!("Prepare chunks: {e}"))?;
+          let rows=s.query_map([doc],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?)))
+            .map_err(|e|format!("Query chunks: {e}"))?;
+          for row in rows{
+            let(id,ord,content,kind,section,meta)=row.map_err(|e|format!("Read chunk: {e}"))?;
+            let metadata=meta.and_then(|v|serde_json::from_str::<Value>(&v).ok());
+            let loc=serde_json::json!({"source":"document_chunk","chunkId":id,"ordinal":ord,"sectionId":section,"chunkType":kind});
+            let data=serde_json::json!({"chunkId":id,"ordinal":ord,"chunkType":kind,"sectionId":section,"metadata":metadata});
+            persist_task_coverage_evidence(&tx,task_id,doc,&source_hash,&format!("chunk-{id}"),&kind,&loc,
+              "document_chunk",Some(&content),Some(&data),None,timestamp)?;count+=1;
+          }
+        }
+        {
+          let mut s=tx.prepare("SELECT id,asset_type,mime_type,file_name,ordinal,metadata_json,blob_sha256
+            FROM document_assets WHERE document_id=?1 ORDER BY ordinal").map_err(|e|format!("Prepare assets: {e}"))?;
+          let rows=s.query_map([doc],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,
+            r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?)))
+            .map_err(|e|format!("Query assets: {e}"))?;
+          for row in rows{
+            let(id,kind,mime,name,ord,meta,hash)=row.map_err(|e|format!("Read asset: {e}"))?;
+            let metadata=meta.and_then(|v|serde_json::from_str::<Value>(&v).ok());
+            let loc=serde_json::json!({"source":"document_asset","assetId":id,"ordinal":ord});
+            let data=serde_json::json!({"assetId":id,"assetType":kind,"mimeType":mime,"fileName":name,
+              "ordinal":ord,"metadata":metadata,"assetBlobSha256":hash});
+            persist_task_coverage_evidence(&tx,task_id,doc,&source_hash,&format!("asset-{id}"),&format!("asset_{kind}"),
+              &loc,"document_asset",name.as_deref(),Some(&data),None,timestamp)?;count+=1;
+          }
+        }
+        {
+          let mut s=tx.prepare("SELECT id,entry_path,entry_name,entry_type,nested_depth,compressed_size,
+            uncompressed_size,blob_sha256,nested_document_id,extraction_status,error_message,ordinal
+            FROM archive_entries WHERE document_id=?1 ORDER BY ordinal,entry_path").map_err(|e|format!("Prepare archive: {e}"))?;
+          let rows=s.query_map([doc],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,Option<i64>>(6)?,
+            r.get::<_,Option<String>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,String>(9)?,
+            r.get::<_,Option<String>>(10)?,r.get::<_,i64>(11)?))).map_err(|e|format!("Query archive: {e}"))?;
+          for row in rows{
+            let(id,path,name,kind,depth,compressed,size,hash,nested,status,error,ord)=row.map_err(|e|format!("Read archive: {e}"))?;
+            let loc=serde_json::json!({"source":"archive_entry","entryId":id,"entryPath":path,"ordinal":ord});
+            let data=serde_json::json!({"entryId":id,"entryPath":path,"entryName":name,"entryType":kind,
+              "nestedDepth":depth,"compressedSize":compressed,"uncompressedSize":size,"blobSha256":hash,
+              "nestedDocumentId":nested,"extractionStatus":status,"errorMessage":error,"ordinal":ord});
+            let unsupported=kind=="unsupported"||status=="unsupported";
+            let failed=!unsupported&&kind!="directory"&&status!="completed";
+            let terminal=if unsupported{Some(("unsupported","unsupported_archive_entry","Unsupported archive entry"))}
+              else if failed{Some(("failed","archive_entry_incomplete","Archive entry not extracted"))}else{None};
+            persist_task_coverage_evidence(&tx,task_id,doc,&source_hash,&format!("archive-{id}"),"archive_entry",
+              &loc,"archive_entry",Some(&path),Some(&data),terminal,timestamp)?;count+=1;
+          }
+        }
+      }
+      if count==0{return Err("No sections, chunks, assets or archive entries found".into());}
+      refresh_progress(&tx,task_id,timestamp)?;
+      append_event(&tx,task_id,None,"coverage.inventory-completed",&serde_json::json!({"documents":ids.len(),"units":count}),timestamp)?;
+      tx.commit().map_err(|e|format!("Commit coverage inventory: {e}"))?;
+      serde_json::to_value(Storage::read_document_coverage_summary(&self.connection,task_id)?)
+        .map_err(|e|format!("Serialize coverage summary: {e}"))
+    }
+
     fn create_agent_task_record(
         &mut self,
         chat_id: &str,
@@ -1516,6 +1722,8 @@ pub fn dispatch_agent_host_request(
     }
 
     let result = match method {
+        "get_task_execution_manifest" => storage.get_task_execution_manifest_record(assigned_task_id)?,
+        "inventory_task_document_coverage" => storage.inventory_task_document_coverage_record(assigned_task_id)?,
         "get_agent_task" => {
             serde_json::to_value(query_task(&storage.connection, assigned_task_id)?)
                 .map_err(|error| format!("Cannot serialize agent task: {error}"))?
