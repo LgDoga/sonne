@@ -616,7 +616,8 @@ impl Storage {
                     .map(|values| values.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                     .unwrap_or_default()
             };
-            let ocr_warnings = read_warnings("parserWarnings").into_iter()
+            let parser_warnings = read_warnings("parserWarnings");
+            let ocr_warnings = parser_warnings.iter().cloned()
                 .filter(|warning| {
                     let lower = warning.to_ascii_lowercase();
                     lower.contains("ocr") || lower.contains("tesseract")
@@ -633,7 +634,7 @@ impl Storage {
                 serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
             "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
             "imageAssetCount":m.7,"describedImageAssetCount":m.8,"archiveIncompleteCount":m.9,
-            "ocrWarnings":ocr_warnings,"assetExtractionWarnings":asset_warnings,"archiveWarnings":archive_warnings}),
+            "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"archiveWarnings":archive_warnings}),
             );
         }
         let mut steps = Vec::new();
