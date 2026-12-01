@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - work/mastra-orchestrator-spike-20261201
+      - fix/full-file-pipeline-20261201
     paths:
       - "agent-runtime/**"
       - "src-tauri/**"
