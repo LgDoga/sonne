@@ -1579,9 +1579,9 @@ impl Storage {
                                    THEN COALESCE(started_at, ?8) ELSE started_at END,
                  completed_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
                                      THEN ?8 ELSE NULL END,
-                 lease_owner = CASE WHEN ?3 IN ('completed', 'cancelled', 'skipped')
+                 lease_owner = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
                                     THEN NULL ELSE lease_owner END,
-                 lease_expires_at = CASE WHEN ?3 IN ('completed', 'cancelled', 'skipped')
+                 lease_expires_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
                                          THEN NULL ELSE lease_expires_at END,
                  updated_at = ?8
              WHERE id = ?1 AND task_id = ?2 AND lease_owner IS ?9",
@@ -2202,6 +2202,42 @@ pub fn upsert_agent_task_step(
 }
 
 #[tauri::command]
+pub fn claim_agent_task_step(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    step_id: String,
+    lease_token: String,
+    lease_duration_ms: Option<i64>,
+) -> Result<bool, String> {
+    lock_storage(&state)?.claim_agent_task_step_record(
+        &task_id, &step_id, &lease_token, lease_duration_ms.unwrap_or(90_000)
+    )
+}
+
+#[tauri::command]
+pub fn renew_agent_task_step_lease(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    step_id: String,
+    lease_token: String,
+    lease_duration_ms: Option<i64>,
+) -> Result<bool, String> {
+    lock_storage(&state)?.renew_agent_task_step_lease_record(
+        &task_id, &step_id, &lease_token, lease_duration_ms.unwrap_or(90_000)
+    )
+}
+
+#[tauri::command]
+pub fn release_agent_task_step_lease(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    step_id: String,
+    lease_token: String,
+) -> Result<bool, String> {
+    lock_storage(&state)?.release_agent_task_step_lease_record(&task_id, &step_id, &lease_token)
+}
+
+#[tauri::command]
 pub fn set_agent_task_step_status(
     state: State<'_, Mutex<Storage>>,
     task_id: String,
@@ -2221,6 +2257,7 @@ pub fn set_agent_task_step_status(
         checkpoint.as_ref(),
         error_code.as_deref(),
         error_message.as_deref(),
+        lease_token.as_deref(),
     )
 }
 
