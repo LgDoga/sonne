@@ -7,13 +7,16 @@ export const DEFAULT_MODEL = "sonne-pro-ai:latest";
 
 export function getModelName(env: NodeJS.ProcessEnv = process.env): string {
   const model = (env.SONNE_AGENT_MODEL ?? DEFAULT_MODEL).trim();
-  if (
-    model.length === 0 ||
-    model.length > 200 ||
-    /[\r\n\0]/.test(model)
-  ) {
+  if (model.length === 0 || model.length > 200 || /[\r\n\0]/.test(model)) {
     throw new Error("SONNE_AGENT_MODEL is invalid.");
   }
+
+  // Ollama may expose cloud-backed models through its local server. Sonne's
+  // runtime is local-only, so cloud tags are rejected even on loopback.
+  if (/(?:[:\-])cloud$/i.test(model)) {
+    throw new Error("Cloud-backed Ollama models are disabled; select an installed local model.");
+  }
+
   return model;
 }
 
@@ -23,8 +26,8 @@ export function getDataDirectory(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export function getMastraDatabaseUrl(dataDirectory: string): string {
-  // Mastra runtime snapshots are kept separate from Sonne's authoritative sonne.db.
-  // Tauri will pass its app-data subdirectory through SONNE_AGENT_DATA_DIR.
+  // Mastra stores workflow snapshots; Rust/SQLite remains authoritative for
+  // Sonne tasks, document evidence, coverage, and source records.
   const absolutePath = resolve(dataDirectory, "mastra-runtime.db");
-  return `file:${absolutePath}`;
+  return "file:" + absolutePath;
 }
