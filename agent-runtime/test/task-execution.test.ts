@@ -3,11 +3,25 @@ import test from "node:test";
 import { executePlannedTask } from "../src/runtime.js";
 import type { HostBridgeClient, HostMethod } from "../src/host-bridge.js";
 
+function makePlan(kinds: Array<"document" | "vision" | "data" | "archive" | "verification">) {
+  return {
+    schemaVersion: 1 as const,
+    objective: "Analyze the attached source document.",
+    steps: kinds.map((workerKind, index) => ({
+      key: "step-" + workerKind,
+      workerKind,
+      title: workerKind + " worker",
+      description: "Execute " + workerKind + " analysis against assigned source evidence.",
+      dependencies: index === 0 ? [] : ["step-" + kinds[index - 1]],
+    })),
+  };
+}
+
 function fakeHost(options: { images?: number; described?: number; failed?: number } = {}) {
   const calls: Array<{ method: HostMethod; params: Record<string, unknown> }> = [];
   let nextStep = 0;
   const coverage = {
-    expected: 2, processed: 2, verified: 2,
+    expected: 2, processed: 0, verified: 2,
     failed: options.failed ?? 0, unsupported: 0, pending: 0,
   };
   const bridge = {
@@ -16,7 +30,7 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
       let result: unknown = { saved: true };
       if (method === "get_task_execution_manifest") {
         result = {
-          task: { status: "planning", cancelRequested: false },
+          task: { status: "planning", cancelRequested: false, request: { prompt: "Analyze the source." }, modelName: "local-test-model" },
           sources: [],
           documents: [{
             documentId: "doc-1", chunkCount: 2, tableCount: 0,
@@ -37,7 +51,7 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
           summary: coverage,
         };
       } else if (method === "upsert_agent_task_step") {
-        result = { stepId: "step-" + (++nextStep) };
+        result = { stepId: "step-id-" + (++nextStep) };
       } else if (method === "set_agent_task_status") {
         result = { id: "task-1", status: params.status };
       }
@@ -47,32 +61,48 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
   return { bridge, calls };
 }
 
-test("executes all worker gates and completes only evidence-backed tasks", async () => {
+const testWorkerRunner = async (kind: string) => {
+  if (kind === "data" || kind === "archive") return { skipped: true, reason: "No matching source units." };
+  return { worker: kind, analyzed: true };
+};
+
+test("executes the persisted plan with real worker dispatch and completes verified tasks", async () => {
   const { bridge, calls } = fakeHost();
-  const result = await executePlannedTask("task-1", { status: "planned" }, bridge);
+  const plan = makePlan(["document", "vision", "data", "archive", "verification"]);
+  const result = await executePlannedTask("task-1", plan, bridge, {
+    workerRunner: testWorkerRunner as never,
+  });
   assert.equal(result.status, "completed");
   assert.equal(result.coverage.verified, result.coverage.expected);
   const workerCalls = calls.filter((call) => call.method === "upsert_agent_task_step");
   assert.deepEqual(workerCalls.map((call) => call.params.workerKind), [
     "document", "vision", "data", "archive", "verification",
   ]);
+  const completedSteps = calls.filter((call) =>
+    call.method === "set_agent_task_step_status" && call.params.status === "completed",
+  );
+  assert.equal(completedSteps.length, 3);
   const finalStatus = calls.filter((call) => call.method === "set_agent_task_status")
     .at(-1)?.params.status;
   assert.equal(finalStatus, "completed");
 });
 
-test("fails closed when embedded images have no persisted OCR or Vision evidence", async () => {
-  const { bridge } = fakeHost({ images: 3, described: 2 });
+test("fails closed when the persisted plan omits Vision review for embedded images", async () => {
+  const { bridge } = fakeHost({ images: 3, described: 3 });
   await assert.rejects(
-    executePlannedTask("task-1", { status: "planned" }, bridge),
-    /Vision review incomplete: 1 embedded images/,
+    executePlannedTask("task-1", makePlan(["document", "verification"]), bridge, {
+      workerRunner: testWorkerRunner as never,
+    }),
+    /omitted the required Vision evidence review/,
   );
 });
 
 test("fails closed when any required coverage unit is not verified", async () => {
   const { bridge } = fakeHost({ failed: 1 });
   await assert.rejects(
-    executePlannedTask("task-1", { status: "planned" }, bridge),
+    executePlannedTask("task-1", makePlan(["document", "verification"]), bridge, {
+      workerRunner: testWorkerRunner as never,
+    }),
     /Canonical evidence verification failed/,
   );
 });
