@@ -1479,7 +1479,7 @@ fn host_optional_string<'a>(params: &'a Value, key: &str) -> Result<Option<&'a s
     }
 }
 
-fn host_optional_value(params: &Value, key: &str) -> Option<&Value> {
+fn host_optional_value<'a>(params: &'a Value, key: &str) -> Option<&'a Value> {
     params.get(key).filter(|value| !value.is_null())
 }
 
