@@ -105,12 +105,12 @@ test("aborting a queued extraction removes it without blocking the FIFO queue", 
 function sharedEntry<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
-  const entry = {
+  const entry: SharedOperationEntry<T> = {
     controller: new AbortController(),
     promise,
     subscribers: new Set(),
     settled: false,
-  } satisfies SharedOperationEntry<T>;
+  };
   return { entry, resolve };
 }
 
