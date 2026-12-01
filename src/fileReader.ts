@@ -1155,8 +1155,10 @@ async function extractStoredFile(
           : warning && typeof warning === "object" && "message" in warning && typeof warning.message === "string"
             ? warning.message
             : String(warning);
+        const code = warning && typeof warning === "object" && "code" in warning
+          && typeof warning.code === "string" ? `${warning.code}: ` : "";
         if (parserWarnings.length < MAX_ASSET_WARNING_MESSAGES) {
-          parserWarnings.push(`${source}: ${message.slice(0, 1000)}`);
+          parserWarnings.push(`${source}: ${code}${message.slice(0, 1000)}`);
         }
       }
     };
