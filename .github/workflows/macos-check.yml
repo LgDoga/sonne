@@ -33,4 +33,5 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
+      - run: npm run prepare:agent-runtime
       - run: npm run check
