@@ -11,7 +11,7 @@ import {
 import { CoverageManifestSchema } from "./tools/coverage-manifest.js";
 import { Agent } from "@mastra/core/agent";
 import { createLocalLanguageModel } from "./local-gateway.js";
-import { validatePlan } from "./workflows/task-planning.js";
+import { TaskPlanSchema, validatePlan } from "./workflows/task-planning.js";
 
 
 type TaskPlan = z.infer<typeof TaskPlanSchema>;
