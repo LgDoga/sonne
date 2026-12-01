@@ -1980,8 +1980,9 @@ pub fn list_recoverable_agent_tasks(
     let ids = {
         let mut statement = storage.connection.prepare(
             "SELECT id FROM agent_tasks
-             WHERE status IN ('planning', 'running', 'verifying')
-               AND cancel_requested = 0 AND plan_json IS NOT NULL
+             WHERE status IN ('queued', 'planning', 'running', 'verifying')
+               AND cancel_requested = 0
+               AND (status = 'queued' OR plan_json IS NOT NULL)
              ORDER BY updated_at ASC LIMIT ?1"
         ).map_err(|error| format!("Prepare recoverable task list: {error}"))?;
         let rows = statement.query_map([limit], |row| row.get::<_, String>(0))
