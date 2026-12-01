@@ -145,7 +145,9 @@ async function runDefaultWorker(
         throw new Error("Vision review incomplete: " + (images - described) +
           " embedded images have no OCR, alt text, or persisted Vision description.");
       }
-      return { images, described, source: "persisted-ocr-alt-text-or-vision-evidence" };
+      return images === 0
+        ? { skipped: true, reason: "No embedded images were inventoried.", images: 0, described: 0 }
+        : { images, described, source: "persisted-ocr-alt-text-or-vision-evidence" };
     }
     case "archive": {
       const entries = context.documents.reduce((sum, document) => sum + document.archiveEntryCount, 0);
@@ -153,7 +155,9 @@ async function runDefaultWorker(
       if (incomplete > 0) {
         throw new Error("Archive review found " + incomplete + " incomplete or unsupported entries.");
       }
-      return { entries, incomplete, source: "sqlite-archive-index" };
+      return entries === 0
+        ? { skipped: true, reason: "No archive entries were inventoried.", entries: 0, incomplete: 0 }
+        : { entries, incomplete, source: "sqlite-archive-index" };
     }
     case "verification": {
       const result = await context.hostBridge.request<{
