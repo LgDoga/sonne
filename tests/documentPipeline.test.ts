@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mapOfficeChunksToIndex } from "../src/documentChunking.ts";
 import { encodeExtractedDocumentBinaryPayload } from "../src/documentBinaryIpc.ts";
+import { extractOfficeAssets } from "../src/fileReader.ts";
 
 test("OfficeParser chunks retain page and heading provenance", () => {
   const result = mapOfficeChunksToIndex([{ text: "Revenue increased.", metadata: { pageNumber: 2, closestHeading: "Results" }, startIndex: 12, endIndex: 31 }]);
@@ -62,4 +63,21 @@ test("same heading on different pages gets distinct parent-scoped sections", () 
   const headings = result.sections.filter(section => section.sectionType === "paragraph");
   assert.equal(headings.length, 2);
   assert.notEqual(headings[0].parentKey, headings[1].parentKey);
+});
+
+
+test("repeated Office attachment names retain each occurrence's section", () => {
+  const extracted = extractOfficeAssets({
+    content: [
+      { metadata: { attachmentName: "duplicate.png" }, children: [] },
+      { metadata: { attachmentName: "duplicate.png" }, children: [] },
+    ],
+    attachments: [
+      { type: "image", name: "duplicate.png", mimeType: "image/png", data: "AQID" },
+      { type: "image", name: "duplicate.png", mimeType: "image/png", data: "BAUG" },
+    ],
+  });
+  assert.equal(extracted.assets.length, 2);
+  assert.equal(extracted.assets[0].sectionKey, "ast-0");
+  assert.equal(extracted.assets[1].sectionKey, "ast-1");
 });
