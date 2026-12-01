@@ -10,7 +10,8 @@ import {
 import { CoverageManifestSchema } from "./tools/coverage-manifest.js";
 
 
-async function executePlannedTask(taskId: string, planResult: unknown) {
+async function executePlannedTask(taskId: string, planResult: unknown, hostBridge: HostBridgeClient) {
+  const taskHostRequest = <T = unknown>(method: Parameters<HostBridgeClient["request"]>[0], params: Record<string, unknown>) => hostBridge.request<T>(method, params);
   const manifestBefore = await taskHostRequest<{
     task: { status: string; cancelRequested: boolean };
     steps: Array<{ stepId: string; stepKey: string; workerKind: string; status: string }>;
@@ -159,8 +160,6 @@ function asErrorMessage(error: unknown): string {
 }
 
 export async function createRuntime(hostBridge: HostBridgeClient) {
-  const taskHostRequest = <T = unknown>(method: Parameters<HostBridgeClient["request"]>[0], params: Record<string, unknown>) =>
-    hostBridge.request<T>(method, params);
 
   const dataDirectory = getDataDirectory();
   const configuredModel = getModelName();
@@ -269,7 +268,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       if (result.status !== "success") {
         throw new Error("Task planning workflow did not complete: " + result.status);
       }
-      return await executePlannedTask(taskId, result.result);
+      return await executePlannedTask(taskId, result.result, hostBridge);
     },
 
     async taskPlanningStatus(taskId: string) {
