@@ -7,7 +7,7 @@ import { createLocalLanguageModel } from "../local-gateway.js";
 import { getModelName, OLLAMA_TAGS_URL } from "../config.js";
 import type { HostBridge } from "../host-bridge.js";
 
-const PlanSchema = z.object({
+export const TaskPlanSchema = z.object({
   schemaVersion: z.literal(1),
   objective: z.string().min(1).max(2000),
   steps: z.array(z.object({
@@ -20,10 +20,10 @@ const PlanSchema = z.object({
   })).min(1),
 });
 
-type Plan = z.infer<typeof PlanSchema>;
+type Plan = z.infer<typeof TaskPlanSchema>;
 
 function validatePlan(value: unknown): Plan {
-  const plan = PlanSchema.parse(value);
+  const plan = TaskPlanSchema.parse(value);
   const seen = new Set<string>();
   for (const step of plan.steps) {
     if (seen.has(step.key)) throw new Error("Duplicate task step key: " + step.key);
@@ -34,6 +34,19 @@ function validatePlan(value: unknown): Plan {
     }
     seen.add(step.key);
   }
+  if (!plan.steps.some((step) => step.workerKind !== "verification")) {
+    throw new Error("A task plan must contain at least one content-analysis worker.");
+  }
+  if (!plan.steps.some((step) => step.workerKind === "verification")) {
+    const previous = plan.steps.at(-1)!;
+    plan.steps.push({
+      key: "verify-coverage",
+      workerKind: "verification",
+      title: "Verify source evidence and coverage",
+      description: "Independently verify persisted evidence against canonical SQLite source records and fail closed on incomplete coverage.",
+      dependencies: [previous.key],
+    });
+  }
   return plan;
 }
 
@@ -41,7 +54,7 @@ export function createPersistTaskPlanTool(host: HostBridge, taskId: string) {
   return createTool({
     id: "persist-task-plan",
     description: "Persist the ordered task plan and all worker steps into Sonne's canonical Rust SQLite task store. Call exactly once.",
-    inputSchema: PlanSchema,
+    inputSchema: TaskPlanSchema,
     outputSchema: z.object({
       saved: z.literal(true),
       stepCount: z.number().int().positive(),
