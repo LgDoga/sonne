@@ -122,8 +122,10 @@ test("document worker paginates source chunks and persists progress checkpoints"
     call.params.status === "running" && call.params.checkpoint !== null,
   );
   assert.ok(checkpoints.length >= 2);
+  const secondCheckpoint = checkpoints.at(1);
+  assert.ok(secondCheckpoint);
   assert.equal(
-    (checkpoints[1].params.checkpoint as { chunksProcessed: number }).chunksProcessed,
+    (secondCheckpoint.params.checkpoint as { chunksProcessed: number }).chunksProcessed,
     2,
   );
 });
