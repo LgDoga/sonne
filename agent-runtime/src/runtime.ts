@@ -341,7 +341,23 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
   async function runTaskPlanningWorkflow(taskId: string) {
     const run = await taskPlanningWorkflow.createRun({ runId: taskId });
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let cancelPoll: ReturnType<typeof setInterval> | undefined;
     let timedOut = false;
+    let cancellationRequested = false;
+    const requestCancellation = () => {
+      if (cancellationRequested) return;
+      cancellationRequested = true;
+      void run.cancel().catch(() => undefined);
+    };
+    cancelPoll = setInterval(() => {
+      void hostBridge.request<{ task: { cancelRequested: boolean } }>(
+        "get_task_execution_manifest", { taskId },
+      ).then((manifest) => {
+        if (manifest.task.cancelRequested) requestCancellation();
+      }).catch((error: unknown) => {
+        stderr("Task planning cancellation poll failed:", error);
+      });
+    }, 1000);
     const timeout = new Promise<never>((_, reject) => {
       timeoutHandle = setTimeout(() => {
         timedOut = true;
@@ -366,9 +382,11 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       if (timedOut) {
         throw new Error("Task planning timed out after 120 seconds; Mastra workflow cancellation requested.");
       }
+      if (cancellationRequested) throw new Error("Task planning cancelled by the user.");
       throw error;
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (cancelPoll) clearInterval(cancelPoll);
     }
   }
 
