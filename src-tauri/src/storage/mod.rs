@@ -1,9 +1,9 @@
 pub mod archive;
 
 pub mod processing;
-pub mod tasks;
 pub mod reconciliation;
 mod schema;
+pub mod tasks;
 
 use std::{
     path::{Path, PathBuf},
@@ -199,8 +199,8 @@ impl Storage {
                         })?;
                 }
                 5 => {}
-                6 => {},
-                7 => {},
+                6 => {}
+                7 => {}
                 version => {
                     return Err(format!("No migration path from database version {version}"));
                 }

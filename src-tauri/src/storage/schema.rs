@@ -464,7 +464,6 @@ WHERE status = 'failed'
 UPDATE storage_metadata SET value = '7' WHERE key = 'schema_version';
 "#;
 
-
 pub const MIGRATION_7_TO_8: &str = r#"
 -- Rust/SQLite remains the authoritative store for Sonne task state and evidence.
 -- Mastra's separate database contains runtime snapshots only.
@@ -625,8 +624,9 @@ mod orchestration_migration_tests {
     #[test]
     fn migration_7_to_8_creates_task_coverage_and_evidence_records() {
         let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch(
-            "PRAGMA foreign_keys = ON;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
              CREATE TABLE chats (id TEXT PRIMARY KEY);
              CREATE TABLE messages (
                 id TEXT PRIMARY KEY,
@@ -647,31 +647,37 @@ mod orchestration_migration_tests {
              INSERT INTO extracted_documents(id, blob_sha256) VALUES (
                 'document-1',
                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-             );"
-        ).unwrap();
+             );",
+            )
+            .unwrap();
 
         connection.execute_batch(MIGRATION_7_TO_8).unwrap();
 
-        let table_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM sqlite_master
+        let table_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table' AND name IN (
                 'agent_tasks', 'agent_task_steps', 'agent_task_events',
                 'document_evidence', 'document_coverage_units'
              )",
-            [],
-            |row| row.get(0),
-        ).unwrap();
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(table_count, 5);
 
-        connection.execute(
-            "INSERT INTO agent_tasks (
+        connection
+            .execute(
+                "INSERT INTO agent_tasks (
                 id, chat_id, message_id, task_type, request_json, created_at, updated_at
              ) VALUES ('task-1', 'chat-1', 'message-1', 'document-analysis', '{}', 1, 1)",
-            [],
-        ).unwrap();
+                [],
+            )
+            .unwrap();
 
-        connection.execute(
-            "INSERT INTO document_evidence (
+        connection
+            .execute(
+                "INSERT INTO document_evidence (
                 id, task_id, document_id, unit_key, evidence_kind, source_blob_sha256,
                 source_locator_json, content_text, content_sha256, created_at
              ) VALUES (
@@ -680,48 +686,57 @@ mod orchestration_migration_tests {
                 '{\"page\":1}', 'Original page', 
                 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 1
              )",
-            [],
-        ).unwrap();
+                [],
+            )
+            .unwrap();
 
-        connection.execute(
-            "INSERT INTO document_coverage_units (
+        connection
+            .execute(
+                "INSERT INTO document_coverage_units (
                 id, task_id, document_id, unit_key, unit_kind, source_locator_json,
                 status, evidence_id, created_at, updated_at
              ) VALUES (
                 'coverage-1', 'task-1', 'document-1', 'page:1', 'page',
                 '{\"page\":1}', 'processed', 'evidence-1', 1, 1
              )",
-            [],
-        ).unwrap();
+                [],
+            )
+            .unwrap();
 
-        let coverage_status: String = connection.query_row(
-            "SELECT status FROM document_coverage_units WHERE id = 'coverage-1'",
-            [],
-            |row| row.get(0),
-        ).unwrap();
+        let coverage_status: String = connection
+            .query_row(
+                "SELECT status FROM document_coverage_units WHERE id = 'coverage-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(coverage_status, "processed");
 
-        let version: String = connection.query_row(
-            "SELECT value FROM storage_metadata WHERE key = 'schema_version'",
-            [],
-            |row| row.get(0),
-        ).unwrap();
+        let version: String = connection
+            .query_row(
+                "SELECT value FROM storage_metadata WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(version, "8");
     }
 
     #[test]
     fn migration_7_to_8_rejects_unknown_task_states() {
         let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch(
-            "PRAGMA foreign_keys = ON;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
              CREATE TABLE chats (id TEXT PRIMARY KEY);
              CREATE TABLE messages (id TEXT PRIMARY KEY);
              CREATE TABLE blobs (sha256 TEXT PRIMARY KEY);
              CREATE TABLE extracted_documents (id TEXT PRIMARY KEY);
              CREATE TABLE storage_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              INSERT INTO storage_metadata(key, value) VALUES ('schema_version', '7');
-             INSERT INTO chats(id) VALUES ('chat-1');"
-        ).unwrap();
+             INSERT INTO chats(id) VALUES ('chat-1');",
+            )
+            .unwrap();
         connection.execute_batch(MIGRATION_7_TO_8).unwrap();
 
         let result = connection.execute(
