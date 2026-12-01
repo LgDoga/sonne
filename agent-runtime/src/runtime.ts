@@ -26,7 +26,7 @@ type WorkerContext = {
     tableChunkCount: number; assetCount: number; imageAssetCount: number;
     describedImageAssetCount: number; archiveEntryCount: number;
     archiveIncompleteCount: number;
-    ocrWarnings?: string[]; assetExtractionWarnings?: string[]; archiveWarnings?: string[];
+    ocrWarnings?: string[]; parserWarnings?: string[]; assetExtractionWarnings?: string[]; archiveWarnings?: string[];
   }>;
   hostBridge: HostBridgeClient;
   signal?: AbortSignal;
@@ -143,7 +143,14 @@ async function runDefaultWorker(
       const images = context.documents.reduce((sum, document) => sum + document.imageAssetCount, 0);
       const described = context.documents.reduce((sum, document) => sum + document.describedImageAssetCount, 0);
       const ocrWarnings = context.documents.flatMap((document) => document.ocrWarnings ?? []);
+      const parserWarnings = context.documents.flatMap((document) => document.parserWarnings ?? []);
+      const incompleteParserWarnings = parserWarnings.filter((warning) =>
+        /OCR_FAILED|OCR_REQUIRES_ATTACHMENTS|IMAGE_EXTRACTION_FAILED|IMAGE_PROCESSING_FAILED|ATTACHMENT_EXTRACTION_FAILED|PDF_ASSET_UNAVAILABLE|PDF_CONTENT_LIMIT_EXCEEDED|PDF_FONT_UNMAPPED|PDF_TEXT_ENCODING_SUSPECT/i.test(warning),
+      );
       const assetWarnings = context.documents.flatMap((document) => document.assetExtractionWarnings ?? []);
+      if (incompleteParserWarnings.length > 0) {
+        throw new Error("The parser reported missing or degraded document content: " + incompleteParserWarnings.slice(0, 5).join(" | "));
+      }
       if (ocrWarnings.length > 0) {
         throw new Error("OCR completed with non-fatal parser warnings; full evidence coverage is not established: " + ocrWarnings.slice(0, 5).join(" | "));
       }
