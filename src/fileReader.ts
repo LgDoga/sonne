@@ -6,9 +6,8 @@ import { createWorker } from "tesseract.js";
 
 import {
   createBackgroundEmbeddings,
-  createBackgroundVisionDescription,
   OLLAMA_HOST,
-  VISION_PROMPT_VERSION,
+  reserveInteractiveOllamaSession,
 } from "./ollamaClient";
 export type SupportedFileType =
   | "text"
@@ -115,6 +114,11 @@ async function readOfficeFile(file: File): Promise<string> {
       corePath: OCR_CORE,
       langPath: OCR_LANG,
       cacheMethod: "write",
+      timeout: {
+        workerLoad: 30_000,
+        recognition: 15_000,
+        autoTerminate: 10_000,
+      },
       preserveLayout: true,
     },
   });
@@ -131,17 +135,44 @@ async function readOfficeFile(file: File): Promise<string> {
 }
 
 async function readImageFile(file: File): Promise<string> {
-  const worker = await createWorker("eng+ukr", 1, {
+  const workerPromise = createWorker("eng+ukr", 1, {
     workerPath: OCR_WORKER,
     corePath: OCR_CORE,
     langPath: OCR_LANG,
     cacheMethod: "write",
   });
+  let loadTimedOut = false;
+  let loadTimer: ReturnType<typeof setTimeout> | undefined;
+  let worker: Awaited<ReturnType<typeof createWorker>>;
 
   try {
-    const result = await worker.recognize(file);
+    const loadTimeout = new Promise<never>((_, reject) => {
+      loadTimer = setTimeout(() => {
+        loadTimedOut = true;
+        reject(new Error("OCR worker не завантажився за 30 секунд."));
+      }, 30_000);
+    });
+    worker = await Promise.race([workerPromise, loadTimeout]);
+  } catch (error) {
+    if (loadTimedOut) {
+      void workerPromise.then((lateWorker) => lateWorker.terminate()).catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    if (loadTimer !== undefined) clearTimeout(loadTimer);
+  }
+
+  let recognitionTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const recognitionTimeout = new Promise<never>((_, reject) => {
+      recognitionTimer = setTimeout(() => {
+        reject(new Error("OCR зображення перевищив ліміт 60 секунд."));
+      }, 60_000);
+    });
+    const result = await Promise.race([worker.recognize(file), recognitionTimeout]);
     return result.data.text;
   } finally {
+    if (recognitionTimer !== undefined) clearTimeout(recognitionTimer);
     await worker.terminate();
   }
 }
@@ -1139,6 +1170,11 @@ async function extractStoredFile(
         corePath: OCR_CORE,
         langPath: OCR_LANG,
         cacheMethod: "write",
+        timeout: {
+          workerLoad: 30_000,
+          recognition: 15_000,
+          autoTerminate: 10_000,
+        },
         preserveLayout: true,
       },
     });
@@ -1345,92 +1381,6 @@ function flattenChartData(value: unknown): string {
   return lines.join("\n").slice(0, 180000);
 }
 
-const MAX_BACKGROUND_VISION_BYTES = MAX_DOCUMENT_ASSET_BYTES;
-const MAX_ASSET_METADATA_BYTES = 256 * 1024;
-
-async function addBackgroundVisionDescriptions(
-  assets: ExtractedAsset[],
-  onProgress?: (message: string) => void,
-): Promise<ExtractedAsset[]> {
-  const result = [...assets];
-  let processedImages = 0;
-  let processedBytes = 0;
-  const candidates = result.filter((asset) => {
-    if (asset.assetType !== "image") return false;
-    const mimeType = asset.mimeType?.toLowerCase() ?? "";
-    const fileName = asset.fileName?.toLowerCase() ?? "";
-    return ["image/png", "image/jpeg", "image/webp"].includes(mimeType) ||
-      /\.(png|jpe?g|webp)$/.test(fileName);
-  });
-  // Process every eligible image in document order. The aggregate byte budget
-  // is the resource guard; a fixed image-count cap silently omitted later pages.
-  const selectedCandidates = candidates;
-  const totalCandidates = selectedCandidates.length;
-
-  for (const asset of selectedCandidates) {
-    const index = result.indexOf(asset);
-    const imageBytes = asset.data;
-    if (imageBytes.byteLength === 0) {
-      onProgress?.(`Фоновий Vision (Gemma 3): пропущено порожнє зображення ${asset.ordinal + 1}`);
-      continue;
-    }
-    if (processedBytes + imageBytes.byteLength > MAX_BACKGROUND_VISION_BYTES) {
-      onProgress?.(`Фоновий Vision (Gemma 3): досягнуто сумарний ліміт ${Math.round(MAX_BACKGROUND_VISION_BYTES / 1024 / 1024)} MiB; решту залишено для аналізу за запитом`);
-      continue;
-    }
-
-    processedImages += 1;
-    processedBytes += imageBytes.byteLength;
-    const visionStartedAt = performance.now();
-    onProgress?.(`Фоновий Vision (Gemma 3): аналіз ${processedImages}/${totalCandidates} · зображення ${asset.ordinal + 1}`);
-
-    try {
-      const description = await createBackgroundVisionDescription(OLLAMA_HOST, imageBytes);
-      if (description === null) {
-        onProgress?.(`Фоновий Vision (Gemma 3): пропущено ${processedImages}/${totalCandidates} — очікує інтерактивний запит або немає опису`);
-        continue;
-      }
-
-      const metadata = {
-        ...(asset.metadata ?? {}),
-        visionDescription: description,
-        visionModel: "sonne-gemma:latest",
-        visionPromptVersion: VISION_PROMPT_VERSION,
-        visionAnalyzedAt: new Date().toISOString(),
-      };
-      const metadataSize = new TextEncoder().encode(JSON.stringify(metadata)).byteLength;
-
-      if (metadataSize > MAX_ASSET_METADATA_BYTES) {
-        console.warn(`[Sonne Vision] Метадані зображення №${asset.ordinal + 1} перевищують ліміт.`);
-        onProgress?.(`Фоновий Vision (Gemma 3): опис ${processedImages}/${totalCandidates} не збережено — завеликі метадані`);
-        continue;
-      }
-
-      result[index] = { ...asset, metadata };
-      console.info("[Sonne Vision] Background image", {
-        image: asset.fileName || asset.ordinal + 1,
-        bytes: imageBytes.byteLength,
-        durationMs: Math.round(performance.now() - visionStartedAt),
-        result: "cached-for-index",
-      });
-      onProgress?.(`Фоновий Vision (Gemma 3): завершено ${processedImages}/${totalCandidates}`);
-    } catch (error) {
-      console.warn(
-        `[Sonne Vision] Не вдалося описати зображення №${asset.ordinal + 1}:`,
-        error,
-      );
-      console.info("[Sonne Vision] Background image", {
-        image: asset.fileName || asset.ordinal + 1,
-        bytes: imageBytes.byteLength,
-        durationMs: Math.round(performance.now() - visionStartedAt),
-        result: "failed",
-      });
-      onProgress?.(`Фоновий Vision (Gemma 3): помилка зображення ${asset.ordinal + 1} (${processedImages}/${totalCandidates})`);
-    }
-  }
-
-  return result;
-}
 
 function createAssetIndexChunks(assets: ExtractedAsset[]): IndexChunk[] {
   const result: IndexChunk[] = [];
@@ -1497,6 +1447,30 @@ type StoredAttachmentProcessingResult = {
   documentId?: string;
 };
 
+const MAX_PARALLEL_STORED_EXTRACTIONS = 1;
+let activeStoredExtractions = 0;
+const storedExtractionWaiters: Array<() => void> = [];
+
+async function withStoredExtractionSlot<T>(
+  operation: () => Promise<T>,
+  onQueued?: () => void,
+): Promise<T> {
+  if (activeStoredExtractions < MAX_PARALLEL_STORED_EXTRACTIONS) {
+    activeStoredExtractions += 1;
+  } else {
+    onQueued?.();
+    await new Promise<void>((resolve) => storedExtractionWaiters.push(resolve));
+  }
+
+  try {
+    return await operation();
+  } finally {
+    const next = storedExtractionWaiters.shift();
+    if (next) next();
+    else activeStoredExtractions = Math.max(0, activeStoredExtractions - 1);
+  }
+}
+
 const inFlightAttachmentProcessing = new Map<
   string,
   Promise<StoredAttachmentProcessingResult>
@@ -1523,7 +1497,18 @@ export function processStoredAttachment(
   const existing = inFlightAttachmentProcessing.get(key);
   if (existing) return existing;
 
-  const operation = processStoredAttachmentOnce(attachment).then((result) => {
+  const releaseExtractionSession = reserveInteractiveOllamaSession();
+  let extractionSessionReleased = false;
+  const releaseSessionOnce = () => {
+    if (extractionSessionReleased) return;
+    extractionSessionReleased = true;
+    releaseExtractionSession();
+  };
+  const operation = withStoredExtractionSlot(
+    () => processStoredAttachmentOnce(attachment),
+    () => attachment.onProgress?.("Очікування черги обробки документа…"),
+  ).then((result) => {
+    releaseSessionOnce();
     if (result.status === "completed" && result.documentId) {
       void processStoredAttachmentEmbeddings(attachment).then(() => {
         attachment.onProgress?.("");
@@ -1535,6 +1520,7 @@ export function processStoredAttachment(
     }
     return result;
   }).finally(() => {
+    releaseSessionOnce();
     if (inFlightAttachmentProcessing.get(key) === operation) {
       inFlightAttachmentProcessing.delete(key);
     }
@@ -1868,10 +1854,9 @@ async function processStoredAttachmentOnce(
       const extracted = isArchiveName(attachment.fileName)
         ? await extractStoredArchive(attachment)
         : await extractStoredFile(await loadStoredAttachment(attachment));
-      const visionAssets = await addBackgroundVisionDescriptions(
-        extracted.assets,
-        onProgress,
-      );
+      // Image bytes and OCR/alt-text metadata are persisted immediately.
+      // Expensive Gemma Vision is reserved for explicit image-analysis requests.
+      const visionAssets = extracted.assets;
 
       await renewClaim();
 

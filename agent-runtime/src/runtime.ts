@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { createMastraRuntime } from "./mastra.js";
 import type { HostBridgeClient } from "./host-bridge.js";
 import {
@@ -180,6 +181,40 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
   const checkpointWorkflow = mastra.getWorkflow("checkpointProbeWorkflow");
   const taskPlanningWorkflow = mastra.getWorkflow("taskPlanningWorkflow");
 
+  async function runTaskPlanningWorkflow(taskId: string) {
+    const run = await taskPlanningWorkflow.createRun({ runId: taskId });
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const timeout = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        // Reject immediately; cancellation is triggered out-of-band and must
+        // not itself be able to keep the caller waiting.
+        void run.cancel().catch(() => undefined);
+        reject(new Error("Task planning timed out after 120 seconds; Mastra workflow cancellation requested."));
+      }, 120_000);
+    });
+
+    try {
+      const result = await Promise.race([
+        run.start({ inputData: { taskId } }),
+        timeout,
+      ]);
+      if (result.status !== "success") {
+        throw new Error("Task planning workflow did not complete: " + result.status);
+      }
+      return result.result;
+    } catch (error) {
+      if (!timedOut) void run.cancel().catch(() => undefined);
+      if (timedOut) {
+        throw new Error("Task planning timed out after 120 seconds; Mastra workflow cancellation requested.");
+      }
+      throw error;
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
+  }
+
   return {
     async health() {
       try {
@@ -239,6 +274,8 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
           // the OpenAI tool_choice request field. Restrict the active tool
           // list and let the model select from that one available tool.
           activeTools: ["readCoverageManifest"],
+          maxSteps: 2,
+          modelSettings: { timeout: { totalMs: 90_000, stepMs: 80_000 } },
         },
       );
 
@@ -273,14 +310,28 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       };
     },
 
+    async probeTaskPlanning(taskId: string) {
+      return runTaskPlanningWorkflow(taskId);
+    },
+
     async startTaskPlanning(taskId: string) {
-      const run = await taskPlanningWorkflow.createRun({ runId: taskId });
-      const result = await run.start({ inputData: { taskId } });
-      if (result.status !== "success") {
-        throw new Error("Task planning workflow did not complete: " + result.status);
+      // Planning is deliberately separate from evidence execution. The UI
+      // must complete OCR/Vision/summary work before the Vision worker gate runs.
+      return runTaskPlanningWorkflow(taskId);
+    },
+
+    async executeTask(taskId: string) {
+      const raw = await hostBridge.request<unknown>("get_agent_task", { taskId });
+      if (!raw || typeof raw !== "object") throw new Error("Sonne task not found: " + taskId);
+      const task = z.object({
+        id: z.string(), status: z.string(), plan: z.unknown(),
+      }).parse(raw);
+      if (task.id !== taskId) throw new Error("Task identity mismatch during execution.");
+      if (task.status !== "planning" || task.plan === null || task.plan === undefined) {
+        throw new Error("Task is not planned and ready for evidence execution.");
       }
       try {
-        return await executePlannedTask(taskId, result.result, hostBridge);
+        return await executePlannedTask(taskId, task.plan, hostBridge);
       } catch (error) {
         const message = asErrorMessage(error).slice(0, 2048);
         const manifest = await hostBridge.request<{

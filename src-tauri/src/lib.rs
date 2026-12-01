@@ -74,6 +74,7 @@ pub fn run() {
             agent_runtime::agent_runtime_health,
             agent_runtime::agent_runtime_probe_tool_calling,
             agent_runtime::agent_runtime_start_task_planning,
+            agent_runtime::agent_runtime_execute_task,
             storage::commands::create_chat,
             storage::commands::list_chats,
             storage::commands::get_chat,

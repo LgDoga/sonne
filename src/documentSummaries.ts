@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ChatRequest } from "ollama/browser";
-import { createChatStream, OLLAMA_HOST } from "./ollamaClient";
+import { createChatStream, createOperationTimeout, OLLAMA_HOST } from "./ollamaClient";
 import type { RuntimeOptions } from "./modelRouting";
 import { estimateMessageTokens, resolveContextBudget, truncateTextToTokenBudget } from "./contextManager";
 import {
@@ -195,13 +195,19 @@ async function generateText(
     options: requestOptions,
   };
 
-  const active = await createChatStream(OLLAMA_HOST, request, signal);
+  const operationTimeout = createOperationTimeout(
+    signal,
+    120_000,
+    "Document summary model request timed out after 120 seconds.",
+  );
+  let active: Awaited<ReturnType<typeof createChatStream>> | null = null;
   let result = "";
   let sawDone = false;
   let doneReason: string | undefined;
   let evalCount: number | undefined;
 
   try {
+    active = await createChatStream(OLLAMA_HOST, request, operationTimeout.signal);
     for await (const chunk of active.stream) {
       if (signal.aborted) {
         throw new DOMException("Summary generation cancelled", "AbortError");
@@ -221,8 +227,14 @@ async function generateText(
         doneReason = terminal.done_reason;
       }
     }
+  } catch (error) {
+    if (operationTimeout.didTimeout()) {
+      throw new Error("Document summary model request timed out after 120 seconds.");
+    }
+    throw error;
   } finally {
-    active.dispose();
+    active?.dispose();
+    operationTimeout.dispose();
   }
 
   if (!sawDone) {

@@ -52,6 +52,7 @@ import {
   createChatStream,
   createEmbeddings,
   createVisionDescription,
+  reserveInteractiveOllamaSession,
   unloadOllamaModel,
   VISION_PROMPT_VERSION,
   VISION_CONFIG,
@@ -71,6 +72,57 @@ import {
   selectHistory,
 } from "./contextManager";
 import { getPromptEvalMetrics } from "./ollamaMetrics";
+
+function createIdleAbortWatchdog(
+  controller: AbortController,
+  timeoutMs: number,
+  message: string,
+) {
+  let timer: ReturnType<typeof setTimeout>;
+  const touch = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new Error(message)), timeoutMs);
+  };
+  touch();
+  return {
+    touch,
+    dispose: () => clearTimeout(timer),
+  };
+}
+
+function awaitWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  operation: string,
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return Promise.reject(new Error("Invalid operation timeout."));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`${operation} timed out after ${Math.ceil(timeoutMs / 1000)} seconds.`));
+    }, timeoutMs);
+
+    void promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -1151,6 +1203,7 @@ CSS підключено
     let rawFull = "";
     let pendingContent = "";
     let animationFrame: number | null = null;
+    let responseWatchdog: ReturnType<typeof createIdleAbortWatchdog> | null = null;
 
     function updateAssistant(update: Partial<ChatMessage>) {
       if (sendSession !== chatSessionRef.current) return;
@@ -1231,6 +1284,11 @@ CSS підключено
     }
 
 
+    // Reserve the single local model for this complete user turn. Background
+    // embeddings may continue between turns, but cannot repeatedly evict the
+    // selected chat model between Map/Reduce and final-answer requests.
+    const releaseInteractiveOllamaSession = reserveInteractiveOllamaSession();
+
     // --------------------------------------------------------
     // RUNTIME INSTRUCTIONS + OLLAMA REQUEST
     // --------------------------------------------------------
@@ -1296,6 +1354,9 @@ CSS підключено
         kind: "retrieval" | "fallback" | "summary";
       }> = [];
 
+      // File Engine + retrieval remain the canonical document path. The current
+      // Agent Runtime worker gates only validate metadata/coverage; they are not
+      // real document-analysis workers and must not block a user response.
       const processableAttachments = promotedAttachments;
       const contextAttachmentSources = [
         ...processableAttachments.map((attachment) => ({
@@ -1320,6 +1381,7 @@ CSS підключено
 
       if (promotedAttachments.length > 0) {
         const processedDocuments = new Map<string, string>();
+        const processingFailures: string[] = [];
         // start_turn has now assigned these references to savedUser.id. Wait
         // for each exact immutable version before embedding/searching the prompt.
         // processStoredAttachment is single-flight, so this awaits the same job
@@ -1329,55 +1391,44 @@ CSS підключено
             if (generationController?.signal.aborted) {
               throw new DOMException("Операцію скасовано", "AbortError");
             }
-            const processing = await awaitWithAbort(
-              processStoredAttachment({
-                id: file.id,
-                chatId: file.chatId || chatId,
-                attachmentVersionId: file.attachmentVersionId,
-                versionNumber: file.versionNumber,
-                fileName: file.fileName,
-                mimeType: file.mimeType,
-                originalSize: file.originalSize,
-              }),
-              generationController?.signal,
+            const processing = await awaitWithTimeout(
+              awaitWithAbort(
+                processStoredAttachment({
+                  id: file.id,
+                  chatId: file.chatId || chatId,
+                  attachmentVersionId: file.attachmentVersionId,
+                  versionNumber: file.versionNumber,
+                  fileName: file.fileName,
+                  mimeType: file.mimeType,
+                  originalSize: file.originalSize,
+                }),
+                generationController?.signal,
+              ),
+              180_000,
+              `Обробка вкладення ${file.fileName}`,
             );
             if (processing.status === "completed" && processing.documentId) {
               processedDocuments.set(file.id, processing.documentId);
+            } else {
+              processingFailures.push(`${file.fileName}: extraction status ${processing.status}`);
             }
           } catch (error) {
             if (generationController?.signal.aborted) {
               throw new DOMException("Операцію скасовано", "AbortError");
             }
+            const message = error instanceof Error ? error.message : String(error);
+            processingFailures.push(`${file.fileName}: ${message}`);
             console.warn(`[Sonne] Індексація ${file.fileName} не завершилася:`, error);
           }
         }));
 
-        // Persist an orchestrated analysis task against the exact sent message
-        // only after the canonical File Engine has completed extraction.
-        if (processedDocuments.size > 0) {
-          try {
-            const task = await invoke<{ id: string }>("create_agent_task", {
-              chatId,
-              messageId: savedUser.id,
-              taskType: "document-analysis",
-              request: {
-                prompt,
-                sourceAttachmentIds: [...processedDocuments.keys()],
-                extractor: EXTRACTOR_ID,
-                extractorVersion: EXTRACTOR_VERSION,
-              },
-              modelName: backendConfig?.ollamaModel ?? null,
-            });
-            const execution = await invoke<{
-              status?: string;
-              coverage?: { expected: number; verified: number; failed: number; unsupported: number };
-            }>("agent_runtime_start_task_planning", { taskId: task.id });
-            if (execution.status !== "completed") {
-              console.warn("[Sonne Agents] Task execution did not complete:", task.id, execution);
-            }
-          } catch (error) {
-            console.warn("[Sonne Agents] Durable document task was not completed:", error);
-          }
+        if (processedDocuments.size !== processableAttachments.length || processingFailures.length > 0) {
+          throw new Error(
+            "Аналіз не запущено: не всі прикріплені файли успішно оброблені.\n" +
+            (processingFailures.length > 0
+              ? processingFailures.join("\n")
+              : `Успішно оброблено ${processedDocuments.size} із ${processableAttachments.length} файлів.`),
+          );
         }
 
         if (!imageOnlyAnalysisRequest && !fullDocumentSummaryRequest) {
@@ -1548,7 +1599,10 @@ CSS підключено
           }
 
           const summaryFailures: string[] = [];
-          for (const file of processableAttachments) {
+          for (const [summaryIndex, file] of processableAttachments.entries()) {
+            updateAssistant({
+              visionProgress: `Повний аналіз: формую доказовий підсумок ${summaryIndex + 1}/${processableAttachments.length} · ${file.fileName}…`,
+            });
             const documentId = processedDocuments.get(file.id);
             if (!documentId) {
               summaryFailures.push(`${file.fileName}: документ не пройшов повну обробку або не має document ID`);
@@ -1575,6 +1629,9 @@ CSS підключено
                 format: "Map-Reduce summary",
                 content: summary,
                 kind: "summary",
+              });
+              updateAssistant({
+                visionProgress: `Повний аналіз: підсумок ${summaryIndex + 1}/${processableAttachments.length} готовий · ${file.fileName}`,
               });
             } catch (error) {
               if (generationController?.signal.aborted) {
@@ -1877,7 +1934,7 @@ CSS підключено
 
       // Explicit image analysis: enumerate every image from current and explicitly
       // resolved historical attachments, keyed by exact message/reference/version.
-      if (explicitImageAnalysis && contextAttachmentSources.length > 0) {
+      if ((explicitImageAnalysis || (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest)) && contextAttachmentSources.length > 0) {
         type VisionAsset = {
           assetId: string;
           assetType: string;
@@ -2124,6 +2181,9 @@ CSS підключено
                 throw new DOMException("Generation cancelled", "AbortError");
               }
               const message = error instanceof Error ? error.message : String(error);
+              if (/timed out after 120 seconds/i.test(message)) {
+                throw new Error(`${asset.attachmentName} / ${displayName}: ${message}`);
+              }
               failures.push(`${asset.attachmentName} / ${displayName}: ${message}`);
               completed += 1;
               perAssetTimings.push({
@@ -2503,6 +2563,11 @@ CSS підключено
       );
       perfTrace.requestNumPredict = chatRequestBody.options?.num_predict ?? null;
 
+      responseWatchdog = createIdleAbortWatchdog(
+        generationController,
+        120_000,
+        "Ollama не надала нових даних протягом 120 секунд. Поточний запит скасовано.",
+      );
       const activeRequest = await createChatStream(
         OLLAMA_URL,
         chatRequestBody,
@@ -2515,9 +2580,15 @@ CSS підключено
 
       activeGeneration.request = activeRequest;
 
-      if (activeGeneration.cancelled || generationController.signal.aborted) {
+      if (activeGeneration.cancelled) {
         activeRequest.abort();
         throw new DOMException("Generation cancelled", "AbortError");
+      }
+      if (generationController.signal.aborted) {
+        activeRequest.abort();
+        throw generationController.signal.reason instanceof Error
+          ? generationController.signal.reason
+          : new DOMException("Generation aborted", "AbortError");
       }
 
       // ------------------------------------------------------
@@ -2545,12 +2616,13 @@ CSS підключено
       }
 
       for await (const chunk of activeRequest.stream) {
-        if (
-          activeGeneration.cancelled ||
-          generationController.signal.aborted
-        ) {
-          break;
+        if (activeGeneration.cancelled) break;
+        if (generationController.signal.aborted) {
+          throw generationController.signal.reason instanceof Error
+            ? generationController.signal.reason
+            : new DOMException("Generation aborted", "AbortError");
         }
+        responseWatchdog?.touch();
 
         perfObserveChunk(perfTrace, chunk); // [perf-diag]
         perfLogStreamProgress(perfTrace);
@@ -2560,8 +2632,13 @@ CSS підключено
         queueContent(chunk.message?.content || "");
       }
 
-      if (activeGeneration.cancelled || generationController.signal.aborted) {
+      if (activeGeneration.cancelled) {
         throw new DOMException("Generation cancelled", "AbortError");
+      }
+      if (generationController.signal.aborted) {
+        throw generationController.signal.reason instanceof Error
+          ? generationController.signal.reason
+          : new DOMException("Generation aborted", "AbortError");
       }
 
       flushPendingContent();
@@ -2589,16 +2666,23 @@ CSS підключено
       // ------------------------------------------------------
 
       console.error("[Sonne] Raw request error:", err);
+      const effectiveError =
+        generationController.signal.aborted && !activeGeneration.cancelled &&
+        generationController.signal.reason instanceof Error
+          ? generationController.signal.reason
+          : err;
       const errMsg =
-        err instanceof Error
-          ? err.message
-          : typeof err === "string"
-            ? err
-            : "Помилка з'єднання з Ollama";
+        effectiveError instanceof Error
+          ? effectiveError.message
+          : typeof effectiveError === "string"
+            ? effectiveError
+            : "Помилка локального запиту";
+
+
 
       flushPendingContent();
 
-      if (activeGeneration.cancelled || generationController.signal.aborted) {
+      if (activeGeneration.cancelled) {
         if (backendConfig.backend !== "gemma") {
           void unloadOllamaModel(OLLAMA_HOST, "sonne-gemma:latest").catch((unloadError) => {
             console.warn("[Sonne Vision] Не вдалося звільнити Gemma після скасування:", unloadError);
@@ -2630,6 +2714,9 @@ CSS підключено
 
       await persistAssistantMessage(`Не вдалося обробити запит: ${errMsg}`);
     } finally {
+      responseWatchdog?.dispose();
+      responseWatchdog = null;
+      releaseInteractiveOllamaSession();
       try {
         flushPendingContent();
       } catch (error) {

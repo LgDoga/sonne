@@ -369,7 +369,7 @@ impl AgentRuntimeService {
     }
 
     pub fn probe_tool_calling(&self) -> Result<Value, String> {
-        self.request("probe.toolCalling", None, Duration::from_secs(10 * 60))
+        self.request("probe.toolCalling", None, Duration::from_secs(130))
     }
 
     pub fn start_task_planning(&self, task_id: &str) -> Result<Value, String> {
@@ -388,7 +388,33 @@ impl AgentRuntimeService {
         let result = self.request(
             "task.plan",
             Some(json!({"taskId": task_id})),
-            Duration::from_secs(10 * 60),
+            Duration::from_secs(130),
+        );
+        if let Ok(mut active) = self.shared.active_task_id.lock() {
+            if active.as_deref() == Some(task_id) {
+                *active = None;
+            }
+        }
+        result
+    }
+
+    pub fn execute_task(&self, task_id: &str) -> Result<Value, String> {
+        Uuid::parse_str(task_id).map_err(|_| "Invalid agent task ID".to_string())?;
+        {
+            let mut active = self
+                .shared
+                .active_task_id
+                .lock()
+                .map_err(|_| "Agent task scope lock is poisoned".to_string())?;
+            if active.is_some() {
+                return Err("Another agent task is currently using the host bridge".into());
+            }
+            *active = Some(task_id.to_string());
+        }
+        let result = self.request(
+            "task.execute",
+            Some(json!({"taskId": task_id})),
+            Duration::from_secs(120),
         );
         if let Ok(mut active) = self.shared.active_task_id.lock() {
             if active.as_deref() == Some(task_id) {
@@ -399,55 +425,74 @@ impl AgentRuntimeService {
     }
 }
 
+fn find_executable_on_path(program: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|directory| directory.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
 fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
-    let target = env!("SONNE_TARGET_TRIPLE");
-    let extension = if cfg!(windows) { ".exe" } else { "" };
-    let sidecar_name = format!("sonne-node-{target}{extension}");
-
-    let development_sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("binaries")
-        .join(&sidecar_name);
-
-    let executable_directory = env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
-
-    let resource_directory = app.path().resource_dir().ok();
-
-    let mut sidecar_candidates = Vec::new();
-    if let Some(directory) = executable_directory.as_ref() {
-        sidecar_candidates.push(directory.join(format!("sonne-node{extension}")));
-        sidecar_candidates.push(directory.join(&sidecar_name));
-    }
-    if let Some(directory) = resource_directory.as_ref() {
-        sidecar_candidates.push(directory.join(format!("sonne-node{extension}")));
-        sidecar_candidates.push(directory.join(&sidecar_name));
-    }
-    sidecar_candidates.push(development_sidecar.clone());
-
-    let node_binary = sidecar_candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .unwrap_or(development_sidecar);
-
     let development_entrypoint =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../agent-runtime/dist/index.js");
-    let packaged_entrypoint =
-        resource_directory.map(|directory| directory.join("agent-runtime/dist/index.js"));
 
-    let entrypoint = packaged_entrypoint
-        .filter(|path| path.is_file())
-        .unwrap_or(development_entrypoint);
+    let (node_binary, entrypoint) = if cfg!(debug_assertions) {
+        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node_binary = env::var_os("SONNE_DEV_NODE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| find_executable_on_path(node_name))
+            .ok_or_else(|| {
+                "Node.js was not found for Tauri dev mode. Install Node.js or set SONNE_DEV_NODE to its absolute path.".to_string()
+            })?;
+
+        (node_binary, development_entrypoint)
+    } else {
+        let target = env!("SONNE_TARGET_TRIPLE");
+        let extension = if cfg!(windows) { ".exe" } else { "" };
+        let sidecar_name = format!("sonne-node-{target}{extension}");
+        let development_sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(&sidecar_name);
+
+        let executable_directory = env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let resource_directory = app.path().resource_dir().ok();
+
+        let mut sidecar_candidates = Vec::new();
+        if let Some(directory) = executable_directory.as_ref() {
+            sidecar_candidates.push(directory.join(format!("sonne-node{extension}")));
+            sidecar_candidates.push(directory.join(&sidecar_name));
+        }
+        if let Some(directory) = resource_directory.as_ref() {
+            sidecar_candidates.push(directory.join(format!("sonne-node{extension}")));
+            sidecar_candidates.push(directory.join(&sidecar_name));
+        }
+        sidecar_candidates.push(development_sidecar.clone());
+
+        let node_binary = sidecar_candidates
+            .into_iter()
+            .find(|path| path.is_file())
+            .unwrap_or(development_sidecar);
+        let packaged_entrypoint =
+            resource_directory.map(|directory| directory.join("agent-runtime/dist/index.js"));
+        let entrypoint = packaged_entrypoint
+            .filter(|path| path.is_file())
+            .unwrap_or(development_entrypoint);
+
+        (node_binary, entrypoint)
+    };
 
     if !node_binary.is_file() {
         return Err(format!(
-            "Bundled Node sidecar is missing: {}. Run npm run prepare:agent-runtime.",
+            "Bundled Node runtime is missing: {}. For production, rebuild with npm run prepare:agent-runtime.",
             node_binary.display()
         ));
     }
     if !entrypoint.is_file() {
         return Err(format!(
-            "Agent Runtime entrypoint is missing: {}. Run npm run prepare:agent-runtime.",
+            "Agent Runtime entrypoint is missing: {}. Run npm run build --prefix agent-runtime.",
             entrypoint.display()
         ));
     }
@@ -473,6 +518,14 @@ pub fn agent_runtime_start_task_planning(
     task_id: String,
 ) -> Result<Value, String> {
     service.start_task_planning(&task_id)
+}
+
+#[tauri::command]
+pub fn agent_runtime_execute_task(
+    service: State<'_, AgentRuntimeService>,
+    task_id: String,
+) -> Result<Value, String> {
+    service.execute_task(&task_id)
 }
 
 impl Drop for AgentRuntimeService {

@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.sonne.app",
   "build": {
-    "beforeDevCommand": "npm run prepare:agent-runtime && npm run dev",
+    "beforeDevCommand": "npm run build --prefix agent-runtime && npm run dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "npm run build && npm run prepare:agent-runtime",
     "frontendDist": "../dist"

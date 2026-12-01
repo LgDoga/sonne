@@ -3,7 +3,8 @@ import { Agent } from "@mastra/core/agent";
 import { createTool } from "@mastra/core/tools";
 import { createStep, createWorkflow } from "@mastra/core/workflows";
 import { z } from "zod";
-import { getLocalModelReference } from "../local-gateway.js";
+import { createLocalLanguageModel } from "../local-gateway.js";
+import { getModelName, OLLAMA_TAGS_URL } from "../config.js";
 import type { HostBridge } from "../host-bridge.js";
 
 const PlanSchema = z.object({
@@ -72,14 +73,15 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
     inputSchema: z.object({taskId: z.string().min(1).max(128)}),
     outputSchema: z.object({
       taskId: z.string(), runId: z.string(), status: z.literal("planned"),
-      stepCount: z.number().int().positive(), stepIds: z.array(z.string()),
+      modelName: z.string(), stepCount: z.number().int().positive(), stepIds: z.array(z.string()),
     }),
-    execute: async ({inputData}) => {
+    execute: async ({inputData, abortSignal}) => {
       const {taskId} = inputData;
       const raw = await host.request<unknown>("get_agent_task", {taskId});
       if (!raw || typeof raw !== "object") throw new Error("Sonne task not found: " + taskId);
       const task = z.object({
         id: z.string(), taskType: z.string(), status: z.string(),
+        modelName: z.string().nullable().optional(),
         request: z.unknown(), cancelRequested: z.boolean(),
       }).parse(raw);
       if (task.id !== taskId) throw new Error("Task identity mismatch.");
@@ -96,6 +98,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
 
       const request = typeof task.request === "string" ? task.request :
         JSON.stringify(task.request);
+      const modelName = task.modelName ?? getModelName();
       const planner = new Agent({
         id: "sonne-task-planner",
         name: "Sonne Task Planner",
@@ -108,13 +111,38 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
           "Dependencies may only reference earlier step keys. Persist the plan by calling persistTaskPlan exactly once.",
           "Never invent file contents, extraction results or evidence.",
         ].join("\n"),
-        model: getLocalModelReference(),
+        // Use a concrete AI SDK model object. A dynamically-created Agent
+        // must not resolve the custom gateway by string ID outside the parent
+        // Mastra registry/context.
+        model: createLocalLanguageModel(modelName),
         tools: {persistTaskPlan: createPersistTaskPlanTool(host, taskId)},
       });
       try {
+        const healthResponse = await fetch(OLLAMA_TAGS_URL, {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (!healthResponse.ok) {
+          throw new Error(`Ollama health check failed: HTTP ${healthResponse.status}`);
+        }
+        const tags = await healthResponse.json() as { models?: Array<{ name?: string }> };
+        const availableModels = (tags.models ?? [])
+          .map((entry) => entry.name)
+          .filter((name): name is string => typeof name === "string");
+        if (!availableModels.includes(modelName)) {
+          throw new Error(
+            `Selected local Ollama model "${modelName}" is not installed. Available: ${availableModels.join(", ") || "none"}`,
+          );
+        }
         const response = await planner.generate(
           "Task type: " + task.taskType + "\nUser request: " + request,
-          {activeTools: ["persistTaskPlan"]},
+          {
+            activeTools: ["persistTaskPlan"],
+            abortSignal,
+            maxSteps: 2,
+            modelSettings: {
+              timeout: { totalMs: 90_000, stepMs: 80_000 },
+            },
+          },
         );
         const toolResult = response.toolResults?.find(
           result => result.payload.toolName === "persistTaskPlan",
@@ -129,7 +157,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
           stepIds: z.array(z.string()),
         }).parse(toolResult.payload.result);
         return {taskId, runId: taskId, status: "planned" as const,
-          stepCount: persisted.stepCount, stepIds: persisted.stepIds};
+          modelName, stepCount: persisted.stepCount, stepIds: persisted.stepIds};
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         await host.request("set_agent_task_status", {
@@ -146,7 +174,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
     inputSchema: z.object({taskId: z.string().min(1).max(128)}),
     outputSchema: z.object({
       taskId: z.string(), runId: z.string(), status: z.literal("planned"),
-      stepCount: z.number().int().positive(), stepIds: z.array(z.string()),
+      modelName: z.string(), stepCount: z.number().int().positive(), stepIds: z.array(z.string()),
     }),
   }).then(step).commit();
 }

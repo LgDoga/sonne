@@ -15,12 +15,42 @@ export type ActiveOllamaChatStream = {
   dispose: () => void;
 };
 
+export function createOperationTimeout(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+  message: string,
+) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const forwardAbort = () => {
+    controller.abort(parentSignal?.reason ?? new DOMException("Operation cancelled", "AbortError"));
+  };
+  if (parentSignal?.aborted) {
+    forwardAbort();
+  } else {
+    parentSignal?.addEventListener("abort", forwardAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(message));
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    dispose: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", forwardAbort);
+    },
+  };
+}
+
 // All local Ollama calls share one FIFO lease. This prevents Vision, embeddings,
 // and a large response model from competing for unified memory at the same time.
 let ollamaOperationTail: Promise<void> = Promise.resolve();
 let lastOllamaModel: string | null = null;
 let interactiveOllamaWaiters = 0;
 let activeInteractiveOllamaOperations = 0;
+let interactiveOllamaSessionReservations = 0;
 let backgroundOllamaOperationPendingOrActive = false;
 
 async function acquireOllamaLease(signal?: AbortSignal): Promise<() => void> {
@@ -83,8 +113,20 @@ async function acquireInteractiveOllamaLease(signal?: AbortSignal): Promise<() =
   }
 }
 
+export function reserveInteractiveOllamaSession(): () => void {
+  interactiveOllamaSessionReservations += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    interactiveOllamaSessionReservations = Math.max(0, interactiveOllamaSessionReservations - 1);
+  };
+}
+
 function hasInteractiveOllamaWork(): boolean {
-  return interactiveOllamaWaiters > 0 || activeInteractiveOllamaOperations > 0;
+  return interactiveOllamaWaiters > 0 ||
+    activeInteractiveOllamaOperations > 0 ||
+    interactiveOllamaSessionReservations > 0;
 }
 
 function createAbortableFetch(
@@ -129,6 +171,7 @@ async function requestOllamaModelUnload(host: string, model: string): Promise<vo
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ model, prompt: "", stream: false, keep_alive: 0 }),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) {
     throw new Error(`Не вдалося звільнити модель ${model}: HTTP ${response.status}`);
@@ -206,7 +249,6 @@ export const VISION_PROMPT_VERSION = 2;
 export const VISION_CONFIG = {
   // Resource limits are byte-based, not image-count-based. Every eligible
   // asset can be considered until the document aggregate budget is reached.
-  backgroundMaxBytes: 64 * 1024 * 1024,
   maxAssetBytes: 16 * 1024 * 1024,
   descriptionMaxTokens: 384,
 } as const;
@@ -216,23 +258,27 @@ export async function createVisionDescription(
   image: Uint8Array,
   signal?: AbortSignal,
 ): Promise<string> {
-  const releaseLease = await acquireInteractiveOllamaLease(signal);
+  const operationTimeout = createOperationTimeout(
+    signal,
+    120_000,
+    "Vision model request timed out after 120 seconds.",
+  );
   const cleanups: Array<() => void> = [];
+  let releaseLease: (() => void) | null = null;
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     while (cleanups.length > 0) cleanups.pop()?.();
-    releaseLease();
+    releaseLease?.();
   };
-  const client = new Ollama({
-    host,
-    ...(signal
-      ? { fetch: createAbortableFetch(signal, (cleanup) => cleanups.push(cleanup)) }
-      : {}),
-  });
 
   try {
+    releaseLease = await acquireInteractiveOllamaLease(operationTimeout.signal);
+    const client = new Ollama({
+      host,
+      fetch: createAbortableFetch(operationTimeout.signal, (cleanup) => cleanups.push(cleanup)),
+    });
     await unloadPreviousOllamaModel(host, "sonne-gemma:latest");
     lastOllamaModel = "sonne-gemma:latest";
     const response = await client.chat({
@@ -255,7 +301,13 @@ export async function createVisionDescription(
       options: { temperature: 0, num_predict: VISION_CONFIG.descriptionMaxTokens },
     });
     return response.message.content.trim();
+  } catch (error) {
+    if (operationTimeout.didTimeout()) {
+      throw new Error("Vision model request timed out after 120 seconds.");
+    }
+    throw error;
   } finally {
+    operationTimeout.dispose();
     dispose();
   }
 }
@@ -282,23 +334,27 @@ export async function createEmbeddings(
 ): Promise<number[][]> {
   if (input.length === 0) return [];
 
-  const releaseLease = await acquireInteractiveOllamaLease(signal);
+  const operationTimeout = createOperationTimeout(
+    signal,
+    60_000,
+    "Ollama embedding request timed out after 60 seconds.",
+  );
   const cleanups: Array<() => void> = [];
+  let releaseLease: (() => void) | null = null;
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     while (cleanups.length > 0) cleanups.pop()?.();
-    releaseLease();
+    releaseLease?.();
   };
-  const client = new Ollama({
-    host,
-    ...(signal
-      ? { fetch: createAbortableFetch(signal, (cleanup) => cleanups.push(cleanup)) }
-      : {}),
-  });
 
   try {
+    releaseLease = await acquireInteractiveOllamaLease(operationTimeout.signal);
+    const client = new Ollama({
+      host,
+      fetch: createAbortableFetch(operationTimeout.signal, (cleanup) => cleanups.push(cleanup)),
+    });
     await unloadPreviousOllamaModel(host, "nomic-embed-text:latest");
     lastOllamaModel = "nomic-embed-text:latest";
     const response = await client.embed({
@@ -307,7 +363,13 @@ export async function createEmbeddings(
       truncate: false,
     });
     return response.embeddings;
+  } catch (error) {
+    if (operationTimeout.didTimeout()) {
+      throw new Error("Ollama embedding request timed out after 60 seconds.");
+    }
+    throw error;
   } finally {
+    operationTimeout.dispose();
     dispose();
   }
 }
@@ -317,73 +379,6 @@ export async function createEmbeddings(
  * chat/Vision/query request is active or queued; the caller should yield and
  * retry later. It never changes the FIFO queue ordering or pre-enqueues batches.
  */
-async function acquireBackgroundOllamaLease(): Promise<(() => void) | null> {
-  if (hasInteractiveOllamaWork() || backgroundOllamaOperationPendingOrActive) return null;
-  backgroundOllamaOperationPendingOrActive = true;
-  try {
-    if (hasInteractiveOllamaWork()) {
-      backgroundOllamaOperationPendingOrActive = false;
-      return null;
-    }
-    const release = await acquireOllamaLease();
-    if (hasInteractiveOllamaWork()) {
-      release();
-      backgroundOllamaOperationPendingOrActive = false;
-      return null;
-    }
-    return () => {
-      release();
-      backgroundOllamaOperationPendingOrActive = false;
-    };
-  } catch (error) {
-    backgroundOllamaOperationPendingOrActive = false;
-    throw error;
-  }
-}
-
-/** Low-priority Vision. It yields whenever an interactive Ollama operation is queued. */
-export async function createBackgroundVisionDescription(
-  host: string,
-  image: Uint8Array,
-): Promise<string | null> {
-  if (image.byteLength === 0 || image.byteLength > VISION_CONFIG.maxAssetBytes) return null;
-  const releaseLease = await acquireBackgroundOllamaLease();
-  if (!releaseLease) return null;
-  try {
-    const client = new Ollama({ host });
-    await unloadPreviousOllamaModel(host, "sonne-gemma:latest");
-    lastOllamaModel = "sonne-gemma:latest";
-    const response = await client.chat({
-      model: "sonne-gemma:latest",
-      stream: false,
-      keep_alive: "5m",
-      messages: [{
-        role: "user",
-        content:
-          "Опиши лише те, що достовірно видно на зображенні. Не вигадуй даних, " +
-          "не роби припущень про причини, наслідки чи призначення зображення. " +
-          "Для графіків і таблиць передай читабельні назви осей, одиниці, легенду " +
-          "й числові значення; для схем — видимі підписи та зв'язки. " +
-          "Нерозбірливе познач як невідоме. Відповідай українською.",
-        images: [image],
-      }],
-      options: { temperature: 0, num_predict: VISION_CONFIG.descriptionMaxTokens },
-    });
-    const terminal = response as typeof response & {
-      done_reason?: string;
-      eval_count?: number;
-    };
-    if (terminal.done_reason === "length" ||
-        (typeof terminal.eval_count === "number" &&
-         terminal.eval_count >= VISION_CONFIG.descriptionMaxTokens)) {
-      throw new Error("Ollama обрізала опис зображення через ліміт виходу.");
-    }
-    return response.message.content.trim() || null;
-  } finally {
-    releaseLease();
-  }
-}
-
 export async function createBackgroundEmbeddings(
   host: string,
   input: string[],
@@ -391,16 +386,29 @@ export async function createBackgroundEmbeddings(
   if (input.length === 0) return [];
   if (hasInteractiveOllamaWork() || backgroundOllamaOperationPendingOrActive) return null;
 
-  // Only one background batch may be queued or active globally. This prevents
-  // several documents from placing a backlog ahead of a newly arriving chat.
+  // Only one background batch may be queued or active globally. A user turn
+  // reserves priority across gaps between its individual model requests.
   backgroundOllamaOperationPendingOrActive = true;
+  const operationTimeout = createOperationTimeout(
+    undefined,
+    60_000,
+    "Background embedding request timed out after 60 seconds.",
+  );
+  const cleanups: Array<() => void> = [];
   let releaseLease: (() => void) | undefined;
+
   try {
     if (hasInteractiveOllamaWork()) return null;
-    releaseLease = await acquireOllamaLease();
+    releaseLease = await acquireOllamaLease(operationTimeout.signal);
     if (hasInteractiveOllamaWork()) return null;
 
-    const client = new Ollama({ host });
+    const client = new Ollama({
+      host,
+      fetch: createAbortableFetch(
+        operationTimeout.signal,
+        (cleanup) => cleanups.push(cleanup),
+      ),
+    });
     await unloadPreviousOllamaModel(host, "nomic-embed-text:latest");
     lastOllamaModel = "nomic-embed-text:latest";
     const response = await client.embed({
@@ -409,9 +417,15 @@ export async function createBackgroundEmbeddings(
       truncate: false,
     });
     return response.embeddings;
+  } catch (error) {
+    if (operationTimeout.didTimeout()) {
+      throw new Error("Background embedding request timed out after 60 seconds.");
+    }
+    throw error;
   } finally {
+    while (cleanups.length > 0) cleanups.pop()?.();
+    operationTimeout.dispose();
     releaseLease?.();
     backgroundOllamaOperationPendingOrActive = false;
   }
 }
-

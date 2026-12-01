@@ -116,6 +116,12 @@ async function main(): Promise<void> {
           case "task.plan":
             result = await runtime.startTaskPlanning(command.params.taskId);
             break;
+          case "task.planProbe":
+            result = await runtime.probeTaskPlanning(command.params.taskId);
+            break;
+          case "task.execute":
+            result = await runtime.executeTask(command.params.taskId);
+            break;
           default: {
             const exhaustive: never = command;
             throw new Error("Unsupported command: " + String(exhaustive));
