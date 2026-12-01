@@ -1,0 +1,1301 @@
+use std::{
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{params, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tauri::State;
+use uuid::Uuid;
+
+use super::Storage;
+
+const MAX_TASK_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STEP_JSON_BYTES: usize = 1024 * 1024;
+const MAX_LOCATOR_JSON_BYTES: usize = 256 * 1024;
+const MAX_EVIDENCE_CONTENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COVERAGE_UNITS_PER_OPERATION: usize = 500;
+const MAX_TASK_PAGE_SIZE: i64 = 200;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTaskRecord {
+    pub id: String,
+    pub chat_id: String,
+    pub message_id: Option<String>,
+    pub task_type: String,
+    pub status: String,
+    pub plan_version: i64,
+    pub model_name: Option<String>,
+    pub runtime_name: String,
+    pub runtime_run_id: Option<String>,
+    pub request: Value,
+    pub plan: Option<Value>,
+    pub progress_expected: i64,
+    pub progress_processed: i64,
+    pub progress_failed: i64,
+    pub cancel_requested: bool,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub started_at: Option<i64>,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug)]
+struct TaskRow {
+    id: String,
+    chat_id: String,
+    message_id: Option<String>,
+    task_type: String,
+    status: String,
+    plan_version: i64,
+    model_name: Option<String>,
+    runtime_name: String,
+    runtime_run_id: Option<String>,
+    request_json: String,
+    plan_json: Option<String>,
+    progress_expected: i64,
+    progress_processed: i64,
+    progress_failed: i64,
+    cancel_requested: bool,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    started_at: Option<i64>,
+    completed_at: Option<i64>,
+}
+
+impl TaskRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            chat_id: row.get(1)?,
+            message_id: row.get(2)?,
+            task_type: row.get(3)?,
+            status: row.get(4)?,
+            plan_version: row.get(5)?,
+            model_name: row.get(6)?,
+            runtime_name: row.get(7)?,
+            runtime_run_id: row.get(8)?,
+            request_json: row.get(9)?,
+            plan_json: row.get(10)?,
+            progress_expected: row.get(11)?,
+            progress_processed: row.get(12)?,
+            progress_failed: row.get(13)?,
+            cancel_requested: row.get::<_, i64>(14)? != 0,
+            error_code: row.get(15)?,
+            error_message: row.get(16)?,
+            created_at: row.get(17)?,
+            updated_at: row.get(18)?,
+            started_at: row.get(19)?,
+            completed_at: row.get(20)?,
+        })
+    }
+
+    fn into_record(self) -> Result<AgentTaskRecord, String> {
+        let request = serde_json::from_str(&self.request_json)
+            .map_err(|error| format!("Stored task request is invalid JSON: {error}"))?;
+        let plan = self.plan_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|error| format!("Stored task plan is invalid JSON: {error}"))?;
+
+        Ok(AgentTaskRecord {
+            id: self.id,
+            chat_id: self.chat_id,
+            message_id: self.message_id,
+            task_type: self.task_type,
+            status: self.status,
+            plan_version: self.plan_version,
+            model_name: self.model_name,
+            runtime_name: self.runtime_name,
+            runtime_run_id: self.runtime_run_id,
+            request,
+            plan,
+            progress_expected: self.progress_expected,
+            progress_processed: self.progress_processed,
+            progress_failed: self.progress_failed,
+            cancel_requested: self.cancel_requested,
+            error_code: self.error_code,
+            error_message: self.error_message,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            started_at: self.started_at,
+            completed_at: self.completed_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageStatusCount {
+    pub unit_kind: String,
+    pub status: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentCoverageSummary {
+    pub expected: i64,
+    pub processed: i64,
+    pub verified: i64,
+    pub failed: i64,
+    pub unsupported: i64,
+    pub pending: i64,
+    pub by_kind_and_status: Vec<CoverageStatusCount>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageUnitInput {
+    pub unit_key: String,
+    pub unit_kind: String,
+    pub source_locator: Value,
+    #[serde(default = "default_required")]
+    pub required: bool,
+}
+
+fn default_required() -> bool {
+    true
+}
+
+fn now_timestamp() -> Result<i64, String> {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("System clock error: {error}"))?;
+    i64::try_from(duration.as_millis())
+        .map_err(|error| format!("Timestamp overflow: {error}"))
+}
+
+fn validate_token(value: &str, label: &str, max_length: usize) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > max_length
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+        })
+    {
+        return Err(format!("Invalid {label}"));
+    }
+    Ok(())
+}
+
+fn serialize_bounded(value: &Value, label: &str, max_bytes: usize) -> Result<String, String> {
+    let serialized = serde_json::to_string(value)
+        .map_err(|error| format!("Cannot serialize {label}: {error}"))?;
+    if serialized.len() > max_bytes {
+        return Err(format!("{label} exceeds the per-operation size limit"));
+    }
+    Ok(serialized)
+}
+
+fn validate_sha256(value: &str, label: &str) -> Result<(), String> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("{label} must be a 64-character SHA-256 hex digest"));
+    }
+    Ok(())
+}
+
+const TASK_SELECT: &str = "
+    SELECT id, chat_id, message_id, task_type, status, plan_version,
+           model_name, runtime_name, runtime_run_id, request_json, plan_json,
+           progress_expected, progress_processed, progress_failed,
+           cancel_requested, error_code, error_message, created_at,
+           updated_at, started_at, completed_at
+    FROM agent_tasks";
+
+fn query_task(connection: &rusqlite::Connection, task_id: &str)
+    -> Result<Option<AgentTaskRecord>, String>
+{
+    let sql = format!("{TASK_SELECT} WHERE id = ?1");
+    let row = connection.query_row(&sql, [task_id], TaskRow::from_row)
+        .optional()
+        .map_err(|error| format!("Cannot read agent task: {error}"))?;
+    row.map(TaskRow::into_record).transpose()
+}
+
+fn append_event(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    step_id: Option<&str>,
+    event_type: &str,
+    payload: &Value,
+    timestamp: i64,
+) -> Result<(), String> {
+    let payload_json = serde_json::to_string(payload)
+        .map_err(|error| format!("Cannot serialize agent task event: {error}"))?;
+    connection.execute(
+        "INSERT INTO agent_task_events
+            (id, task_id, step_id, event_type, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![Uuid::new_v4().to_string(), task_id, step_id, event_type, payload_json, timestamp],
+    ).map_err(|error| format!("Cannot append agent task event: {error}"))?;
+    Ok(())
+}
+
+fn task_transition_allowed(current: &str, next: &str) -> bool {
+    if current == next {
+        return true;
+    }
+    matches!(
+        (current, next),
+        ("queued", "planning" | "running" | "cancelled" | "failed")
+            | ("planning", "running" | "waiting_for_tool" | "paused" | "failed" | "cancelled")
+            | ("running", "waiting_for_tool" | "verifying" | "paused" | "failed" | "cancelled")
+            | ("waiting_for_tool", "running" | "verifying" | "failed" | "cancelled")
+            | ("verifying", "running" | "completed" | "failed" | "cancelled")
+            | ("paused", "queued" | "running" | "failed" | "cancelled")
+            | ("failed", "queued")
+    )
+}
+
+fn step_transition_allowed(current: &str, next: &str) -> bool {
+    if current == next {
+        return true;
+    }
+    matches!(
+        (current, next),
+        ("queued", "running" | "cancelled" | "failed" | "skipped")
+            | ("running", "waiting_for_tool" | "verifying" | "completed" | "failed" | "cancelled")
+            | ("waiting_for_tool", "running" | "verifying" | "failed" | "cancelled")
+            | ("verifying", "running" | "completed" | "failed" | "cancelled")
+            | ("failed", "queued")
+    )
+}
+
+fn refresh_progress(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    timestamp: i64,
+) -> Result<(), String> {
+    connection.execute(
+        "UPDATE agent_tasks
+         SET progress_expected = (
+                SELECT COUNT(*) FROM document_coverage_units
+                WHERE task_id = ?1 AND required = 1
+             ),
+             progress_processed = (
+                SELECT COUNT(*) FROM document_coverage_units
+                WHERE task_id = ?1 AND required = 1
+                  AND status IN ('processed', 'verified')
+             ),
+             progress_failed = (
+                SELECT COUNT(*) FROM document_coverage_units
+                WHERE task_id = ?1 AND required = 1
+                  AND status IN ('failed', 'unsupported')
+             ),
+             updated_at = ?2
+         WHERE id = ?1",
+        params![task_id, timestamp],
+    ).map_err(|error| format!("Cannot refresh task progress counters: {error}"))?;
+    Ok(())
+}
+
+impl Storage {
+    fn create_agent_task_record(
+        &mut self,
+        chat_id: &str,
+        message_id: Option<&str>,
+        task_type: &str,
+        request: &Value,
+        model_name: Option<&str>,
+    ) -> Result<AgentTaskRecord, String> {
+        validate_token(task_type, "task type", 64)?;
+        if model_name.is_some_and(|value| value.trim().is_empty() || value.len() > 200) {
+            return Err("Invalid model name".into());
+        }
+        let request_json = serialize_bounded(request, "Task request", MAX_TASK_JSON_BYTES)?;
+        let timestamp = now_timestamp()?;
+        let task_id = Uuid::new_v4().to_string();
+
+        let chat_exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE id = ?1)",
+            [chat_id],
+            |row| row.get(0),
+        ).map_err(|error| format!("Cannot validate task chat: {error}"))?;
+        if !chat_exists {
+            return Err("Cannot create a task for an unknown chat".into());
+        }
+
+        if let Some(message_id) = message_id {
+            let message_matches: bool = self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND chat_id = ?2)",
+                params![message_id, chat_id],
+                |row| row.get(0),
+            ).map_err(|error| format!("Cannot validate task message: {error}"))?;
+            if !message_matches {
+                return Err("Task message does not belong to the specified chat".into());
+            }
+        }
+
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin agent task transaction: {error}"))?;
+        tx.execute(
+            "INSERT INTO agent_tasks (
+                id, chat_id, message_id, task_type, status, model_name,
+                runtime_name, request_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 'mastra', ?6, ?7, ?7)",
+            params![task_id, chat_id, message_id, task_type, model_name, request_json, timestamp],
+        ).map_err(|error| format!("Cannot create agent task: {error}"))?;
+        append_event(&tx, &task_id, None, "task.created", &serde_json::json!({}), timestamp)?;
+        tx.commit().map_err(|error| format!("Cannot commit agent task: {error}"))?;
+
+        query_task(&self.connection, &task_id)?
+            .ok_or_else(|| "Created agent task could not be read back".into())
+    }
+
+    fn set_agent_task_status_record(
+        &mut self,
+        task_id: &str,
+        next_status: &str,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<AgentTaskRecord, String> {
+        if !matches!(
+            next_status,
+            "queued" | "planning" | "running" | "waiting_for_tool"
+                | "verifying" | "paused" | "completed" | "failed" | "cancelled"
+        ) {
+            return Err("Invalid agent task status".into());
+        }
+        if error_code.is_some_and(|value| value.len() > 128)
+            || error_message.is_some_and(|value| value.len() > 2048)
+        {
+            return Err("Task error details exceed the allowed size".into());
+        }
+
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin task status transaction: {error}"))?;
+        let (current, task_type): (String, String) = tx.query_row(
+            "SELECT status, task_type FROM agent_tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(|error| format!("Cannot read task status: {error}"))?
+            .ok_or_else(|| "Agent task not found".to_string())?;
+
+        if !task_transition_allowed(&current, next_status) {
+            return Err(format!("Invalid agent task transition: {current} -> {next_status}"));
+        }
+
+        if next_status == "completed"
+            && matches!(task_type.as_str(), "document-analysis" | "file-analysis" | "document-indexing")
+        {
+            let (expected, not_verified): (i64, i64) = tx.query_row(
+                "SELECT
+                    COUNT(*) FILTER (WHERE required = 1),
+                    COUNT(*) FILTER (WHERE required = 1 AND status <> 'verified')
+                 FROM document_coverage_units
+                 WHERE task_id = ?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(|error| format!("Cannot validate task coverage before completion: {error}"))?;
+            if expected == 0 || not_verified != 0 {
+                return Err(format!(
+                    "Cannot complete document task: {not_verified} of {expected} required coverage units are not verified"
+                ));
+            }
+        }
+
+        tx.execute(
+            "UPDATE agent_tasks
+             SET status = ?2, error_code = ?3, error_message = ?4,
+                 started_at = CASE WHEN ?2 IN ('planning', 'running')
+                                   THEN COALESCE(started_at, ?5) ELSE started_at END,
+                 completed_at = CASE WHEN ?2 IN ('completed', 'failed', 'cancelled')
+                                     THEN ?5 ELSE NULL END,
+                 updated_at = ?5
+             WHERE id = ?1",
+            params![task_id, next_status, error_code, error_message, timestamp],
+        ).map_err(|error| format!("Cannot update agent task status: {error}"))?;
+
+        append_event(
+            &tx, task_id, None, "task.status-changed",
+            &serde_json::json!({"from": current, "to": next_status, "errorCode": error_code}),
+            timestamp,
+        )?;
+        tx.commit().map_err(|error| format!("Cannot commit task status: {error}"))?;
+
+        query_task(&self.connection, task_id)?
+            .ok_or_else(|| "Updated agent task could not be read back".into())
+    }
+
+    fn save_agent_task_plan_record(&mut self, task_id: &str, plan: &Value) -> Result<(), String> {
+        let plan_json = serialize_bounded(plan, "Task plan", MAX_TASK_JSON_BYTES)?;
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin task plan transaction: {error}"))?;
+        let status: String = tx.query_row(
+            "SELECT status FROM agent_tasks WHERE id = ?1",
+            [task_id],
+            |row| row.get(0),
+        ).optional().map_err(|error| format!("Cannot read task before saving plan: {error}"))?
+            .ok_or_else(|| "Agent task not found".to_string())?;
+        if !matches!(status.as_str(), "queued" | "planning") {
+            return Err(format!("Cannot replace a task plan while task is {status}"));
+        }
+
+        tx.execute(
+            "UPDATE agent_tasks
+             SET plan_json = ?2, status = 'planning', updated_at = ?3
+             WHERE id = ?1",
+            params![task_id, plan_json, timestamp],
+        ).map_err(|error| format!("Cannot save agent task plan: {error}"))?;
+        append_event(&tx, task_id, None, "task.plan-saved", &serde_json::json!({}), timestamp)?;
+        tx.commit().map_err(|error| format!("Cannot commit task plan: {error}"))?;
+        Ok(())
+    }
+
+    fn set_agent_task_runtime_run_record(&mut self, task_id: &str, run_id: &str) -> Result<(), String> {
+        validate_token(run_id, "Mastra workflow run ID", 128)?;
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin runtime-link transaction: {error}"))?;
+        let changed = tx.execute(
+            "UPDATE agent_tasks SET runtime_run_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![task_id, run_id, timestamp],
+        ).map_err(|error| format!("Cannot link Mastra workflow run: {error}"))?;
+        if changed != 1 {
+            return Err("Agent task not found".into());
+        }
+        append_event(
+            &tx, task_id, None, "task.runtime-linked",
+            &serde_json::json!({"runId": run_id}), timestamp,
+        )?;
+        tx.commit().map_err(|error| format!("Cannot commit runtime link: {error}"))?;
+        Ok(())
+    }
+
+    fn upsert_agent_task_step_record(
+        &mut self,
+        task_id: &str,
+        step_key: &str,
+        worker_kind: &str,
+        ordinal: i64,
+        idempotency_key: &str,
+        dependencies: &[String],
+        input: Option<&Value>,
+        max_attempts: i64,
+    ) -> Result<String, String> {
+        validate_token(step_key, "task step key", 128)?;
+        validate_token(worker_kind, "worker kind", 64)?;
+        validate_token(idempotency_key, "idempotency key", 256)?;
+        if ordinal < 0 || !(1..=100).contains(&max_attempts) || dependencies.len() > 500 {
+            return Err("Invalid task step ordinal or retry/dependency limits".into());
+        }
+        for dependency in dependencies {
+            validate_token(dependency, "dependency step key", 128)?;
+            if dependency == step_key {
+                return Err("A task step cannot depend on itself".into());
+            }
+        }
+        let dependencies_json = serde_json::to_string(dependencies)
+            .map_err(|error| format!("Cannot serialize step dependencies: {error}"))?;
+        let input_json = input
+            .map(|value| serialize_bounded(value, "Task step input", MAX_STEP_JSON_BYTES))
+            .transpose()?;
+        let timestamp = now_timestamp()?;
+
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin task step transaction: {error}"))?;
+        let task_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id = ?1)",
+            [task_id],
+            |row| row.get(0),
+        ).map_err(|error| format!("Cannot validate task for step: {error}"))?;
+        if !task_exists {
+            return Err("Agent task not found".into());
+        }
+
+        let existing: Option<(String, String, String)> = tx.query_row(
+            "SELECT id, idempotency_key, status FROM agent_task_steps
+             WHERE task_id = ?1 AND step_key = ?2",
+            params![task_id, step_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(|error| format!("Cannot inspect existing task step: {error}"))?;
+
+        let step_id = if let Some((id, existing_key, existing_status)) = existing {
+            if existing_key != idempotency_key {
+                return Err("Step key already exists with a different idempotency key".into());
+            }
+            if existing_status != "completed" {
+                tx.execute(
+                    "UPDATE agent_task_steps
+                     SET worker_kind = ?3, ordinal = ?4, dependencies_json = ?5,
+                         input_json = COALESCE(?6, input_json),
+                         max_attempts = ?7, updated_at = ?8
+                     WHERE id = ?1 AND task_id = ?2",
+                    params![id, task_id, worker_kind, ordinal, dependencies_json,
+                            input_json, max_attempts, timestamp],
+                ).map_err(|error| format!("Cannot update existing task step: {error}"))?;
+            }
+            id
+        } else {
+            // Verify all dependency keys exist in the same task before persisting the step.
+            for dependency in dependencies {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_task_steps WHERE task_id = ?1 AND step_key = ?2)",
+                    params![task_id, dependency],
+                    |row| row.get(0),
+                ).map_err(|error| format!("Cannot validate task step dependency: {error}"))?;
+                if !exists {
+                    return Err(format!("Unknown task step dependency: {dependency}"));
+                }
+            }
+
+            let id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO agent_task_steps (
+                    id, task_id, step_key, worker_kind, ordinal, status,
+                    dependencies_json, idempotency_key, input_json,
+                    max_attempts, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?10)",
+                params![id, task_id, step_key, worker_kind, ordinal,
+                        dependencies_json, idempotency_key, input_json,
+                        max_attempts, timestamp],
+            ).map_err(|error| format!("Cannot insert task step: {error}"))?;
+            id
+        };
+
+        append_event(
+            &tx, task_id, Some(&step_id), "task.step-upserted",
+            &serde_json::json!({"stepKey": step_key, "workerKind": worker_kind}), timestamp,
+        )?;
+        tx.commit().map_err(|error| format!("Cannot commit task step: {error}"))?;
+        Ok(step_id)
+    }
+
+    fn set_agent_task_step_status_record(
+        &mut self,
+        task_id: &str,
+        step_id: &str,
+        next_status: &str,
+        output: Option<&Value>,
+        checkpoint: Option<&Value>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<(), String> {
+        if !matches!(
+            next_status,
+            "queued" | "running" | "waiting_for_tool" | "verifying"
+                | "completed" | "failed" | "cancelled" | "skipped"
+        ) {
+            return Err("Invalid task step status".into());
+        }
+        if error_code.is_some_and(|value| value.len() > 128)
+            || error_message.is_some_and(|value| value.len() > 2048)
+        {
+            return Err("Task step error details exceed the allowed size".into());
+        }
+        let output_json = output
+            .map(|value| serialize_bounded(value, "Task step output", MAX_STEP_JSON_BYTES))
+            .transpose()?;
+        let checkpoint_json = checkpoint
+            .map(|value| serialize_bounded(value, "Task step checkpoint", MAX_STEP_JSON_BYTES))
+            .transpose()?;
+        let timestamp = now_timestamp()?;
+
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin task step status transaction: {error}"))?;
+        let current: String = tx.query_row(
+            "SELECT status FROM agent_task_steps WHERE id = ?1 AND task_id = ?2",
+            params![step_id, task_id],
+            |row| row.get(0),
+        ).optional().map_err(|error| format!("Cannot read task step status: {error}"))?
+            .ok_or_else(|| "Task step not found".to_string())?;
+        if !step_transition_allowed(&current, next_status) {
+            return Err(format!("Invalid task step transition: {current} -> {next_status}"));
+        }
+
+        tx.execute(
+            "UPDATE agent_task_steps
+             SET status = ?3,
+                 output_json = COALESCE(?4, output_json),
+                 checkpoint_json = COALESCE(?5, checkpoint_json),
+                 error_code = ?6, error_message = ?7,
+                 attempt_count = attempt_count + CASE
+                    WHEN ?3 = 'running' AND status <> 'running' THEN 1 ELSE 0 END,
+                 started_at = CASE WHEN ?3 = 'running'
+                                   THEN COALESCE(started_at, ?8) ELSE started_at END,
+                 completed_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
+                                     THEN ?8 ELSE NULL END,
+                 lease_owner = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
+                                    THEN NULL ELSE lease_owner END,
+                 lease_expires_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
+                                         THEN NULL ELSE lease_expires_at END,
+                 updated_at = ?8
+             WHERE id = ?1 AND task_id = ?2",
+            params![step_id, task_id, next_status, output_json, checkpoint_json,
+                    error_code, error_message, timestamp],
+        ).map_err(|error| format!("Cannot update task step: {error}"))?;
+
+        append_event(
+            &tx, task_id, Some(step_id), "task.step-status-changed",
+            &serde_json::json!({"from": current, "to": next_status}), timestamp,
+        )?;
+        tx.commit().map_err(|error| format!("Cannot commit task step status: {error}"))?;
+        Ok(())
+    }
+
+    fn request_agent_task_cancel_record(&mut self, task_id: &str) -> Result<(), String> {
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin cancellation transaction: {error}"))?;
+        let changed = tx.execute(
+            "UPDATE agent_tasks SET cancel_requested = 1, updated_at = ?2
+             WHERE id = ?1 AND status NOT IN ('completed', 'failed', 'cancelled')",
+            params![task_id, timestamp],
+        ).map_err(|error| format!("Cannot request task cancellation: {error}"))?;
+        if changed == 0 {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id = ?1)",
+                [task_id],
+                |row| row.get(0),
+            ).map_err(|error| format!("Cannot verify agent task: {error}"))?;
+            if !exists {
+                return Err("Agent task not found".into());
+            }
+        } else {
+            append_event(&tx, task_id, None, "task.cancellation-requested", &serde_json::json!({}), timestamp)?;
+        }
+        tx.commit().map_err(|error| format!("Cannot commit cancellation request: {error}"))?;
+        Ok(())
+    }
+
+    fn upsert_document_coverage_units_record(
+        &mut self,
+        task_id: &str,
+        document_id: &str,
+        units: &[CoverageUnitInput],
+    ) -> Result<DocumentCoverageSummary, String> {
+        if units.is_empty() || units.len() > MAX_COVERAGE_UNITS_PER_OPERATION {
+            return Err(format!(
+                "Coverage inventory operation must contain 1 to {MAX_COVERAGE_UNITS_PER_OPERATION} units; continue larger inventories in sequential batches"
+            ));
+        }
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin coverage inventory transaction: {error}"))?;
+
+        let task_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id = ?1)",
+            [task_id],
+            |row| row.get(0),
+        ).map_err(|error| format!("Cannot validate task for coverage: {error}"))?;
+        let document_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM extracted_documents WHERE id = ?1)",
+            [document_id],
+            |row| row.get(0),
+        ).map_err(|error| format!("Cannot validate document for coverage: {error}"))?;
+        if !task_exists || !document_exists {
+            return Err("Coverage inventory task or extracted document was not found".into());
+        }
+
+        for unit in units {
+            validate_token(&unit.unit_key, "coverage unit key", 256)?;
+            validate_token(&unit.unit_kind, "coverage unit kind", 64)?;
+            let locator_json = serialize_bounded(
+                &unit.source_locator, "Coverage source locator", MAX_LOCATOR_JSON_BYTES,
+            )?;
+            tx.execute(
+                "INSERT INTO document_coverage_units (
+                    id, task_id, document_id, unit_key, unit_kind,
+                    source_locator_json, required, status, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'expected', ?8, ?8)
+                 ON CONFLICT(task_id, document_id, unit_key) DO UPDATE SET
+                    unit_kind = excluded.unit_kind,
+                    source_locator_json = excluded.source_locator_json,
+                    required = excluded.required,
+                    updated_at = excluded.updated_at",
+                params![
+                    Uuid::new_v4().to_string(), task_id, document_id,
+                    unit.unit_key, unit.unit_kind, locator_json,
+                    if unit.required { 1_i64 } else { 0_i64 }, timestamp
+                ],
+            ).map_err(|error| format!("Cannot upsert document coverage unit: {error}"))?;
+        }
+
+        refresh_progress(&tx, task_id, timestamp)?;
+        append_event(
+            &tx, task_id, None, "coverage.inventory-upserted",
+            &serde_json::json!({"documentId": document_id, "batchSize": units.len()}), timestamp,
+        )?;
+        tx.commit().map_err(|error| format!("Cannot commit coverage inventory: {error}"))?;
+        Self::read_document_coverage_summary(&self.connection, task_id)
+    }
+
+    fn save_document_evidence_record(
+        &mut self,
+        task_id: &str,
+        document_id: &str,
+        unit_key: &str,
+        evidence_kind: &str,
+        content_text: Option<&str>,
+        structured_content: Option<&Value>,
+        asset_blob_sha256: Option<&str>,
+    ) -> Result<String, String> {
+        validate_token(unit_key, "evidence unit key", 256)?;
+        validate_token(evidence_kind, "evidence kind", 64)?;
+        if content_text.is_some_and(|text| text.len() > MAX_EVIDENCE_CONTENT_BYTES) {
+            return Err("Evidence text exceeds the per-operation size limit".into());
+        }
+        if content_text.is_none() && structured_content.is_none() && asset_blob_sha256.is_none() {
+            return Err("Evidence must contain text, structured data, or an asset reference".into());
+        }
+        if let Some(asset_hash) = asset_blob_sha256 {
+            validate_sha256(asset_hash, "Asset blob hash")?;
+        }
+        let structured_json = structured_content
+            .map(|value| serialize_bounded(value, "Structured evidence", MAX_EVIDENCE_CONTENT_BYTES))
+            .transpose()?;
+
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin evidence transaction: {error}"))?;
+        let (locator_json, source_blob_sha256): (String, String) = tx.query_row(
+            "SELECT c.source_locator_json, d.blob_sha256
+             FROM document_coverage_units c
+             JOIN extracted_documents d ON d.id = c.document_id
+             WHERE c.task_id = ?1 AND c.document_id = ?2 AND c.unit_key = ?3",
+            params![task_id, document_id, unit_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(|error| format!("Cannot resolve evidence source identity: {error}"))?
+            .ok_or_else(|| "Evidence does not match an inventoried coverage unit".to_string())?;
+        if let Some(asset_hash) = asset_blob_sha256 {
+            let asset_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?1)",
+                [asset_hash],
+                |row| row.get(0),
+            ).map_err(|error| format!("Cannot validate evidence asset blob: {error}"))?;
+            if !asset_exists {
+                return Err("Evidence asset blob is not registered in storage".into());
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        if let Some(text) = content_text {
+            hasher.update(text.as_bytes());
+        }
+        if let Some(json) = structured_json.as_deref() {
+            hasher.update(json.as_bytes());
+        }
+        if let Some(asset_hash) = asset_blob_sha256 {
+            hasher.update(asset_hash.as_bytes());
+        }
+        let content_hash = format!("{:x}", hasher.finalize());
+
+        let existing: Option<String> = tx.query_row(
+            "SELECT id FROM document_evidence
+             WHERE document_id = ?1 AND evidence_kind = ?2
+               AND source_locator_json = ?3 AND content_sha256 = ?4",
+            params![document_id, evidence_kind, locator_json, content_hash],
+            |row| row.get(0),
+        ).optional().map_err(|error| format!("Cannot inspect existing evidence: {error}"))?;
+
+        let evidence_id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE document_evidence
+                 SET task_id = ?2, unit_key = ?3, source_blob_sha256 = ?4,
+                     content_text = ?5, structured_content_json = ?6,
+                     asset_blob_sha256 = ?7
+                 WHERE id = ?1",
+                params![id, task_id, unit_key, source_blob_sha256, content_text,
+                        structured_json, asset_blob_sha256],
+            ).map_err(|error| format!("Cannot refresh document evidence: {error}"))?;
+            id
+        } else {
+            let id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO document_evidence (
+                    id, task_id, document_id, unit_key, evidence_kind,
+                    source_blob_sha256, source_locator_json, content_text,
+                    structured_content_json, content_sha256, asset_blob_sha256, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![id, task_id, document_id, unit_key, evidence_kind,
+                        source_blob_sha256, locator_json, content_text,
+                        structured_json, content_hash, asset_blob_sha256, timestamp],
+            ).map_err(|error| format!("Cannot save document evidence: {error}"))?;
+            id
+        };
+
+        tx.execute(
+            "UPDATE document_coverage_units
+             SET status = CASE WHEN status = 'verified' THEN 'verified' ELSE 'processed' END,
+                 evidence_id = ?4, error_code = NULL, error_message = NULL,
+                 completed_at = ?5, updated_at = ?5
+             WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3",
+            params![task_id, document_id, unit_key, evidence_id, timestamp],
+        ).map_err(|error| format!("Cannot link evidence to coverage unit: {error}"))?;
+
+        refresh_progress(&tx, task_id, timestamp)?;
+        append_event(
+            &tx, task_id, None, "evidence.saved",
+            &serde_json::json!({
+                "documentId": document_id,
+                "unitKey": unit_key,
+                "evidenceId": evidence_id,
+            }), timestamp,
+        )?;
+        tx.commit().map_err(|error| format!("Cannot commit document evidence: {error}"))?;
+        Ok(evidence_id)
+    }
+
+    fn update_document_coverage_unit_record(
+        &mut self,
+        task_id: &str,
+        document_id: &str,
+        unit_key: &str,
+        next_status: &str,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<(), String> {
+        if !matches!(next_status, "queued" | "processing" | "verified" | "failed" | "unsupported") {
+            return Err("Invalid document coverage status".into());
+        }
+        if error_code.is_some_and(|value| value.len() > 128)
+            || error_message.is_some_and(|value| value.len() > 2048)
+        {
+            return Err("Coverage error details exceed the allowed size".into());
+        }
+
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Cannot begin coverage status transaction: {error}"))?;
+        let current: Option<(String, Option<String>)> = tx.query_row(
+            "SELECT status, evidence_id FROM document_coverage_units
+             WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3",
+            params![task_id, document_id, unit_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(|error| format!("Cannot read coverage unit status: {error}"))?;
+        let (current_status, evidence_id) = current
+            .ok_or_else(|| "Document coverage unit not found".to_string())?;
+
+        let allowed = match (current_status.as_str(), next_status) {
+            (same, next) if same == next => true,
+            ("expected", "queued" | "processing" | "failed" | "unsupported") => true,
+            ("queued", "processing" | "failed" | "unsupported") => true,
+            ("processing", "queued" | "failed" | "unsupported") => true,
+            ("processed", "verified" | "failed") => true,
+            ("failed" | "unsupported", "queued") => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(format!("Invalid coverage transition: {current_status} -> {next_status}"));
+        }
+        if next_status == "verified" && evidence_id.is_none() {
+            return Err("A coverage unit must have saved evidence before verification".into());
+        }
+
+        tx.execute(
+            "UPDATE document_coverage_units
+             SET status = ?4, error_code = ?5, error_message = ?6,
+                 attempt_count = attempt_count + CASE WHEN ?4 = 'processing' AND status <> 'processing' THEN 1 ELSE 0 END,
+                 completed_at = CASE WHEN ?4 IN ('verified', 'failed', 'unsupported')
+                                     THEN ?7 ELSE NULL END,
+                 updated_at = ?7
+             WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3",
+            params![task_id, document_id, unit_key, next_status, error_code, error_message, timestamp],
+        ).map_err(|error| format!("Cannot update coverage unit: {error}"))?;
+
+        refresh_progress(&tx, task_id, timestamp)?;
+        append_event(
+            &tx, task_id, None, "coverage.unit-status-changed",
+            &serde_json::json!({
+                "documentId": document_id,
+                "unitKey": unit_key,
+                "from": current_status,
+                "to": next_status,
+            }), timestamp,
+        )?;
+        tx.commit().map_err(|error| format!("Cannot commit coverage status: {error}"))?;
+        Ok(())
+    }
+
+    fn read_document_coverage_summary(
+        connection: &rusqlite::Connection,
+        task_id: &str,
+    ) -> Result<DocumentCoverageSummary, String> {
+        let (expected, processed, verified, failed, unsupported): (i64, i64, i64, i64, i64) =
+            connection.query_row(
+                "SELECT
+                    COUNT(*) FILTER (WHERE required = 1),
+                    COUNT(*) FILTER (WHERE required = 1 AND status = 'processed'),
+                    COUNT(*) FILTER (WHERE required = 1 AND status = 'verified'),
+                    COUNT(*) FILTER (WHERE required = 1 AND status = 'failed'),
+                    COUNT(*) FILTER (WHERE required = 1 AND status = 'unsupported')
+                 FROM document_coverage_units WHERE task_id = ?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            ).map_err(|error| format!("Cannot calculate coverage totals: {error}"))?;
+
+        let by_kind_and_status = {
+            let mut statement = connection.prepare(
+                "SELECT unit_kind, status, COUNT(*)
+                 FROM document_coverage_units
+                 WHERE task_id = ?1 AND required = 1
+                 GROUP BY unit_kind, status
+                 ORDER BY unit_kind, status",
+            ).map_err(|error| format!("Cannot prepare coverage summary: {error}"))?;
+            let rows = statement.query_map([task_id], |row| {
+                Ok(CoverageStatusCount {
+                    unit_kind: row.get(0)?,
+                    status: row.get(1)?,
+                    count: row.get(2)?,
+                })
+            }).map_err(|error| format!("Cannot query coverage summary: {error}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("Cannot read coverage summary: {error}"))?
+        };
+
+        Ok(DocumentCoverageSummary {
+            expected,
+            processed,
+            verified,
+            failed,
+            unsupported,
+            pending: expected - processed - verified - failed - unsupported,
+            by_kind_and_status,
+        })
+    }
+}
+
+fn lock_storage<'a>(
+    state: &'a State<'_, Mutex<Storage>>,
+) -> Result<std::sync::MutexGuard<'a, Storage>, String> {
+    state.lock().map_err(|_| "Storage lock is poisoned".to_string())
+}
+
+#[tauri::command]
+pub fn create_agent_task(
+    state: State<'_, Mutex<Storage>>,
+    chat_id: String,
+    message_id: Option<String>,
+    task_type: String,
+    request: Value,
+    model_name: Option<String>,
+) -> Result<AgentTaskRecord, String> {
+    let mut storage = lock_storage(&state)?;
+    storage.create_agent_task_record(
+        &chat_id, message_id.as_deref(), &task_type, &request, model_name.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn get_agent_task(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+) -> Result<Option<AgentTaskRecord>, String> {
+    query_task(&lock_storage(&state)?.connection, &task_id)
+}
+
+#[tauri::command]
+pub fn list_agent_tasks(
+    state: State<'_, Mutex<Storage>>,
+    chat_id: String,
+    limit: Option<i64>,
+) -> Result<Vec<AgentTaskRecord>, String> {
+    let limit = limit.unwrap_or(50);
+    if !(1..=MAX_TASK_PAGE_SIZE).contains(&limit) {
+        return Err(format!("Task page size must be between 1 and {MAX_TASK_PAGE_SIZE}"));
+    }
+    let storage = lock_storage(&state)?;
+    let ids = {
+        let mut statement = storage.connection.prepare(
+            "SELECT id FROM agent_tasks WHERE chat_id = ?1
+             ORDER BY created_at DESC LIMIT ?2",
+        ).map_err(|error| format!("Cannot prepare task list: {error}"))?;
+        let rows = statement.query_map(params![chat_id, limit], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Cannot query task list: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Cannot read task list: {error}"))?
+    };
+    ids.iter()
+        .map(|id| query_task(&storage.connection, id)?.ok_or_else(|| "Task disappeared while listing".into()))
+        .collect()
+}
+
+#[tauri::command]
+pub fn set_agent_task_status(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    status: String,
+    error_code: Option<String>,
+    error_message: Option<String>,
+) -> Result<AgentTaskRecord, String> {
+    lock_storage(&state)?.set_agent_task_status_record(
+        &task_id, &status, error_code.as_deref(), error_message.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn save_agent_task_plan(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    plan: Value,
+) -> Result<(), String> {
+    lock_storage(&state)?.save_agent_task_plan_record(&task_id, &plan)
+}
+
+#[tauri::command]
+pub fn set_agent_task_runtime_run(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    run_id: String,
+) -> Result<(), String> {
+    lock_storage(&state)?.set_agent_task_runtime_run_record(&task_id, &run_id)
+}
+
+#[tauri::command]
+pub fn upsert_agent_task_step(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    step_key: String,
+    worker_kind: String,
+    ordinal: i64,
+    idempotency_key: String,
+    dependencies: Vec<String>,
+    input: Option<Value>,
+    max_attempts: Option<i64>,
+) -> Result<String, String> {
+    lock_storage(&state)?.upsert_agent_task_step_record(
+        &task_id, &step_key, &worker_kind, ordinal, &idempotency_key,
+        &dependencies, input.as_ref(), max_attempts.unwrap_or(3),
+    )
+}
+
+#[tauri::command]
+pub fn set_agent_task_step_status(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    step_id: String,
+    status: String,
+    output: Option<Value>,
+    checkpoint: Option<Value>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+) -> Result<(), String> {
+    lock_storage(&state)?.set_agent_task_step_status_record(
+        &task_id, &step_id, &status, output.as_ref(), checkpoint.as_ref(),
+        error_code.as_deref(), error_message.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn request_agent_task_cancel(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+) -> Result<(), String> {
+    lock_storage(&state)?.request_agent_task_cancel_record(&task_id)
+}
+
+#[tauri::command]
+pub fn upsert_document_coverage_units(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    document_id: String,
+    units: Vec<CoverageUnitInput>,
+) -> Result<DocumentCoverageSummary, String> {
+    lock_storage(&state)?.upsert_document_coverage_units_record(&task_id, &document_id, &units)
+}
+
+#[tauri::command]
+pub fn save_document_evidence(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    document_id: String,
+    unit_key: String,
+    evidence_kind: String,
+    content_text: Option<String>,
+    structured_content: Option<Value>,
+    asset_blob_sha256: Option<String>,
+) -> Result<String, String> {
+    lock_storage(&state)?.save_document_evidence_record(
+        &task_id, &document_id, &unit_key, &evidence_kind, content_text.as_deref(),
+        structured_content.as_ref(), asset_blob_sha256.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn set_document_coverage_unit_status(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+    document_id: String,
+    unit_key: String,
+    status: String,
+    error_code: Option<String>,
+    error_message: Option<String>,
+) -> Result<(), String> {
+    lock_storage(&state)?.update_document_coverage_unit_record(
+        &task_id, &document_id, &unit_key, &status,
+        error_code.as_deref(), error_message.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn get_document_coverage_summary(
+    state: State<'_, Mutex<Storage>>,
+    task_id: String,
+) -> Result<DocumentCoverageSummary, String> {
+    let storage = lock_storage(&state)?;
+    Storage::read_document_coverage_summary(&storage.connection, &task_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct TestDirectory(PathBuf);
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_storage() -> (TestDirectory, Storage) {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = TestDirectory(std::env::temp_dir().join(format!(
+            "sonne-agent-tasks-{}-{nonce}", std::process::id()
+        )));
+        fs::create_dir_all(&directory.0).unwrap();
+        let storage = Storage::initialize(&directory.0).unwrap();
+        storage.connection.execute(
+            "INSERT INTO chats (id, title, created_at, updated_at)
+             VALUES ('chat-task-test', 'Task Test', 1, 1)",
+            [],
+        ).unwrap();
+        (directory, storage)
+    }
+
+    #[test]
+    fn task_state_transitions_and_completion_require_verified_document_coverage() {
+        let (_directory, mut storage) = test_storage();
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis",
+            &serde_json::json!({"prompt": "inspect source"}), Some("sonne-pro-ai:latest"),
+        ).unwrap();
+
+        assert_eq!(task.status, "queued");
+        assert!(storage.set_agent_task_status_record(&task.id, "completed", None, None).is_err());
+
+        let running = storage.set_agent_task_status_record(&task.id, "running", None, None).unwrap();
+        assert_eq!(running.status, "running");
+        assert!(storage.set_agent_task_status_record(&task.id, "queued", None, None).is_err());
+    }
+
+    #[test]
+    fn task_steps_are_idempotent_and_reject_dependency_cycles_by_self_reference() {
+        let (_directory, mut storage) = test_storage();
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
+        ).unwrap();
+
+        let first = storage.upsert_agent_task_step_record(
+            &task.id, "extract-doc-1", "document", 0, "extract-doc-1-v1",
+            &[], None, 3,
+        ).unwrap();
+        let second = storage.upsert_agent_task_step_record(
+            &task.id, "extract-doc-1", "document", 0, "extract-doc-1-v1",
+            &[], None, 3,
+        ).unwrap();
+        assert_eq!(first, second);
+
+        assert!(storage.upsert_agent_task_step_record(
+            &task.id, "self-dependent", "document", 1, "self-v1",
+            &["self-dependent".into()], None, 3,
+        ).is_err());
+
+        assert!(storage.upsert_agent_task_step_record(
+            &task.id, "extract-doc-1", "document", 0, "different-idempotency-key",
+            &[], None, 3,
+        ).is_err());
+    }
+
+    #[test]
+    fn coverage_evidence_and_verification_are_reconciled_without_summaries() {
+        let (_directory, mut storage) = test_storage();
+        let blob_hash = "a".repeat(64);
+        storage.connection.execute(
+            "INSERT INTO blobs (
+                sha256, relative_path, original_size, stored_size, created_at, last_accessed_at
+             ) VALUES (?1, 'aa/test.blob', 10, 10, 1, 1)",
+            [&blob_hash],
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO extracted_documents (
+                id, blob_sha256, extractor, extractor_version, status, created_at, updated_at
+             ) VALUES ('doc-coverage-test', ?1, 'test', '1', 'completed', 1, 1)",
+            [&blob_hash],
+        ).unwrap();
+
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
+        ).unwrap();
+        let summary = storage.upsert_document_coverage_units_record(
+            &task.id,
+            "doc-coverage-test",
+            &[CoverageUnitInput {
+                unit_key: "page:1".into(),
+                unit_kind: "page".into(),
+                source_locator: serde_json::json!({"page": 1}),
+                required: true,
+            }],
+        ).unwrap();
+        assert_eq!(summary.expected, 1);
+
+        let evidence_id = storage.save_document_evidence_record(
+            &task.id, "doc-coverage-test", "page:1", "page",
+            Some("Original page content"),
+            Some(&serde_json::json!({"paragraphs": 2})),
+            None,
+        ).unwrap();
+        assert!(!evidence_id.is_empty());
+
+        storage.update_document_coverage_unit_record(
+            &task.id, "doc-coverage-test", "page:1", "verified", None, None,
+        ).unwrap();
+
+        let summary = Storage::read_document_coverage_summary(&storage.connection, &task.id).unwrap();
+        assert_eq!(summary.expected, 1);
+        assert_eq!(summary.verified, 1);
+        assert_eq!(summary.failed, 0);
+
+        let completed = storage.set_agent_task_status_record(&task.id, "completed", None, None).unwrap();
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.progress_expected, 1);
+        assert_eq!(completed.progress_processed, 1);
+    }
+
+    #[test]
+    fn evidence_cannot_be_saved_without_an_inventoried_source_unit() {
+        let (_directory, mut storage) = test_storage();
+        let blob_hash = "b".repeat(64);
+        storage.connection.execute(
+            "INSERT INTO blobs (
+                sha256, relative_path, original_size, stored_size, created_at, last_accessed_at
+             ) VALUES (?1, 'bb/test.blob', 10, 10, 1, 1)",
+            [&blob_hash],
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO extracted_documents (
+                id, blob_sha256, extractor, extractor_version, status, created_at, updated_at
+             ) VALUES ('doc-no-unit', ?1, 'test', '1', 'completed', 1, 1)",
+            [&blob_hash],
+        ).unwrap();
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
+        ).unwrap();
+
+        let result = storage.save_document_evidence_record(
+            &task.id, "doc-no-unit", "page:999", "page", Some("orphan text"), None, None,
+        );
+        assert!(result.is_err());
+    }
+}

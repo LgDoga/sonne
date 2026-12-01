@@ -1,6 +1,7 @@
 pub mod archive;
 
 pub mod processing;
+pub mod tasks;
 pub mod reconciliation;
 mod schema;
 
