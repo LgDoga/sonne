@@ -461,6 +461,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
   const configuredModel = getModelName();
   await mkdir(dataDirectory, { recursive: true });
 
+  const activeTaskExecutions = new Set<string>();
   const mastra = createMastraRuntime(dataDirectory, hostBridge);
   await mastra.startWorkers();
   await mastra.restartAllActiveWorkflowRuns();
@@ -647,6 +648,9 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
     },
 
     async executeTask(taskId: string) {
+      if (activeTaskExecutions.has(taskId)) {
+        return { taskId, status: "already_running" };
+      }
       const raw = await hostBridge.request<unknown>("get_agent_task", { taskId });
       if (!raw || typeof raw !== "object") throw new Error("Sonne task not found: " + taskId);
       const task = z.object({
@@ -657,6 +661,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       if (!["planning", "running", "verifying"].includes(task.status) || task.plan === null || task.plan === undefined) {
         throw new Error("Task is not planned and ready for evidence execution.");
       }
+      activeTaskExecutions.add(taskId);
       const cancellation = new AbortController();
       const cancellationPoll = setInterval(() => {
         void hostBridge.request<{ task: { cancelRequested: boolean } }>(
@@ -696,6 +701,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
         throw error;
       } finally {
         clearInterval(cancellationPoll);
+        activeTaskExecutions.delete(taskId);
       }
     },
 
