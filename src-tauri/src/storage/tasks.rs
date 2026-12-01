@@ -286,7 +286,7 @@ fn step_transition_allowed(current: &str, next: &str) -> bool {
         ("queued", "running" | "cancelled" | "failed" | "skipped")
             | (
                 "running",
-                "waiting_for_tool" | "verifying" | "completed" | "failed" | "cancelled"
+                "waiting_for_tool" | "verifying" | "completed" | "failed" | "cancelled" | "skipped"
             )
             | (
                 "waiting_for_tool",
