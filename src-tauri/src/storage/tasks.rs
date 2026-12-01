@@ -788,7 +788,12 @@ impl Storage {
         if let Some(asset_hash) = asset_blob_sha256 {
             hasher.update(asset_hash.as_bytes());
         }
-        let content_hash = format!("{:x}", hasher.finalize());
+        let content_hash = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join("");
 
         let existing: Option<String> = tx.query_row(
             "SELECT id FROM document_evidence
