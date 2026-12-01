@@ -2186,7 +2186,7 @@ mod tests {
             "INSERT INTO document_assets
              (id,document_id,asset_type,mime_type,file_name,metadata_json,ordinal,created_at)
              VALUES ('asset-task-test','document-task-test','image','image/png','chart.png',
-                     '{""visionDescription"":""A bar chart""}',0,3)", []
+                     '{\"visionDescription\":\"A bar chart\"}',0,3)", []
         ).unwrap();
         storage.connection.execute(
             "INSERT INTO archive_entries
