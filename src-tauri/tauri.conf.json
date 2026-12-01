@@ -35,7 +35,7 @@
       "binaries/sonne-node"
     ],
     "resources": {
-      "../agent-runtime-bundle/": "agent-runtime/"
+      "agent-runtime-bundle/": "agent-runtime/"
     }
   }
 }

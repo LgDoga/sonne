@@ -181,6 +181,15 @@ async function main() {
     productionOnlyBundle: true,
     args: productionBuild ? ["--production"] : [],
   };
+  const entrypoint = join(runtimeBundle, "dist", "index.js");
+  const productionNodeModules = join(runtimeBundle, "node_modules");
+  if (!(await stat(entrypoint).catch(() => null))?.isFile()) {
+    fail("Packaged Agent Runtime entrypoint is missing: " + entrypoint);
+  }
+  if (!(await stat(productionNodeModules).catch(() => null))?.isDirectory()) {
+    fail("Packaged production node_modules directory is missing.");
+  }
+
   await writeFile(
     join(runtimeBundle, "bundle-manifest.json"),
     JSON.stringify(manifest, null, 2) + "\n",
