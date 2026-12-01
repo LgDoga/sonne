@@ -1460,7 +1460,6 @@ pub fn get_document_coverage_summary(
     Storage::read_document_coverage_summary(&storage.connection, &task_id)
 }
 
-
 fn host_required_string<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
     params
         .get(key)
@@ -1517,8 +1516,10 @@ pub fn dispatch_agent_host_request(
     }
 
     let result = match method {
-        "get_agent_task" => serde_json::to_value(query_task(&storage.connection, assigned_task_id)?)
-            .map_err(|error| format!("Cannot serialize agent task: {error}"))?,
+        "get_agent_task" => {
+            serde_json::to_value(query_task(&storage.connection, assigned_task_id)?)
+                .map_err(|error| format!("Cannot serialize agent task: {error}"))?
+        }
 
         "set_agent_task_status" => {
             let record = storage.set_agent_task_status_record(
@@ -1561,7 +1562,10 @@ pub fn dispatch_agent_host_request(
                 host_required_string(&params, "idempotencyKey")?,
                 &dependencies,
                 host_optional_value(&params, "input"),
-                params.get("maxAttempts").and_then(Value::as_i64).unwrap_or(3),
+                params
+                    .get("maxAttempts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(3),
             )?;
             serde_json::json!({"stepId": step_id})
         }
@@ -1631,10 +1635,8 @@ pub fn dispatch_agent_host_request(
         }
 
         "get_document_coverage_summary" => {
-            let summary = Storage::read_document_coverage_summary(
-                &storage.connection,
-                assigned_task_id,
-            )?;
+            let summary =
+                Storage::read_document_coverage_summary(&storage.connection, assigned_task_id)?;
             serde_json::to_value(summary)
                 .map_err(|error| format!("Cannot serialize coverage summary: {error}"))?
         }
@@ -1917,19 +1919,32 @@ mod tests {
     #[test]
     fn host_dispatch_is_allowlisted_and_cannot_cross_assigned_task_scope() {
         let (_directory, mut storage) = test_storage();
-        let first = storage.create_agent_task_record(
-            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
-        ).unwrap();
-        let second = storage.create_agent_task_record(
-            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
-        ).unwrap();
+        let first = storage
+            .create_agent_task_record(
+                "chat-task-test",
+                None,
+                "document-analysis",
+                &serde_json::json!({}),
+                None,
+            )
+            .unwrap();
+        let second = storage
+            .create_agent_task_record(
+                "chat-task-test",
+                None,
+                "document-analysis",
+                &serde_json::json!({}),
+                None,
+            )
+            .unwrap();
 
         let own_task = dispatch_agent_host_request(
             &mut storage,
             &first.id,
             "get_agent_task",
             serde_json::json!({"taskId": first.id}),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(own_task["id"], first.id);
 
         let cross_task = dispatch_agent_host_request(
@@ -1952,9 +1967,15 @@ mod tests {
     #[test]
     fn host_dispatch_persists_plans_only_for_the_assigned_task() {
         let (_directory, mut storage) = test_storage();
-        let task = storage.create_agent_task_record(
-            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None,
-        ).unwrap();
+        let task = storage
+            .create_agent_task_record(
+                "chat-task-test",
+                None,
+                "document-analysis",
+                &serde_json::json!({}),
+                None,
+            )
+            .unwrap();
 
         let saved = dispatch_agent_host_request(
             &mut storage,
@@ -1964,7 +1985,8 @@ mod tests {
                 "taskId": task.id,
                 "plan": {"steps": [{"key": "extract", "worker": "document"}]}
             }),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(saved["saved"], true);
 
         let updated = dispatch_agent_host_request(
@@ -1972,7 +1994,8 @@ mod tests {
             &task.id,
             "get_agent_task",
             serde_json::json!({"taskId": task.id}),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(updated["status"], "planning");
         assert_eq!(updated["plan"]["steps"][0]["key"], "extract");
     }

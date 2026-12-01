@@ -1,14 +1,13 @@
 use std::{
     collections::HashMap,
-    env,
-    fs,
+    env, fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, SyncSender},
-        Arc, Mutex,
     },
     thread,
     time::Duration,
@@ -41,8 +40,8 @@ impl AgentRuntimeService {
         fs::create_dir_all(&runtime_data_dir)
             .map_err(|error| format!("Cannot create Agent Runtime data directory: {error}"))?;
 
-        let model = env::var("SONNE_AGENT_MODEL")
-            .unwrap_or_else(|_| DEFAULT_AGENT_MODEL.to_string());
+        let model =
+            env::var("SONNE_AGENT_MODEL").unwrap_or_else(|_| DEFAULT_AGENT_MODEL.to_string());
         if model.trim().is_empty()
             || model.len() > 200
             || model.chars().any(char::is_control)
@@ -406,8 +405,8 @@ fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> 
 
     let development_entrypoint =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../agent-runtime/dist/index.js");
-    let packaged_entrypoint = resource_directory
-        .map(|directory| directory.join("agent-runtime/dist/index.js"));
+    let packaged_entrypoint =
+        resource_directory.map(|directory| directory.join("agent-runtime/dist/index.js"));
 
     let entrypoint = packaged_entrypoint
         .filter(|path| path.is_file())
@@ -430,9 +429,7 @@ fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> 
 }
 
 #[tauri::command]
-pub fn agent_runtime_health(
-    service: State<'_, AgentRuntimeService>,
-) -> Result<Value, String> {
+pub fn agent_runtime_health(service: State<'_, AgentRuntimeService>) -> Result<Value, String> {
     service.health()
 }
 
@@ -455,6 +452,9 @@ impl Drop for AgentRuntimeService {
                 Err(_) => {}
             }
         }
-        Self::fail_pending(&self.shared, "Agent Runtime service is shutting down.".into());
+        Self::fail_pending(
+            &self.shared,
+            "Agent Runtime service is shutting down.".into(),
+        );
     }
 }

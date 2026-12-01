@@ -58,11 +58,8 @@ pub fn run() {
 
             app.manage(Mutex::new(storage));
 
-            let runtime = agent_runtime::AgentRuntimeService::spawn(
-                app.handle(),
-                &app_data_dir,
-            )
-            .map_err(std::io::Error::other)?;
+            let runtime = agent_runtime::AgentRuntimeService::spawn(app.handle(), &app_data_dir)
+                .map_err(std::io::Error::other)?;
             app.manage(runtime);
 
             Ok(())
