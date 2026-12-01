@@ -370,6 +370,43 @@ impl AgentRuntimeService {
     pub fn probe_tool_calling(&self) -> Result<Value, String> {
         self.request("probe.toolCalling", None, Duration::from_secs(10 * 60))
     }
+
+    pub fn plan_task(&self, task_id: &str, prompt: &str) -> Result<Value, String> {
+        if task_id.len() != 36
+            || !task_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Err("Invalid assigned task ID".into());
+        }
+        if prompt.trim().is_empty() || prompt.len() > 24_000 {
+            return Err("Task planning prompt must contain 1 to 24000 bytes".into());
+        }
+
+        {
+            let mut active = self
+                .shared
+                .active_task_id
+                .lock()
+                .map_err(|_| "Agent task scope lock is poisoned".to_string())?;
+            if active.is_some() {
+                return Err("The Agent Runtime is already assigned to another task".into());
+            }
+            *active = Some(task_id.to_string());
+        }
+
+        let result = self.request(
+            "task.plan",
+            Some(json!({"taskId": task_id, "prompt": prompt})),
+            Duration::from_secs(10 * 60),
+        );
+
+        if let Ok(mut active) = self.shared.active_task_id.lock() {
+            if active.as_deref() == Some(task_id) {
+                *active = None;
+            }
+        }
+
+        result
+    }
 }
 
 fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
@@ -438,6 +475,15 @@ pub fn agent_runtime_probe_tool_calling(
     service: State<'_, AgentRuntimeService>,
 ) -> Result<Value, String> {
     service.probe_tool_calling()
+}
+
+#[tauri::command]
+pub fn agent_runtime_plan_task(
+    service: State<'_, AgentRuntimeService>,
+    task_id: String,
+    prompt: String,
+) -> Result<Value, String> {
+    service.plan_task(&task_id, &prompt)
 }
 
 impl Drop for AgentRuntimeService {

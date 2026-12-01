@@ -156,3 +156,39 @@ export function createHostBridge(options: HostBridgeOptions) {
     },
   };
 }
+
+
+export type HostBridgeClient = Pick<
+  ReturnType<typeof createHostBridge>,
+  "request"
+>;
+
+/**
+ * Binds host calls to the UUID assigned by Rust. Model-generated tool arguments
+ * cannot choose or override the task being accessed.
+ */
+export function createScopedHostBridge(
+  bridge: HostBridgeClient,
+  assignedTaskId: string,
+): HostBridgeClient {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(assignedTaskId)) {
+    throw new Error("Invalid assigned task ID.");
+  }
+
+  return {
+    request<T>(
+      method: HostMethod,
+      params: Record<string, unknown> = {},
+    ): Promise<T> {
+      if (Object.hasOwn(params, "taskId")) {
+        return Promise.reject(
+          new Error("Task scope is assigned by the Rust host and cannot be overridden."),
+        );
+      }
+      return bridge.request<T>(method, {
+        ...params,
+        taskId: assignedTaskId,
+      });
+    },
+  };
+}

@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { createMastraRuntime } from "./mastra.js";
+import type { HostBridgeClient } from "./host-bridge.js";
 import {
   getDataDirectory,
   getModelName,
@@ -11,12 +12,12 @@ function asErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function createRuntime() {
+export async function createRuntime(hostBridge: HostBridgeClient) {
   const dataDirectory = getDataDirectory();
   const configuredModel = getModelName();
   await mkdir(dataDirectory, { recursive: true });
 
-  const mastra = createMastraRuntime(dataDirectory);
+  const mastra = createMastraRuntime(dataDirectory, hostBridge);
   const checkpointWorkflow = mastra.getWorkflow("checkpointProbeWorkflow");
 
   return {
@@ -109,6 +110,19 @@ export async function createRuntime() {
           unitIds: manifest.units.map((unit) => unit.id),
         },
         answer: response.text,
+      };
+    },
+
+    async planTask(taskId: string, prompt: string) {
+      const workflow = mastra.getWorkflow("agentTaskPlanningWorkflow");
+      const run = await workflow.createRun({ runId: taskId + "-plan" });
+      const result = await run.start({
+        inputData: { taskId, prompt },
+      });
+      return {
+        runId: taskId + "-plan",
+        status: result.status,
+        result: result.status === "success" ? result.result : null,
       };
     },
 

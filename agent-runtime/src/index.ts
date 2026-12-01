@@ -37,7 +37,7 @@ async function main(): Promise<void> {
       process.stdout.write(JSON.stringify(event) + "\n");
     },
   });
-  const runtime = await createRuntime();
+  const runtime = await createRuntime(hostBridge);
   const input = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
@@ -112,6 +112,12 @@ async function main(): Promise<void> {
             break;
           case "workflow.status":
             result = await runtime.checkpointStatus(command.params.taskId);
+            break;
+          case "task.plan":
+            result = await runtime.planTask(
+              command.params.taskId,
+              command.params.prompt,
+            );
             break;
           default: {
             const exhaustive: never = command;
