@@ -73,6 +73,6 @@ test("fails closed when any required coverage unit is not verified", async () =>
   const { bridge } = fakeHost({ failed: 1 });
   await assert.rejects(
     executePlannedTask("task-1", { status: "planned" }, bridge),
-    /Coverage verification failed/,
+    /Canonical evidence verification failed/,
   );
 });
