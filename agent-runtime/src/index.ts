@@ -87,6 +87,7 @@ async function main(): Promise<void> {
         commandId = command.id;
 
         if (command.method === "shutdown") {
+          await runtime.shutdown();
           writeResponse({ id: command.id, ok: true, result: { stopped: true } });
           shutdownRequested = true;
           input.close();
@@ -147,6 +148,7 @@ async function main(): Promise<void> {
 
   await new Promise<void>((resolve) => input.once("close", resolve));
   await commandQueue;
+  await runtime.shutdown().catch((error: unknown) => stderr(error));
   hostBridge.close(
     shutdownRequested ? "Runtime is shutting down." : "Runtime input closed.",
   );
