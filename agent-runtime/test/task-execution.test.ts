@@ -30,6 +30,12 @@ function fakeHost(options: { images?: number; described?: number; failed?: numbe
         };
       } else if (method === "inventory_task_document_coverage") {
         result = coverage;
+      } else if (method === "verify_task_document_coverage") {
+        result = {
+          verifiedNow: coverage.verified,
+          failedNow: options.failed ?? 0,
+          summary: coverage,
+        };
       } else if (method === "upsert_agent_task_step") {
         result = { stepId: "step-" + (++nextStep) };
       } else if (method === "set_agent_task_status") {
