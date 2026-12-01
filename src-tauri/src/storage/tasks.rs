@@ -2132,6 +2132,96 @@ mod tests {
     }
 
     #[test]
+    fn task_inventory_links_exact_message_version_and_preserves_unsupported_archive_evidence() {
+        let (_directory, mut storage) = test_storage();
+        let hash = "c".repeat(64);
+        storage.connection.execute(
+            "INSERT INTO blobs (sha256,relative_path,original_size,stored_size,created_at,last_accessed_at)
+             VALUES (?1,'cc/task.blob',128,128,1,1)", [&hash]
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO messages (id,chat_id,role,content,created_at)
+             VALUES ('message-task-test','chat-task-test','user','analyze attached source',2)", []
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO attachments (id,created_at,updated_at) VALUES ('attachment-task-test',1,1)", []
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO attachment_versions
+             (id,attachment_id,version_number,blob_sha256,file_name,extension,mime_type,created_at)
+             VALUES ('version-task-test','attachment-task-test',1,?1,'report.docx','docx',
+                     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',1)",
+            [&hash]
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO attachment_references
+             (id,chat_id,attachment_version_id,message_id,purpose,position,created_at)
+             VALUES ('reference-task-test','chat-task-test','version-task-test',
+                     'message-task-test','message',0,2)", []
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO extracted_documents
+             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
+             VALUES ('document-task-test',?1,'sonne-unified','test-version','completed',3,3)",
+            [&hash]
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO extracted_documents
+             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
+             VALUES ('document-other-extractor',?1,'other-extractor','1','completed',4,4)",
+            [&hash]
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO document_sections
+             (id,document_id,section_type,title,ordinal,created_at)
+             VALUES ('section-task-test','document-task-test','page','Page 1',0,3)", []
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO document_chunks
+             (id,document_id,ordinal,content,section_id,chunk_type,metadata_json)
+             VALUES ('chunk-task-test','document-task-test',0,'Page evidence',
+                     'section-task-test','text','{}')", []
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO document_assets
+             (id,document_id,asset_type,mime_type,file_name,metadata_json,ordinal,created_at)
+             VALUES ('asset-task-test','document-task-test','image','image/png','chart.png',
+                     '{""visionDescription"":""A bar chart""}',0,3)", []
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO archive_entries
+             (id,document_id,entry_path,entry_name,entry_type,extraction_status,error_message,ordinal,created_at)
+             VALUES ('archive-task-test','document-task-test','unsupported.bin','unsupported.bin',
+                     'unsupported','unsupported','Unsupported format',0,3)", []
+        ).unwrap();
+
+        let task = storage.create_agent_task_record(
+            "chat-task-test",
+            Some("message-task-test"),
+            "document-analysis",
+            &serde_json::json!({
+                "prompt":"Analyze the attached report",
+                "extractor":"sonne-unified",
+                "extractorVersion":"test-version"
+            }),
+            None,
+        ).unwrap();
+
+        let coverage = storage.inventory_task_document_coverage_record(&task.id).unwrap();
+        assert_eq!(coverage["expected"], 4);
+        assert_eq!(coverage["verified"], 3);
+        assert_eq!(coverage["unsupported"], 1);
+        assert_eq!(coverage["failed"], 0);
+
+        let manifest = storage.get_task_execution_manifest_record(&task.id).unwrap();
+        assert_eq!(manifest["documents"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["documents"][0]["documentId"], "document-task-test");
+        assert_eq!(manifest["documents"][0]["imageAssetCount"], 1);
+        assert_eq!(manifest["documents"][0]["describedImageAssetCount"], 1);
+        assert_eq!(manifest["sources"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn host_dispatch_is_allowlisted_and_cannot_cross_assigned_task_scope() {
         let (_directory, mut storage) = test_storage();
         let first = storage
