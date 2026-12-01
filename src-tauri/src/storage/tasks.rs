@@ -2700,6 +2700,60 @@ mod tests {
     }
 
     #[test]
+    fn task_step_leases_prevent_concurrent_claims_and_reject_stale_owners() {
+        let (_directory, mut storage) = test_storage();
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None
+        ).unwrap();
+        let step_id = storage.upsert_agent_task_step_record(
+            &task.id, "leased-step", "document", 0, "leased-step-v1", &[], None, 3
+        ).unwrap();
+
+        assert!(storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-a", 90_000).unwrap());
+        assert!(!storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-b", 90_000).unwrap());
+
+        storage.set_agent_task_step_status_record(
+            &task.id, &step_id, "running", None, None, None, None, Some("runtime-a")
+        ).unwrap();
+        assert!(storage.renew_agent_task_step_lease_record(
+            &task.id, &step_id, "runtime-a", 90_000
+        ).unwrap());
+        assert!(storage.set_agent_task_step_status_record(
+            &task.id, &step_id, "completed", None, None, None, None, Some("runtime-b")
+        ).is_err());
+        storage.set_agent_task_step_status_record(
+            &task.id, &step_id, "completed", None, None, None, None, Some("runtime-a")
+        ).unwrap();
+        assert!(!storage.renew_agent_task_step_lease_record(
+            &task.id, &step_id, "runtime-a", 90_000
+        ).unwrap());
+    }
+
+    #[test]
+    fn expired_task_step_lease_can_be_reclaimed_but_old_owner_cannot_write() {
+        let (_directory, mut storage) = test_storage();
+        let task = storage.create_agent_task_record(
+            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None
+        ).unwrap();
+        let step_id = storage.upsert_agent_task_step_record(
+            &task.id, "recoverable-step", "document", 0, "recoverable-step-v1", &[], None, 3
+        ).unwrap();
+
+        assert!(storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-old", 90_000).unwrap());
+        storage.connection.execute(
+            "UPDATE agent_task_steps SET lease_expires_at = 0 WHERE id = ?1",
+            [&step_id],
+        ).unwrap();
+        assert!(storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-new", 90_000).unwrap());
+        assert!(storage.set_agent_task_step_status_record(
+            &task.id, &step_id, "running", None, None, None, None, Some("runtime-old")
+        ).is_err());
+        storage.set_agent_task_step_status_record(
+            &task.id, &step_id, "running", None, None, None, None, Some("runtime-new")
+        ).unwrap();
+    }
+
+    #[test]
     fn canonical_verification_rejects_evidence_that_no_longer_matches_source() {
         let (_directory, mut storage) = test_storage();
         let blob_hash = "d".repeat(64);
