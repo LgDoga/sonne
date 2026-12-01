@@ -4,7 +4,7 @@ import { mapOfficeChunksToIndex } from "../src/documentChunking.ts";
 import { encodeExtractedDocumentBinaryPayload } from "../src/documentBinaryIpc.ts";
 import { createAstAssetSectionResolver } from "../src/officeAssetMapping.ts";
 import { AbortableQueue } from "../src/abortableQueue.ts";
-import { getReusableSharedOperation, subscribeToSharedOperation, type SharedOperationEntry } from "../src/sharedOperation.ts";
+import { getReusableSharedOperation, releaseSharedOperationProgress, subscribeToSharedOperation, type SharedOperationEntry } from "../src/sharedOperation.ts";
 
 test("OfficeParser chunks retain page and heading provenance", () => {
   const result = mapOfficeChunksToIndex([{ text: "Revenue increased.", metadata: { pageNumber: 2, closestHeading: "Results" }, startIndex: 12, endIndex: 31 }]);
