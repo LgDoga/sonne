@@ -1513,7 +1513,7 @@ impl Storage {
         checkpoint: Option<&Value>,
         error_code: Option<&str>,
         error_message: Option<&str>,
-        lease_owner: Option<&str>,
+        lease_owner: &str,
     ) -> Result<(), String> {
         if !matches!(
             next_status,
@@ -1555,7 +1555,7 @@ impl Storage {
             .optional()
             .map_err(|error| format!("Cannot read task step status: {error}"))?
             .ok_or_else(|| "Task step not found".to_string())?;
-        if current_owner.as_deref() != lease_owner {
+        if current_owner.as_deref() != Some(lease_owner) {
             return Err("Task step lease is not owned by this runtime".into());
         }
         if current_owner.is_some() && lease_expires_at.is_none_or(|expiry| expiry <= timestamp) {
@@ -1584,7 +1584,7 @@ impl Storage {
                  lease_expires_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
                                          THEN NULL ELSE lease_expires_at END,
                  updated_at = ?8
-             WHERE id = ?1 AND task_id = ?2 AND lease_owner IS ?9",
+             WHERE id = ?1 AND task_id = ?2 AND lease_owner = ?9",
             params![
                 step_id,
                 task_id,
@@ -2257,7 +2257,7 @@ pub fn set_agent_task_step_status(
         checkpoint.as_ref(),
         error_code.as_deref(),
         error_message.as_deref(),
-        Some(lease_token.as_str()),
+        &lease_token,
     )
 }
 
@@ -2495,7 +2495,7 @@ pub fn dispatch_agent_host_request(
                 host_optional_value(&params, "checkpoint"),
                 host_optional_string(&params, "errorCode")?,
                 host_optional_string(&params, "errorMessage")?,
-                Some(host_required_string(&params, "leaseToken")?.as_str()),
+                &host_required_string(&params, "leaseToken")?,
             )?;
             serde_json::json!({"saved": true})
         }
@@ -2713,13 +2713,13 @@ mod tests {
         assert!(!storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-b", 90_000).unwrap());
 
         storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "running", None, None, None, None, Some("runtime-a")
+            &task.id, &step_id, "running", None, None, None, None, "runtime-a"
         ).unwrap();
         assert!(storage.renew_agent_task_step_lease_record(
             &task.id, &step_id, "runtime-a", 90_000
         ).unwrap());
         assert!(storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "completed", None, None, None, None, Some("runtime-b")
+            &task.id, &step_id, "completed", None, None, None, None, "runtime-b"
         ).is_err());
         storage.set_agent_task_step_status_record(
             &task.id, &step_id, "completed", None, None, None, None, Some("runtime-a")
@@ -2746,10 +2746,10 @@ mod tests {
         ).unwrap();
         assert!(storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-new", 90_000).unwrap());
         assert!(storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "running", None, None, None, None, Some("runtime-old")
+            &task.id, &step_id, "running", None, None, None, None, "runtime-old"
         ).is_err());
         storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "running", None, None, None, None, Some("runtime-new")
+            &task.id, &step_id, "running", None, None, None, None, "runtime-new"
         ).unwrap();
     }
 
