@@ -418,10 +418,22 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       return result.result;
     } catch (error) {
       if (!timedOut) void run.cancel().catch(() => undefined);
+      const cancelled = cancellationRequested;
+      const message = timedOut
+        ? "Task planning timed out after 120 seconds."
+        : cancelled
+          ? "Task planning cancelled by the user."
+          : asErrorMessage(error).slice(0, 2048);
+      await hostBridge.request("set_agent_task_status", {
+        taskId,
+        status: cancelled ? "cancelled" : "failed",
+        errorCode: cancelled ? "cancelled" : timedOut ? "planning_timeout" : "planning_failed",
+        errorMessage: message,
+      }).catch(() => undefined);
       if (timedOut) {
         throw new Error("Task planning timed out after 120 seconds; Mastra workflow cancellation requested.");
       }
-      if (cancellationRequested) throw new Error("Task planning cancelled by the user.");
+      if (cancelled) throw new Error("Task planning cancelled by the user.");
       throw error;
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
