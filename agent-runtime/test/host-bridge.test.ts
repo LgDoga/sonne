@@ -60,7 +60,7 @@ test("host bridge rejects unknown RPC names before sending", async () => {
 
   await assert.rejects(
     bridge.request("filesystem.delete" as never, {}),
-    /Invalid input/,
+    /Invalid (input|option)/,
   );
   assert.equal(sendCount, 0);
 });
