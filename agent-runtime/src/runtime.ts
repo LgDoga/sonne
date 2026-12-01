@@ -32,6 +32,14 @@ type WorkerContext = {
       ordinal: number; metadata: Record<string, unknown> | null;
       assetBlobSha256: string; sizeBytes: number;
     }>;
+    sourceInventory?: {
+      version: number; format: string; complete: boolean; visitedNodes: number;
+      expected: Record<string, number>; observed: Record<string, number>; warnings: string[];
+    } | null;
+    spreadsheetRanges?: Array<{
+      sheetName: string; range: string; minRow: number; maxRow: number;
+      minColumn: number; maxColumn: number; cells: number; formulas: number;
+    }> | null;
     archiveIncompleteCount: number;
     ocrWarnings?: string[]; parserWarnings?: string[]; assetExtractionWarnings?: string[];
     sourceInventoryWarnings?: string[]; archiveWarnings?: string[];
@@ -237,7 +245,17 @@ async function runDefaultWorker(
           result.summary.failed > 0 || result.summary.pending > 0 || result.summary.unsupported > 0) {
         throw new Error("Final evidence verification is incomplete.");
       }
-      return { ...result.summary, verifiedNow: result.verifiedNow, evidenceBacked: true, complete: true };
+      return {
+        ...result.summary,
+        verifiedNow: result.verifiedNow,
+        sourceInventory: context.documents.map((document) => ({
+          documentId: document.documentId,
+          inventory: document.sourceInventory ?? null,
+          spreadsheetRanges: document.spreadsheetRanges ?? [],
+        })),
+        evidenceBacked: true,
+        complete: true,
+      };
     }
   }
   throw new Error("Unsupported task worker kind: " + String(kind));

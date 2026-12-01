@@ -762,15 +762,198 @@ function buildOfficeSourceInventory(
       " table(s), but no structured table chunks were produced.");
   }
   const isSpreadsheet = ["xlsx", "xlsm", "ods", "csv", "tsv"].includes(extension);
-  if (isSpreadsheet && cells > 0 && nativeCells.size === 0) {
+  if (isSpreadsheet && cells > nativeCells.size) {
     warnings.push("spreadsheet cells: source inventory found " + cells +
-      " cells, but extracted chunks contain no cell coordinates.");
+      " cells, but only " + nativeCells.size + " cells were indexed with coordinates.");
   }
   if (isSpreadsheet && formulas > nativeFormulas) {
     warnings.push("spreadsheet formulas: source inventory found " + formulas +
       " formulas, but extracted chunks exposed " + nativeFormulas + ".");
   }
   return { version: 1, format: extension, complete, visitedNodes, expected, observed, warnings };
+}
+
+
+
+function spreadsheetColumnLabel(zeroBasedColumn: number): string {
+  let value = zeroBasedColumn + 1;
+  let label = "";
+  while (value > 0) {
+    const remainder = (value - 1) % 26;
+    label = String.fromCharCode(65 + remainder) + label;
+    value = Math.floor((value - 1) / 26);
+  }
+  return label;
+}
+
+type SpreadsheetRangeSummary = {
+  sheetName: string;
+  range: string;
+  minRow: number;
+  maxRow: number;
+  minColumn: number;
+  maxColumn: number;
+  cells: number;
+  formulas: number;
+};
+
+function collectSpreadsheetCellChunks(
+  ast: unknown,
+  extension: string,
+): { chunks: IndexChunk[]; warnings: string[]; ranges: SpreadsheetRangeSummary[] } {
+  if (!["xlsx", "xlsm", "ods", "csv", "tsv"].includes(extension)) {
+    return { chunks: [], warnings: [], ranges: [] };
+  }
+  const root = ast as Record<string, unknown>;
+  const content = Array.isArray(root?.content) ? root.content : [];
+  const chunks: IndexChunk[] = [];
+  const warnings: string[] = [];
+  const seen = new WeakSet<object>();
+  const rangeMap = new Map<string, {
+    minRow: number; maxRow: number; minColumn: number; maxColumn: number;
+    cells: number; formulas: number;
+  }>();
+  const maxCellChunks = 100_000;
+  const maxCellTextBytes = 12 * 1024 * 1024;
+  let totalTextBytes = 0;
+  let visited = 0;
+  let truncated = false;
+  let missingCoordinates = 0;
+
+  const visit = (value: unknown, depth: number, inheritedSheet = ""): void => {
+    if (truncated) return;
+    if (Array.isArray(value)) {
+      for (const child of value) {
+        visit(child, depth + 1, inheritedSheet);
+        if (truncated) break;
+      }
+      return;
+    }
+    if (!value || typeof value !== "object" || seen.has(value)) return;
+    seen.add(value);
+    visited++;
+    if (visited > 500_000 || depth > 64) {
+      truncated = true;
+      return;
+    }
+    const node = value as Record<string, unknown>;
+    const type = typeof node.type === "string" ? node.type.toLowerCase() : "";
+    const metadata = node.metadata && typeof node.metadata === "object"
+      ? node.metadata as Record<string, unknown>
+      : {};
+    const nodeSheet = typeof metadata.sheetName === "string" && metadata.sheetName.trim()
+      ? metadata.sheetName.trim()
+      : type === "sheet" || type === "worksheet"
+        ? (typeof node.name === "string" ? node.name : typeof node.title === "string" ? node.title : inheritedSheet)
+        : inheritedSheet;
+
+    if (type === "cell") {
+      if (chunks.length >= maxCellChunks) {
+        truncated = true;
+        return;
+      }
+      const row = typeof metadata.row === "number" && Number.isSafeInteger(metadata.row) && metadata.row >= 0
+        ? metadata.row : null;
+      const col = typeof metadata.col === "number" && Number.isSafeInteger(metadata.col) && metadata.col >= 0
+        ? metadata.col : null;
+      const cellAddress = row !== null && col !== null
+        ? spreadsheetColumnLabel(col) + String(row + 1)
+        : "cell " + String(chunks.length + 1);
+      const formula = typeof metadata.formula === "string" && metadata.formula.trim()
+        ? metadata.formula.trim() : "";
+      const rawValue = metadata.value;
+      const valueText = typeof node.text === "string" && node.text.trim()
+        ? node.text.trim()
+        : typeof metadata.shownText === "string" && metadata.shownText.trim()
+          ? metadata.shownText.trim()
+          : typeof rawValue === "string" || typeof rawValue === "number" || typeof rawValue === "boolean"
+            ? String(rawValue) : "";
+      const formulaText = formula ? (formula.startsWith("=") ? formula : "=" + formula) : "";
+      const body = "Spreadsheet cell — sheet: " + (nodeSheet || "unknown") +
+        ", cell: " + cellAddress +
+        (valueText ? "\nValue: " + valueText : "\nValue: empty or unavailable") +
+        (formulaText ? "\nFormula: " + formulaText : "") +
+        (typeof metadata.numberFormat === "string" ? "\nNumber format: " + metadata.numberFormat : "");
+      const byteLength = new TextEncoder().encode(body).byteLength;
+      if (totalTextBytes + byteLength > maxCellTextBytes) {
+        truncated = true;
+        return;
+      }
+      totalTextBytes += byteLength;
+      chunks.push({
+        sectionKey: "root",
+        content: body,
+        tokenCount: Math.max(1, Math.ceil(body.length / INDEX_CHARS_PER_ESTIMATED_TOKEN)),
+        startOffset: null,
+        endOffset: null,
+        chunkType: formula ? "spreadsheet_formula" : "spreadsheet_cell",
+        metadata: {
+          source: "officeparser_cell_inventory",
+          sheetName: nodeSheet || null,
+          row,
+          col,
+          cellAddress,
+          formula: formula || null,
+          cachedValue: valueText || null,
+          valueType: metadata.valueType ?? null,
+          numberFormat: metadata.numberFormat ?? null,
+        },
+      });
+
+      if (row !== null && col !== null) {
+        const key = nodeSheet || "unknown";
+        const current = rangeMap.get(key);
+        if (current) {
+          current.minRow = Math.min(current.minRow, row);
+          current.maxRow = Math.max(current.maxRow, row);
+          current.minColumn = Math.min(current.minColumn, col);
+          current.maxColumn = Math.max(current.maxColumn, col);
+          current.cells++;
+          if (formula) current.formulas++;
+        } else {
+          rangeMap.set(key, {
+            minRow: row, maxRow: row, minColumn: col, maxColumn: col,
+            cells: 1, formulas: formula ? 1 : 0,
+          });
+        }
+      } else {
+        missingCoordinates++;
+      }
+    }
+    for (const key of ["children", "notes", "comments"]) {
+      if (Array.isArray(node[key])) visit(node[key], depth + 1, nodeSheet);
+    }
+  };
+  visit(content, 0);
+
+  const ranges: SpreadsheetRangeSummary[] = [...rangeMap.entries()].map(([sheetName, range]) => ({
+    sheetName,
+    ...range,
+    range: spreadsheetColumnLabel(range.minColumn) + String(range.minRow + 1) + ":" +
+      spreadsheetColumnLabel(range.maxColumn) + String(range.maxRow + 1),
+  }));
+  for (const item of ranges) {
+    const body = "Spreadsheet used range — sheet: " + item.sheetName +
+      ", range: " + item.range + ", cells: " + item.cells +
+      ", formulas: " + item.formulas;
+    chunks.push({
+      sectionKey: "root",
+      content: body,
+      tokenCount: Math.max(1, Math.ceil(body.length / INDEX_CHARS_PER_ESTIMATED_TOKEN)),
+      startOffset: null,
+      endOffset: null,
+      chunkType: "spreadsheet_range",
+      metadata: { source: "officeparser_range_inventory", ...item },
+    });
+  }
+  if (truncated) {
+    warnings.push("Spreadsheet cell inventory exceeded its bounded 100,000-cell / 12 MiB budget; remaining cells were not indexed.");
+  }
+  if (missingCoordinates > 0) {
+    warnings.push("Spreadsheet source inventory found " + missingCoordinates +
+      " cell(s) without row/column coordinates; their exact used range cannot be verified.");
+  }
+  return { chunks, warnings, ranges };
 }
 
 type OfficeAssetExtraction = {
@@ -1420,18 +1603,25 @@ async function extractStoredFile(
       addParserWarnings(chunkResult.messages, "OfficeParser chunks");
       const mapped = mapOfficeChunksToIndex(Array.isArray(chunkResult.value) ? chunkResult.value : []);
       nativeChunks = mapped.chunks;
+      if (!nativeChunks.length) {
+        nativeWarnings.push("OfficeParser не повернув структурованих фрагментів; застосовано резервне розбиття Markdown.");
+        nativeChunks = splitIntoChunks(result.value);
+      }
       nativeSections = mapped.sections
         .filter((section) => section.key !== "root")
         .map((section) => ({
           ...section,
           ordinal: sections.length + section.ordinal - 1,
         }));
-      if (!nativeChunks.length) {
-        nativeWarnings.push("OfficeParser не повернув структурованих фрагментів; застосовано резервне розбиття Markdown.");
-      }
+
     } catch (error) {
       nativeWarnings.push(`Структуроване розбиття OfficeParser не вдалося: ${error instanceof Error ? error.message : String(error)}`);
     }
+
+    if (!nativeChunks.length) nativeChunks = splitIntoChunks(result.value);
+    const cellExtraction = collectSpreadsheetCellChunks(ast, extension);
+    nativeChunks.push(...cellExtraction.chunks);
+    nativeWarnings.push(...cellExtraction.warnings);
 
     if (parserWarnings.length) metadata.parserWarnings = parserWarnings;
     if (nativeWarnings.length) metadata.chunkingWarnings = nativeWarnings;
@@ -1442,6 +1632,9 @@ async function extractStoredFile(
     const sourceInventory = buildOfficeSourceInventory(
       ast, extension, indexedSections, indexedChunks, assetExtraction.assets,
     );
+    if (cellExtraction.ranges.length) {
+      metadata.spreadsheetRanges = cellExtraction.ranges;
+    }
     metadata.sourceInventory = sourceInventory;
     if (sourceInventory.warnings.length) {
       metadata.sourceInventoryWarnings = sourceInventory.warnings;

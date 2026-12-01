@@ -732,6 +732,8 @@ impl Storage {
             "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
             "imageAssetCount":m.7,"describedImageAssetCount":m.8,"visionDescribedImageAssetCount":m.9,"archiveEntryCount":m.10,"archiveIncompleteCount":m.11,
             "imageAssets":image_assets,
+            "sourceInventory":metadata.get("sourceInventory").cloned().unwrap_or(Value::Null),
+            "spreadsheetRanges":metadata.get("spreadsheetRanges").cloned().unwrap_or(Value::Null),
             "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"sourceInventoryWarnings":source_inventory_warnings,"archiveWarnings":archive_warnings}),
             );
         }
