@@ -177,8 +177,11 @@ export async function executePlannedTask(
   options: { modelName?: string; signal?: AbortSignal; workerRunner?: WorkerRunner } = {},
 ) {
   const plan = TaskPlanSchema.parse(planResult);
-  const taskHostRequest = <T = unknown>(method: Parameters<HostBridgeClient["request"]>[0], params: Record<string, unknown>) =>
-    hostBridge.request<T>(method, params);
+  const scopedHostBridge: HostBridgeClient = {
+    request: <T = unknown>(method: Parameters<HostBridgeClient["request"]>[0], params: Record<string, unknown> = {}) =>
+      hostBridge.request<T>(method, { ...params, taskId }),
+  };
+  const taskHostRequest = scopedHostBridge.request;
   const manifestBefore = await taskHostRequest<{
     task: { status: string; cancelRequested: boolean; request: unknown; modelName: string | null };
     steps: Array<{ stepId: string; stepKey: string; workerKind: string; status: string }>;
@@ -229,7 +232,7 @@ export async function executePlannedTask(
       : JSON.stringify(manifestBefore.task.request),
     modelName: options.modelName ?? manifestBefore.task.modelName ?? getModelName(),
     documents: manifest.documents,
-    hostBridge,
+    hostBridge: scopedHostBridge,
     signal: options.signal,
   };
 
@@ -465,14 +468,31 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       if (!raw || typeof raw !== "object") throw new Error("Sonne task not found: " + taskId);
       const task = z.object({
         id: z.string(), status: z.string(), plan: z.unknown(),
+        modelName: z.string().nullable().optional(),
       }).parse(raw);
       if (task.id !== taskId) throw new Error("Task identity mismatch during execution.");
       if (task.status !== "planning" || task.plan === null || task.plan === undefined) {
         throw new Error("Task is not planned and ready for evidence execution.");
       }
+      const cancellation = new AbortController();
+      const cancellationPoll = setInterval(() => {
+        void hostBridge.request<{ task: { cancelRequested: boolean } }>(
+          "get_task_execution_manifest", { taskId },
+        ).then((manifest) => {
+          if (manifest.task.cancelRequested && !cancellation.signal.aborted) {
+            cancellation.abort(new Error("Task cancellation requested."));
+          }
+        }).catch((error: unknown) => {
+          stderr("Task cancellation poll failed:", error);
+        });
+      }, 1000);
       try {
-        return await executePlannedTask(taskId, task.plan, hostBridge);
+        return await executePlannedTask(taskId, task.plan, hostBridge, {
+          modelName: task.modelName ?? undefined,
+          signal: cancellation.signal,
+        });
       } catch (error) {
+        const cancelled = cancellation.signal.aborted;
         const message = asErrorMessage(error).slice(0, 2048);
         const manifest = await hostBridge.request<{
           steps: Array<{ stepId: string; status: string }>;
@@ -480,16 +500,19 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
         const activeStep = manifest?.steps.find((step) => step.status === "running");
         if (activeStep) {
           await hostBridge.request("set_agent_task_step_status", {
-            taskId, stepId: activeStep.stepId, status: "failed",
-            output: null, checkpoint: null, errorCode: "worker_execution_failed",
+            taskId, stepId: activeStep.stepId, status: cancelled ? "cancelled" : "failed",
+            output: null, checkpoint: null, errorCode: cancelled ? "cancelled" : "worker_execution_failed",
             errorMessage: message,
           }).catch(() => undefined);
         }
         await hostBridge.request("set_agent_task_status", {
-          taskId, status: "failed", errorCode: "worker_execution_failed",
+          taskId, status: cancelled ? "cancelled" : "failed",
+          errorCode: cancelled ? "cancelled" : "worker_execution_failed",
           errorMessage: message,
         }).catch(() => undefined);
         throw error;
+      } finally {
+        clearInterval(cancellationPoll);
       }
     },
 
