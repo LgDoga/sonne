@@ -2155,7 +2155,6 @@ pub fn set_agent_task_status(
         &status,
         error_code.as_deref(),
         error_message.as_deref(),
-        lease_token.as_deref(),
     )
 }
 
