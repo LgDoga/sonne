@@ -6,6 +6,10 @@ import {
   getModelName,
 } from "./config.js";
 
+// Ollama's local OpenAI-compatible endpoint ignores this placeholder key.
+// A non-empty value is required by OpenAI-compatible SDK clients.
+const LOCAL_OLLAMA_API_KEY = "ollama";
+
 const localModelGateway: MastraModelGatewayInterface = {
   id: LOCAL_GATEWAY_ID,
   name: "Sonne Local Ollama",
@@ -19,11 +23,11 @@ const localModelGateway: MastraModelGatewayInterface = {
     },
   }),
   buildUrl: () => OLLAMA_API_BASE_URL,
-  getApiKey: async () => "",
+  getApiKey: async () => LOCAL_OLLAMA_API_KEY,
   resolveLanguageModel: ({ modelId, providerId, apiKey }) =>
     createOpenAICompatible({
       name: providerId,
-      apiKey: apiKey ?? "",
+      apiKey: apiKey || LOCAL_OLLAMA_API_KEY,
       baseURL: OLLAMA_API_BASE_URL,
     }).chatModel(modelId),
 };
@@ -33,5 +37,5 @@ export function getLocalGateway(): MastraModelGatewayInterface {
 }
 
 export function getLocalModelReference(): string {
-  return `${LOCAL_GATEWAY_ID}/ollama/${getModelName()}`;
+  return LOCAL_GATEWAY_ID + "/ollama/" + getModelName();
 }
