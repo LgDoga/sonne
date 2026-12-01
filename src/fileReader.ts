@@ -5,7 +5,7 @@ import { OfficeParser } from "officeparser";
 import { createWorker } from "tesseract.js";
 import { createAstAssetSectionResolver } from "./officeAssetMapping";
 import { AbortableQueue } from "./abortableQueue";
-import { getReusableSharedOperation, subscribeToSharedOperation, type SharedOperationEntry, type SharedOperationSubscriber } from "./sharedOperation";
+import { getReusableSharedOperation, releaseSharedOperationProgress, subscribeToSharedOperation, type SharedOperationEntry, type SharedOperationSubscriber } from "./sharedOperation";
 
 import {
   createBackgroundEmbeddings,
@@ -1452,7 +1452,7 @@ function notifyStoredAttachmentProgress(
   entry: SharedOperationEntry<StoredAttachmentProcessingResult>,
   message: string,
 ): void {
-  for (const subscriber of entry.subscribers) {
+  for (const subscriber of entry.progressSubscribers.keys()) {
     try {
       subscriber.onProgress?.(message);
     } catch (error) {
@@ -1497,6 +1497,7 @@ export function processStoredAttachment(
     controller,
     promise: Promise.resolve<StoredAttachmentProcessingResult>({ status: "skipped" }),
     subscribers: new Set<SharedOperationSubscriber>(),
+    progressSubscribers: new Map<SharedOperationSubscriber, () => void>(),
     settled: false,
   };
   inFlightAttachmentProcessing.set(key, entry);
@@ -1533,7 +1534,11 @@ export function processStoredAttachment(
         const message = error instanceof Error ? error.message : String(error);
         notifyStoredAttachmentProgress(entry, `Текст і повнотекстовий пошук доступні; семантичний індекс відкладено: ${message}`);
         console.warn(`[Sonne] Фонове embedding-індексування ${attachment.fileName} не завершилося:`, error);
+      }).finally(() => {
+        releaseSharedOperationProgress(entry);
       });
+    } else {
+      releaseSharedOperationProgress(entry);
     }
     return result;
   }).finally(() => {
