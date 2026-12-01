@@ -1539,12 +1539,11 @@ impl Storage {
         let checkpoint_json = checkpoint
             .map(|value| serialize_bounded(value, "Task step checkpoint", MAX_STEP_JSON_BYTES))
             .transpose()?;
-        let timestamp = now_timestamp()?;
-
         let tx = self
             .connection
             .transaction()
             .map_err(|error| format!("Cannot begin task step status transaction: {error}"))?;
+        let timestamp = now_timestamp()?;
         let (current, current_owner, lease_expires_at): (String, Option<String>, Option<i64>) = tx
             .query_row(
                 "SELECT status, lease_owner, lease_expires_at
@@ -1584,7 +1583,8 @@ impl Storage {
                  lease_expires_at = CASE WHEN ?3 IN ('completed', 'failed', 'cancelled', 'skipped')
                                          THEN NULL ELSE lease_expires_at END,
                  updated_at = ?8
-             WHERE id = ?1 AND task_id = ?2 AND lease_owner = ?9",
+             WHERE id = ?1 AND task_id = ?2
+               AND lease_owner = ?9 AND lease_expires_at > ?8",
             params![
                 step_id,
                 task_id,
