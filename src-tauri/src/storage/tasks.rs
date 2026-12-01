@@ -586,6 +586,122 @@ impl Storage {
             serde_json::json!({"task":task,"sources":sources,"documents":documents,"steps":steps,"coverage":coverage}),
         )
     }
+    fn verify_task_document_coverage_record(&mut self, task_id: &str) -> Result<Value, String> {
+        let timestamp = now_timestamp()?;
+        let tx = self.connection.transaction()
+            .map_err(|error| format!("Begin coverage verification: {error}"))?;
+        let units = {
+            let mut statement = tx.prepare(
+                "SELECT c.document_id, c.unit_key, c.unit_kind, c.evidence_id,
+                        d.blob_sha256, e.source_blob_sha256, e.content_text,
+                        e.structured_content_json, e.content_sha256, e.asset_blob_sha256
+                 FROM document_coverage_units c
+                 JOIN extracted_documents d ON d.id = c.document_id
+                 LEFT JOIN document_evidence e ON e.id = c.evidence_id
+                 WHERE c.task_id = ?1 AND c.required = 1 AND c.status = 'processed'
+                 ORDER BY c.document_id, c.unit_key"
+            ).map_err(|error| format!("Prepare coverage verification: {error}"))?;
+            let rows = statement.query_map([task_id], |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?, row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?, row.get::<_, Option<String>>(9)?,
+            ))).map_err(|error| format!("Query coverage verification: {error}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("Read coverage verification: {error}"))?
+        };
+
+        let mut verified = 0_i64;
+        let mut failed = 0_i64;
+        for (document_id, unit_key, unit_kind, evidence_id, source_hash,
+             evidence_source_hash, content_text, structured_json, content_hash, asset_hash) in units {
+            let mut failure: Option<(&str, String)> = None;
+            if evidence_id.is_none() || evidence_source_hash.as_deref() != Some(source_hash.as_str()) {
+                failure = Some(("evidence_source_mismatch", "Evidence is missing or belongs to a different source blob".into()));
+            } else if content_text.is_none() && structured_json.is_none() {
+                failure = Some(("evidence_empty", "Evidence has no persisted content".into()));
+            } else {
+                let mut hasher = Sha256::new();
+                if let Some(value) = content_text.as_deref() { hasher.update(value.as_bytes()); }
+                if let Some(value) = structured_json.as_deref() { hasher.update(value.as_bytes()); }
+                if let Some(value) = asset_hash.as_deref() { hasher.update(value.as_bytes()); }
+                let calculated = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                if content_hash.as_deref() != Some(calculated.as_str()) {
+                    failure = Some(("evidence_hash_mismatch", "Persisted evidence content hash does not match its content".into()));
+                }
+            }
+
+            if failure.is_none() {
+                let (prefix, source_id) = unit_key.split_once('-')
+                    .ok_or_else(|| format!("Invalid coverage unit key: {unit_key}"))?;
+                let structured = structured_json.as_deref()
+                    .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                    .unwrap_or(Value::Null);
+                let source_matches = match prefix {
+                    "chunk" => tx.query_row(
+                        "SELECT content FROM document_chunks WHERE id = ?1 AND document_id = ?2",
+                        params![source_id, document_id], |row| row.get::<_, String>(0)
+                    ).optional().map_err(|error| format!("Verify source chunk: {error}"))?
+                        .is_some_and(|source| content_text.as_deref() == Some(source.as_str())),
+                    "section" => tx.query_row(
+                        "SELECT title FROM document_sections WHERE id = ?1 AND document_id = ?2",
+                        params![source_id, document_id], |row| row.get::<_, Option<String>>(0)
+                    ).optional().map_err(|error| format!("Verify source section: {error}"))?
+                        .is_some_and(|title| content_text.as_deref() == title.as_deref()
+                            && structured.get("sectionId").and_then(Value::as_str) == Some(source_id)),
+                    "asset" => tx.query_row(
+                        "SELECT asset_type, file_name, blob_sha256 FROM document_assets WHERE id = ?1 AND document_id = ?2",
+                        params![source_id, document_id], |row| Ok((
+                            row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?
+                        ))
+                    ).optional().map_err(|error| format!("Verify source asset: {error}"))?
+                        .is_some_and(|(kind, name, hash)| {
+                            structured.get("assetId").and_then(Value::as_str) == Some(source_id)
+                                && structured.get("assetType").and_then(Value::as_str) == Some(kind.as_str())
+                                && content_text.as_deref() == name.as_deref()
+                                && structured.get("assetBlobSha256").and_then(Value::as_str) == hash.as_deref()
+                        }),
+                    "archive" => tx.query_row(
+                        "SELECT entry_path, extraction_status, entry_type FROM archive_entries WHERE id = ?1 AND document_id = ?2",
+                        params![source_id, document_id], |row| Ok((
+                            row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?
+                        ))
+                    ).optional().map_err(|error| format!("Verify archive entry: {error}"))?
+                        .is_some_and(|(path, status, kind)| {
+                            content_text.as_deref() == Some(path.as_str())
+                                && status == "completed" && kind != "unsupported"
+                                && structured.get("entryId").and_then(Value::as_str) == Some(source_id)
+                        }),
+                    _ => false,
+                };
+                if !source_matches {
+                    failure = Some(("source_evidence_mismatch", format!("Evidence does not match canonical source for {unit_key}")));
+                }
+            }
+
+            let (status, error_code, error_message) = match failure {
+                Some((code, message)) => { failed += 1; ("failed", Some(code), Some(message)) },
+                None => { verified += 1; ("verified", None, None) },
+            };
+            tx.execute(
+                "UPDATE document_coverage_units
+                 SET status = ?4, error_code = ?5, error_message = ?6,
+                     completed_at = ?7, updated_at = ?7
+                 WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3 AND status = 'processed'",
+                params![task_id, document_id, unit_key, status, error_code, error_message, timestamp],
+            ).map_err(|error| format!("Persist coverage verification: {error}"))?;
+            append_event(&tx, task_id, None, "coverage.unit-verified",
+                &serde_json::json!({"documentId":document_id,"unitKey":unit_key,"status":status,"errorCode":error_code}),
+                timestamp)?;
+        }
+        refresh_progress(&tx, task_id, timestamp)?;
+        tx.commit().map_err(|error| format!("Commit coverage verification: {error}"))?;
+        let summary = Storage::read_document_coverage_summary(&self.connection, task_id)?;
+        Ok(serde_json::json!({"verifiedNow":verified,"failedNow":failed,"summary":summary}))
+    }
+
     fn inventory_task_document_coverage_record(&mut self, task_id: &str) -> Result<Value, String> {
         let ids = task_document_ids(&self.connection, task_id)?;
         if ids.is_empty() {
