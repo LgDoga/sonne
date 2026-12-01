@@ -136,6 +136,10 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
       const request = typeof task.request === "string" ? task.request :
         JSON.stringify(task.request);
       const modelName = task.modelName ?? getModelName();
+      const cancellation = new AbortController();
+      const relayAbort = () => cancellation.abort(abortSignal?.reason ?? new Error("Task planning cancelled."));
+      abortSignal?.addEventListener("abort", relayAbort, { once: true });
+      let cancellationPoll: ReturnType<typeof setInterval> | undefined;
       const planner = new Agent({
         id: "sonne-task-planner",
         name: "Sonne Task Planner",
@@ -170,11 +174,22 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
             `Selected local Ollama model "${modelName}" is not installed. Available: ${availableModels.join(", ") || "none"}`,
           );
         }
+        cancellationPoll = setInterval(() => {
+          void host.request<{ task: { cancelRequested: boolean } }>(
+            "get_task_execution_manifest", { taskId },
+          ).then((manifest) => {
+            if (manifest.task.cancelRequested && !cancellation.signal.aborted) {
+              cancellation.abort(new Error("Task planning cancelled by the user."));
+            }
+          }).catch((error: unknown) => {
+            console.error("Task planner cancellation poll failed:", error);
+          });
+        }, 1000);
         const response = await planner.generate(
           "Task type: " + task.taskType + "\nUser request: " + request,
           {
             activeTools: ["persistTaskPlan"],
-            abortSignal,
+            abortSignal: cancellation.signal,
             maxSteps: 2,
             modelSettings: {
               timeout: { totalMs: 90_000, stepMs: 80_000 },
@@ -196,12 +211,20 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
         return {taskId, runId: taskId, status: "planned" as const,
           modelName, stepCount: persisted.stepCount, stepIds: persisted.stepIds};
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const cancelled = cancellation.signal.aborted || abortSignal?.aborted === true;
+        const message = cancelled
+          ? "Task planning cancelled by the user."
+          : error instanceof Error ? error.message : String(error);
         await host.request("set_agent_task_status", {
-          taskId, status: "failed", errorCode: "planning_failed",
+          taskId,
+          status: cancelled ? "cancelled" : "failed",
+          errorCode: cancelled ? "cancelled" : "planning_failed",
           errorMessage: message.slice(0, 2048),
         }).catch(() => undefined);
         throw error;
+      } finally {
+        if (cancellationPoll) clearInterval(cancellationPoll);
+        abortSignal?.removeEventListener("abort", relayAbort);
       }
     },
   });
