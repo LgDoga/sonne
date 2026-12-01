@@ -2772,7 +2772,8 @@ mod tests {
                 &serde_json::json!({
                     "prompt":"Analyze the attached report",
                     "extractor":"sonne-unified",
-                    "extractorVersion":"test-version"
+                    "extractorVersion":"test-version",
+                    "sourceAttachmentIds":["reference-task-test"]
                 }),
                 None,
             )
