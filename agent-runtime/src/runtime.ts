@@ -221,6 +221,30 @@ async function runDefaultWorker(
   throw new Error("Unsupported task worker kind: " + String(kind));
 }
 
+function isRetryableWorkerError(error: unknown): boolean {
+  const message = asErrorMessage(error).toLowerCase();
+  return /timeout|timed out|econnreset|econnrefused|econnaborted|fetch failed|network error|socket hang up|temporarily unavailable|\\b5\\d\\d\\b|\\b429\\b/.test(message);
+}
+
+function delayWithAbort(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Task cancelled."));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const finish = () => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const timer = setTimeout(finish, milliseconds);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error("Task cancelled."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function executePlannedTask(
   taskId: string,
   planResult: unknown,
@@ -235,7 +259,10 @@ export async function executePlannedTask(
   const taskHostRequest = scopedHostBridge.request;
   const manifestBefore = await taskHostRequest<{
     task: { status: string; cancelRequested: boolean; request: unknown; modelName: string | null };
-    steps: Array<{ stepId: string; stepKey: string; workerKind: string; status: string }>;
+    steps: Array<{
+      stepId: string; stepKey: string; workerKind: string; status: string;
+      attemptCount: number; maxAttempts: number;
+    }>;
   }>("get_task_execution_manifest", {});
   if (manifestBefore.task.cancelRequested || options.signal?.aborted) throw new Error("Task cancellation requested.");
   if (manifestBefore.task.status === "planning") {
@@ -258,7 +285,10 @@ export async function executePlannedTask(
 
   const manifest = await taskHostRequest<{
     documents: WorkerContext["documents"];
-    steps: Array<{ stepId: string; stepKey: string; workerKind: string; status: string }>;
+    steps: Array<{
+      stepId: string; stepKey: string; workerKind: string; status: string;
+      attemptCount: number; maxAttempts: number;
+    }>;
     coverage: { expected: number; verified: number; failed: number; unsupported: number; pending: number };
     task: { cancelRequested: boolean };
   }>("get_task_execution_manifest", {});
@@ -331,19 +361,77 @@ export async function executePlannedTask(
     }
 
     const stepId = stepIds.get(step.key)!;
-    await taskHostRequest("set_agent_task_step_status", {
-      stepId, status: "running", output: null, checkpoint: { worker: step.workerKind },
-      errorCode: null, errorMessage: null,
-    });
+    const maxAttempts = prior?.maxAttempts ?? 3;
+    let attemptsUsed = prior?.attemptCount ?? 0;
+    if (prior && ["running", "failed", "waiting_for_tool", "verifying"].includes(prior.status)) {
+      if (prior.status !== "failed") {
+        await taskHostRequest("set_agent_task_step_status", {
+          stepId, status: "failed", output: null,
+          checkpoint: { recoveredInterruptedStep: true, attemptsUsed },
+          errorCode: "interrupted_execution",
+          errorMessage: "Recovered a step left active by an interrupted runtime.",
+        });
+      }
+      if (attemptsUsed >= maxAttempts) {
+        throw new Error("Task step " + step.key + " exhausted its " + maxAttempts + " attempts.");
+      }
+      await taskHostRequest("set_agent_task_step_status", {
+        stepId, status: "queued", output: null, checkpoint: null,
+        errorCode: null, errorMessage: null,
+      });
+    } else if (prior?.status === "cancelled") {
+      throw new Error("Task step " + step.key + " was previously cancelled.");
+    }
+
     const stepContext: WorkerContext = { ...context, stepId };
-    const output = await (options.workerRunner ?? runDefaultWorker)(step.workerKind, step, stepContext);
-    const skipped = output.skipped === true;
-    await taskHostRequest("set_agent_task_step_status", {
-      stepId, status: skipped ? "skipped" : "completed",
-      output, checkpoint: null, errorCode: null, errorMessage: null,
-    });
-    completedKeys.add(step.key);
-    outputs.push({ worker: step.workerKind, stepKey: step.key, status: skipped ? "skipped" : "completed", output });
+    while (true) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Task cancelled.");
+      }
+      await taskHostRequest("set_agent_task_step_status", {
+        stepId, status: "running", output: null,
+        checkpoint: { worker: step.workerKind, attempt: attemptsUsed + 1, maxAttempts },
+        errorCode: null, errorMessage: null,
+      });
+      attemptsUsed += 1;
+      try {
+        const output = await (options.workerRunner ?? runDefaultWorker)(step.workerKind, step, stepContext);
+        if (options.signal?.aborted) {
+          throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Task cancelled.");
+        }
+        const skipped = output.skipped === true;
+        await taskHostRequest("set_agent_task_step_status", {
+          stepId, status: skipped ? "skipped" : "completed",
+          output, checkpoint: null, errorCode: null, errorMessage: null,
+        });
+        completedKeys.add(step.key);
+        outputs.push({ worker: step.workerKind, stepKey: step.key, status: skipped ? "skipped" : "completed", output });
+        break;
+      } catch (error) {
+        if (options.signal?.aborted || !isRetryableWorkerError(error) || attemptsUsed >= maxAttempts) {
+          throw error;
+        }
+        const message = asErrorMessage(error).slice(0, 2048);
+        await taskHostRequest("set_agent_task_step_status", {
+          stepId, status: "failed", output: null,
+          checkpoint: { attempt: attemptsUsed, maxAttempts, retryable: true },
+          errorCode: "transient_worker_error", errorMessage: message,
+        });
+        await taskHostRequest("set_agent_task_step_status", {
+          stepId, status: "queued", output: null, checkpoint: null,
+          errorCode: null, errorMessage: null,
+        });
+        try {
+          await delayWithAbort(Math.min(8_000, 1_000 * (2 ** (attemptsUsed - 1))), options.signal);
+        } catch (abortError) {
+          await taskHostRequest("set_agent_task_step_status", {
+            stepId, status: "cancelled", output: null, checkpoint: null,
+            errorCode: "cancelled", errorMessage: asErrorMessage(abortError),
+          }).catch(() => undefined);
+          throw abortError;
+        }
+      }
+    }
   }
 
   await taskHostRequest("set_agent_task_status", {
@@ -554,7 +642,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
         modelName: z.string().nullable().optional(),
       }).parse(raw);
       if (task.id !== taskId) throw new Error("Task identity mismatch during execution.");
-      if (task.status !== "planning" || task.plan === null || task.plan === undefined) {
+      if (!["planning", "running", "verifying"].includes(task.status) || task.plan === null || task.plan === undefined) {
         throw new Error("Task is not planned and ready for evidence execution.");
       }
       const cancellation = new AbortController();
