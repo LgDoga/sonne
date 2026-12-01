@@ -5,6 +5,7 @@ import { OfficeParser } from "officeparser";
 import { createWorker } from "tesseract.js";
 import { createAstAssetSectionResolver } from "./officeAssetMapping";
 import { AbortableQueue } from "./abortableQueue";
+import { getReusableSharedOperation, subscribeToSharedOperation, type SharedOperationEntry, type SharedOperationSubscriber } from "./sharedOperation";
 
 import {
   createBackgroundEmbeddings,
@@ -1445,61 +1446,10 @@ type StoredAttachmentProcessingResult = {
 const MAX_PARALLEL_STORED_EXTRACTIONS = 1;
 const storedExtractionQueue = new AbortableQueue(MAX_PARALLEL_STORED_EXTRACTIONS);
 
-type StoredAttachmentProcessingSubscriber = {
-  signal?: AbortSignal;
-  onProgress?: (message: string) => void;
-};
-
-type SharedStoredAttachmentProcessing = {
-  controller: AbortController;
-  promise: Promise<StoredAttachmentProcessingResult>;
-  subscribers: Set<StoredAttachmentProcessingSubscriber>;
-  settled: boolean;
-};
-
-const inFlightAttachmentProcessing = new Map<
-  string,
-  SharedStoredAttachmentProcessing
->();
-
-function subscribeToStoredAttachmentProcessing(
-  entry: SharedStoredAttachmentProcessing,
-  attachment: StoredAttachmentInput,
-): Promise<StoredAttachmentProcessingResult> {
-  if (entry.controller.signal.aborted) {
-    return Promise.reject(
-      entry.controller.signal.reason ?? new DOMException("Операцію скасовано", "AbortError"),
-    );
-  }
-  try {
-    throwIfAborted(attachment.signal);
-  } catch (error) {
-    return Promise.reject(error);
-  }
-
-  const subscriber: StoredAttachmentProcessingSubscriber = {
-    signal: attachment.signal,
-    onProgress: attachment.onProgress,
-  };
-  entry.subscribers.add(subscriber);
-
-  const detach = () => {
-    attachment.signal?.removeEventListener("abort", onAbort);
-    entry.subscribers.delete(subscriber);
-    if (!entry.settled && entry.subscribers.size === 0) {
-      entry.controller.abort(
-        attachment.signal?.reason ?? new DOMException("Операцію скасовано", "AbortError"),
-      );
-    }
-  };
-  const onAbort = () => detach();
-  attachment.signal?.addEventListener("abort", onAbort, { once: true });
-
-  return awaitWithAbort(entry.promise, attachment.signal).finally(detach);
-}
+const inFlightAttachmentProcessing = new Map<string, SharedOperationEntry<StoredAttachmentProcessingResult>>();
 
 function notifyStoredAttachmentProgress(
-  entry: SharedStoredAttachmentProcessing,
+  entry: SharedOperationEntry<StoredAttachmentProcessingResult>,
   message: string,
 ): void {
   for (const subscriber of entry.subscribers) {
@@ -1534,14 +1484,19 @@ export function processStoredAttachment(
     return Promise.reject(error);
   }
   const key = storedAttachmentProcessingKey(attachment);
-  const existing = inFlightAttachmentProcessing.get(key);
-  if (existing) return subscribeToStoredAttachmentProcessing(existing, attachment);
+  const existing = getReusableSharedOperation(inFlightAttachmentProcessing, key);
+  if (existing) {
+    return subscribeToSharedOperation(existing, {
+      signal: attachment.signal,
+      onProgress: attachment.onProgress,
+    });
+  }
 
   const controller = new AbortController();
-  const entry: SharedStoredAttachmentProcessing = {
+  const entry: SharedOperationEntry<StoredAttachmentProcessingResult> = {
     controller,
     promise: Promise.resolve<StoredAttachmentProcessingResult>({ status: "skipped" }),
-    subscribers: new Set(),
+    subscribers: new Set<SharedOperationSubscriber>(),
     settled: false,
   };
   inFlightAttachmentProcessing.set(key, entry);
@@ -1582,7 +1537,10 @@ export function processStoredAttachment(
     }
   });
   entry.promise = operation;
-  return subscribeToStoredAttachmentProcessing(entry, attachment);
+  return subscribeToSharedOperation(entry, {
+    signal: attachment.signal,
+    onProgress: attachment.onProgress,
+  });
 }
 
 
