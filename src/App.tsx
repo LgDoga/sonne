@@ -710,10 +710,12 @@ export function App() {
           if (!["queued", "planning", "running", "verifying"].includes(task.status)) continue;
           try {
             let resumed = false;
+            let planningStarted = false;
             for (let attempt = 0; attempt < 5 && active; attempt += 1) {
               try {
-                if (task.status === "queued" && !task.plan) {
+                if (task.status === "queued" && !task.plan && !planningStarted) {
                   await invoke("agent_runtime_start_task_planning", { taskId: task.id });
+                  planningStarted = true;
                 }
                 const current = await invoke<{ plan: unknown } | null>(
                   "get_agent_task",
