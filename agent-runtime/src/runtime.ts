@@ -41,11 +41,11 @@ export async function executePlannedTask(taskId: string, planResult: unknown, ho
   }>("get_task_execution_manifest", { taskId });
 
   const requiredWorkers = [
-    { kind: "document", key: "worker-document", title: "Document extraction review" },
-    { kind: "vision", key: "worker-vision", title: "Image and Vision review" },
-    { kind: "data", key: "worker-data", title: "Table and structured data review" },
-    { kind: "archive", key: "worker-archive", title: "Archive completeness review" },
-    { kind: "verification", key: "worker-verification", title: "Evidence and coverage verification" },
+    { kind: "document", key: "execution-document", title: "Document extraction review" },
+    { kind: "vision", key: "execution-vision", title: "Image and Vision review" },
+    { kind: "data", key: "execution-data", title: "Table and structured data review" },
+    { kind: "archive", key: "execution-archive", title: "Archive completeness review" },
+    { kind: "verification", key: "execution-verification", title: "Evidence and coverage verification" },
   ] as const;
 
   let previousKey: string | null = null;
