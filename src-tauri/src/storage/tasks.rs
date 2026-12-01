@@ -2711,6 +2711,9 @@ mod tests {
 
         assert!(storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-a", 90_000).unwrap());
         assert!(!storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-b", 90_000).unwrap());
+        assert!(storage.renew_agent_task_step_lease_record(
+            &task.id, &step_id, "runtime-a", 90_000
+        ).unwrap(), "the owner must be able to renew while the step is still queued");
 
         storage.set_agent_task_step_status_record(
             &task.id, &step_id, "running", None, None, None, None, "runtime-a"
