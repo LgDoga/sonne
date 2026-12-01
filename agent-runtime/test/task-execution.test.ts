@@ -159,14 +159,15 @@ test("document worker paginates source chunks and persists progress checkpoints"
   );
 });
 
-test("fails closed when the persisted plan omits Vision review for embedded images", async () => {
-  const { bridge } = fakeHost({ images: 3, described: 3 });
-  await assert.rejects(
-    executePlannedTask("task-1", makePlan(["document", "verification"]), bridge, {
-      workerRunner: testWorkerRunner,
-    }),
-    /omitted the required Vision evidence review/,
+test("automatically adds the required Vision worker to incomplete persisted plans", async () => {
+  const { bridge } = fakeHost({ images: 3, described: 3, visionDescribed: 3 });
+  const result = await executePlannedTask(
+    "task-1",
+    makePlan(["document", "verification"]),
+    bridge,
+    { workerRunner: testWorkerRunner },
   );
+  assert.ok(result.outputs.some((output) => output.worker === "vision"));
 });
 
 test("fails closed when OCR exists but an embedded image lacks a Vision description", async () => {
