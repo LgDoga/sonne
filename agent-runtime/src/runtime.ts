@@ -172,6 +172,7 @@ async function runDefaultWorker(
       return { ...result.summary, verifiedNow: result.verifiedNow, evidenceBacked: true, complete: true };
     }
   }
+  throw new Error("Unsupported task worker kind: " + String(kind));
 }
 
 export async function executePlannedTask(
@@ -233,7 +234,7 @@ export async function executePlannedTask(
     objective: plan.objective,
     request: typeof manifestBefore.task.request === "string"
       ? manifestBefore.task.request
-      : JSON.stringify(manifestBefore.task.request),
+      : JSON.stringify(manifestBefore.task.request) ?? "",
     modelName: options.modelName ?? manifestBefore.task.modelName ?? getModelName(),
     documents: manifest.documents,
     hostBridge: scopedHostBridge,
