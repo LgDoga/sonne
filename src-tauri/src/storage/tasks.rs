@@ -425,7 +425,7 @@ impl Storage {
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id),
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'),
              (SELECT COUNT(*) FROM document_assets a WHERE a.document_id=d.id AND a.asset_type='image'
-               AND (a.metadata_json LIKE '%"visionDescription"%' OR a.metadata_json LIKE '%"ocrText"%' OR a.metadata_json LIKE '%"altText"%')),
+               AND (a.metadata_json LIKE '%visionDescription%' OR a.metadata_json LIKE '%ocrText%' OR a.metadata_json LIKE '%altText%')),
              (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
                (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
              FROM extracted_documents d WHERE d.id=?1 AND d.status='completed",[&id],
