@@ -493,6 +493,56 @@ fn persist_task_coverage_evidence(
 }
 
 impl Storage {
+    fn get_task_document_chunks_record(
+        &self,
+        task_id: &str,
+        document_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Value, String> {
+        if offset < 0 || !(1..=50).contains(&limit) {
+            return Err("Document chunk page requires offset >= 0 and limit between 1 and 50".into());
+        }
+        if !task_document_ids(&self.connection, task_id)?.iter().any(|id| id == document_id) {
+            return Err("Document is not assigned to this task".into());
+        }
+        let total: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM document_chunks WHERE document_id = ?1",
+            [document_id],
+            |row| row.get(0),
+        ).map_err(|error| format!("Count task document chunks: {error}"))?;
+        let chunks = {
+            let mut statement = self.connection.prepare(
+                "SELECT c.id, c.ordinal, c.chunk_type, c.content, c.metadata_json, s.title
+                 FROM document_chunks c
+                 LEFT JOIN document_sections s ON s.id = c.section_id
+                 WHERE c.document_id = ?1
+                 ORDER BY c.ordinal, c.id LIMIT ?2 OFFSET ?3"
+            ).map_err(|error| format!("Prepare task document chunks: {error}"))?;
+            let rows = statement.query_map(params![document_id, limit, offset], |row| {
+                let metadata: Option<String> = row.get(4)?;
+                Ok(serde_json::json!({
+                    "chunkId": row.get::<_, String>(0)?,
+                    "ordinal": row.get::<_, i64>(1)?,
+                    "chunkType": row.get::<_, String>(2)?,
+                    "content": row.get::<_, String>(3)?,
+                    "metadata": metadata.and_then(|value| serde_json::from_str::<Value>(&value).ok()),
+                    "sectionTitle": row.get::<_, Option<String>>(5)?
+                }))
+            }).map_err(|error| format!("Query task document chunks: {error}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("Read task document chunks: {error}"))?
+        };
+        Ok(serde_json::json!({
+            "documentId": document_id,
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "hasMore": offset + chunks.len() as i64 < total,
+            "chunks": chunks
+        }))
+    }
+
     fn get_task_execution_manifest_record(&self, task_id: &str) -> Result<Value, String> {
         let task = query_task(&self.connection, task_id)?
             .ok_or_else(|| "Agent task not found".to_string())?;
@@ -2128,6 +2178,14 @@ pub fn dispatch_agent_host_request(
     let result = match method {
         "get_task_execution_manifest" => {
             storage.get_task_execution_manifest_record(assigned_task_id)?
+        }
+        "get_task_document_chunks" => {
+            storage.get_task_document_chunks_record(
+                assigned_task_id,
+                host_required_string(&params, "documentId")?,
+                params.get("offset").and_then(Value::as_i64).unwrap_or(0),
+                params.get("limit").and_then(Value::as_i64).unwrap_or(20),
+            )?
         }
         "inventory_task_document_coverage" => {
             storage.inventory_task_document_coverage_record(assigned_task_id)?
