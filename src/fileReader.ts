@@ -539,8 +539,8 @@ function getAstMetadata(ast: unknown): Record<string, unknown> {
   return {};
 }
 
-function collectAstAssetSectionKeys(ast: unknown): Map<string, string> {
-  const result = new Map<string, string>();
+function collectAstAssetSectionKeys(ast: unknown): Map<string, string[]> {
+  const result = new Map<string, string[]>();
   const root = ast as Record<string, unknown>;
   const content = Array.isArray(root?.content) ? root.content : [];
 
@@ -578,8 +578,10 @@ function collectAstAssetSectionKeys(ast: unknown): Map<string, string> {
           ? node.attachmentName
           : null;
 
-    if (attachmentName && !result.has(attachmentName)) {
-      result.set(attachmentName, key);
+    if (attachmentName) {
+      const occurrences = result.get(attachmentName) ?? [];
+      occurrences.push(key);
+      result.set(attachmentName, occurrences);
     }
 
     if (node.children !== undefined) {
@@ -603,6 +605,7 @@ function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
     : [];
 
   const sectionKeys = collectAstAssetSectionKeys(ast);
+  const sectionOccurrenceIndexes = new Map<string, number>();
   const assets: ExtractedAsset[] = [];
   const warnings: string[] = [];
   let totalBytes = 0;
@@ -743,7 +746,9 @@ function extractOfficeAssets(ast: unknown): OfficeAssetExtraction {
       metadata.chartData = attachment.chartData;
     }
 
-    const astSectionKey = name ? sectionKeys.get(name) ?? null : null;
+    const occurrenceIndex = name ? sectionOccurrenceIndexes.get(name) ?? 0 : 0;
+    if (name) sectionOccurrenceIndexes.set(name, occurrenceIndex + 1);
+    const astSectionKey = name ? sectionKeys.get(name)?.[occurrenceIndex] ?? null : null;
     if (astSectionKey) metadata.astSectionKey = astSectionKey;
 
     let metadataJson: string;
