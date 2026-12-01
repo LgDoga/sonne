@@ -6,12 +6,14 @@ on:
       - work/mastra-orchestrator-spike-20261201
     paths:
       - "agent-runtime/**"
+      - "src-tauri/**"
       - ".github/workflows/agent-runtime.yml"
   pull_request:
     branches:
       - work/mastra-orchestrator-spike-20261201
     paths:
       - "agent-runtime/**"
+      - "src-tauri/**"
       - ".github/workflows/agent-runtime.yml"
   workflow_dispatch:
 
@@ -36,3 +38,24 @@ jobs:
       - name: Audit production dependencies
         working-directory: agent-runtime
         run: npm audit --omit=dev --audit-level=high
+
+  rust-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tauri Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential curl wget file libssl-dev \
+            libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Check Rust application
+        run: cargo check --manifest-path src-tauri/Cargo.toml

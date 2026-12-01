@@ -677,7 +677,7 @@ mod orchestration_migration_tests {
              ) VALUES (
                 'evidence-1', 'task-1', 'document-1', 'page:1', 'page',
                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-                '{""page"":1}', 'Original page', 
+                '{\"page\":1}', 'Original page', 
                 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 1
              )",
             [],
@@ -689,7 +689,7 @@ mod orchestration_migration_tests {
                 status, evidence_id, created_at, updated_at
              ) VALUES (
                 'coverage-1', 'task-1', 'document-1', 'page:1', 'page',
-                '{""page"":1}', 'processed', 'evidence-1', 1, 1
+                '{\"page\":1}', 'processed', 'evidence-1', 1, 1
              )",
             [],
         ).unwrap();
