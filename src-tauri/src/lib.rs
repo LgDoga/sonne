@@ -106,6 +106,19 @@ pub fn run() {
             storage::processing::get_document_summary_parts,
             storage::processing::finalize_document_summary,
             storage::processing::get_document_summary,
+            storage::tasks::create_agent_task,
+            storage::tasks::get_agent_task,
+            storage::tasks::list_agent_tasks,
+            storage::tasks::set_agent_task_status,
+            storage::tasks::save_agent_task_plan,
+            storage::tasks::set_agent_task_runtime_run,
+            storage::tasks::upsert_agent_task_step,
+            storage::tasks::set_agent_task_step_status,
+            storage::tasks::request_agent_task_cancel,
+            storage::tasks::upsert_document_coverage_units,
+            storage::tasks::save_document_evidence,
+            storage::tasks::set_document_coverage_unit_status,
+            storage::tasks::get_document_coverage_summary,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

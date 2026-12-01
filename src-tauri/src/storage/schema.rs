@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 pub const INITIAL_SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -463,6 +463,276 @@ WHERE status = 'failed'
 
 UPDATE storage_metadata SET value = '7' WHERE key = 'schema_version';
 "#;
+
+
+pub const MIGRATION_7_TO_8: &str = r#"
+-- Rust/SQLite remains the authoritative store for Sonne task state and evidence.
+-- Mastra's separate database contains runtime snapshots only.
+CREATE TABLE agent_tasks (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    message_id TEXT,
+    task_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN (
+            'queued', 'planning', 'running', 'waiting_for_tool',
+            'verifying', 'paused', 'completed', 'failed', 'cancelled'
+        )),
+    plan_version INTEGER NOT NULL DEFAULT 1 CHECK (plan_version > 0),
+    model_name TEXT,
+    runtime_name TEXT NOT NULL DEFAULT 'mastra',
+    runtime_run_id TEXT,
+    request_json TEXT NOT NULL,
+    plan_json TEXT,
+    progress_expected INTEGER NOT NULL DEFAULT 0 CHECK (progress_expected >= 0),
+    progress_processed INTEGER NOT NULL DEFAULT 0 CHECK (progress_processed >= 0),
+    progress_failed INTEGER NOT NULL DEFAULT 0 CHECK (progress_failed >= 0),
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+    error_code TEXT,
+    error_message TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    completed_at INTEGER,
+    FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE SET NULL
+);
+
+CREATE INDEX idx_agent_tasks_chat_created
+ON agent_tasks(chat_id, created_at DESC);
+
+CREATE INDEX idx_agent_tasks_status_updated
+ON agent_tasks(status, updated_at);
+
+CREATE TABLE agent_task_steps (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    worker_kind TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN (
+            'queued', 'running', 'waiting_for_tool', 'verifying',
+            'completed', 'failed', 'cancelled', 'skipped'
+        )),
+    dependencies_json TEXT NOT NULL DEFAULT '[]',
+    idempotency_key TEXT NOT NULL,
+    input_json TEXT,
+    output_json TEXT,
+    checkpoint_json TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
+    lease_owner TEXT,
+    lease_expires_at INTEGER,
+    error_code TEXT,
+    error_message TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    completed_at INTEGER,
+    UNIQUE (task_id, step_key),
+    UNIQUE (task_id, idempotency_key),
+    FOREIGN KEY (task_id) REFERENCES agent_tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_agent_task_steps_task_ordinal
+ON agent_task_steps(task_id, ordinal);
+
+CREATE INDEX idx_agent_task_steps_status_lease
+ON agent_task_steps(status, lease_expires_at);
+
+CREATE TABLE agent_task_events (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    step_id TEXT,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES agent_tasks(id) ON DELETE CASCADE,
+    FOREIGN KEY (step_id) REFERENCES agent_task_steps(id) ON DELETE SET NULL
+);
+
+CREATE INDEX idx_agent_task_events_task_created
+ON agent_task_events(task_id, created_at);
+
+-- Evidence is independent of summaries and retains source coordinates/content.
+CREATE TABLE document_evidence (
+    id TEXT PRIMARY KEY,
+    task_id TEXT,
+    document_id TEXT NOT NULL,
+    unit_key TEXT,
+    evidence_kind TEXT NOT NULL,
+    source_blob_sha256 TEXT NOT NULL,
+    source_locator_json TEXT NOT NULL,
+    content_text TEXT,
+    structured_content_json TEXT,
+    content_sha256 TEXT NOT NULL,
+    asset_blob_sha256 TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE (document_id, evidence_kind, source_locator_json, content_sha256),
+    FOREIGN KEY (task_id) REFERENCES agent_tasks(id) ON DELETE SET NULL,
+    FOREIGN KEY (document_id) REFERENCES extracted_documents(id) ON DELETE CASCADE,
+    FOREIGN KEY (source_blob_sha256) REFERENCES blobs(sha256) ON DELETE RESTRICT,
+    FOREIGN KEY (asset_blob_sha256) REFERENCES blobs(sha256) ON DELETE RESTRICT
+);
+
+CREATE INDEX idx_document_evidence_document
+ON document_evidence(document_id, evidence_kind, created_at);
+
+CREATE INDEX idx_document_evidence_task
+ON document_evidence(task_id, created_at);
+
+CREATE TABLE document_coverage_units (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    unit_key TEXT NOT NULL,
+    unit_kind TEXT NOT NULL,
+    source_locator_json TEXT NOT NULL,
+    required INTEGER NOT NULL DEFAULT 1 CHECK (required IN (0, 1)),
+    status TEXT NOT NULL DEFAULT 'expected'
+        CHECK (status IN (
+            'expected', 'queued', 'processing', 'processed',
+            'verified', 'failed', 'unsupported'
+        )),
+    evidence_id TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    UNIQUE (task_id, document_id, unit_key),
+    FOREIGN KEY (task_id) REFERENCES agent_tasks(id) ON DELETE CASCADE,
+    FOREIGN KEY (document_id) REFERENCES extracted_documents(id) ON DELETE CASCADE,
+    FOREIGN KEY (evidence_id) REFERENCES document_evidence(id) ON DELETE SET NULL
+);
+
+CREATE INDEX idx_document_coverage_task_status
+ON document_coverage_units(task_id, status, required);
+
+CREATE INDEX idx_document_coverage_document
+ON document_coverage_units(document_id, unit_kind, status);
+
+UPDATE storage_metadata SET value = '8' WHERE key = 'schema_version';
+"#;
+
+#[cfg(test)]
+mod orchestration_migration_tests {
+    use super::MIGRATION_7_TO_8;
+    use rusqlite::Connection;
+
+    #[test]
+    fn migration_7_to_8_creates_task_coverage_and_evidence_records() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE chats (id TEXT PRIMARY KEY);
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE
+             );
+             CREATE TABLE blobs (sha256 TEXT PRIMARY KEY);
+             CREATE TABLE extracted_documents (
+                id TEXT PRIMARY KEY,
+                blob_sha256 TEXT NOT NULL REFERENCES blobs(sha256)
+             );
+             CREATE TABLE storage_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO storage_metadata(key, value) VALUES ('schema_version', '7');
+             INSERT INTO chats(id) VALUES ('chat-1');
+             INSERT INTO messages(id, chat_id) VALUES ('message-1', 'chat-1');
+             INSERT INTO blobs(sha256) VALUES (
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+             );
+             INSERT INTO extracted_documents(id, blob_sha256) VALUES (
+                'document-1',
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+             );"
+        ).unwrap();
+
+        connection.execute_batch(MIGRATION_7_TO_8).unwrap();
+
+        let table_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name IN (
+                'agent_tasks', 'agent_task_steps', 'agent_task_events',
+                'document_evidence', 'document_coverage_units'
+             )",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(table_count, 5);
+
+        connection.execute(
+            "INSERT INTO agent_tasks (
+                id, chat_id, message_id, task_type, request_json, created_at, updated_at
+             ) VALUES ('task-1', 'chat-1', 'message-1', 'document-analysis', '{}', 1, 1)",
+            [],
+        ).unwrap();
+
+        connection.execute(
+            "INSERT INTO document_evidence (
+                id, task_id, document_id, unit_key, evidence_kind, source_blob_sha256,
+                source_locator_json, content_text, content_sha256, created_at
+             ) VALUES (
+                'evidence-1', 'task-1', 'document-1', 'page:1', 'page',
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                '{""page"":1}', 'Original page', 
+                'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 1
+             )",
+            [],
+        ).unwrap();
+
+        connection.execute(
+            "INSERT INTO document_coverage_units (
+                id, task_id, document_id, unit_key, unit_kind, source_locator_json,
+                status, evidence_id, created_at, updated_at
+             ) VALUES (
+                'coverage-1', 'task-1', 'document-1', 'page:1', 'page',
+                '{""page"":1}', 'processed', 'evidence-1', 1, 1
+             )",
+            [],
+        ).unwrap();
+
+        let coverage_status: String = connection.query_row(
+            "SELECT status FROM document_coverage_units WHERE id = 'coverage-1'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(coverage_status, "processed");
+
+        let version: String = connection.query_row(
+            "SELECT value FROM storage_metadata WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(version, "8");
+    }
+
+    #[test]
+    fn migration_7_to_8_rejects_unknown_task_states() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE chats (id TEXT PRIMARY KEY);
+             CREATE TABLE messages (id TEXT PRIMARY KEY);
+             CREATE TABLE blobs (sha256 TEXT PRIMARY KEY);
+             CREATE TABLE extracted_documents (id TEXT PRIMARY KEY);
+             CREATE TABLE storage_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO storage_metadata(key, value) VALUES ('schema_version', '7');
+             INSERT INTO chats(id) VALUES ('chat-1');"
+        ).unwrap();
+        connection.execute_batch(MIGRATION_7_TO_8).unwrap();
+
+        let result = connection.execute(
+            "INSERT INTO agent_tasks (
+                id, chat_id, task_type, status, request_json, created_at, updated_at
+             ) VALUES ('bad-task', 'chat-1', 'document-analysis', 'almost-done', '{}', 1, 1)",
+            [],
+        );
+        assert!(result.is_err());
+    }
+}
 
 #[cfg(test)]
 mod migration_tests {

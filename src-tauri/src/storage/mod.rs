@@ -13,7 +13,7 @@ use std::{
 use rusqlite::{Connection, OpenFlags};
 use schema::{
     INITIAL_SCHEMA, MIGRATION_1_TO_2, MIGRATION_2_TO_3, MIGRATION_3_TO_4, MIGRATION_4_TO_5,
-    MIGRATION_5_TO_6, MIGRATION_6_TO_7, SCHEMA_VERSION,
+    MIGRATION_5_TO_6, MIGRATION_6_TO_7, MIGRATION_7_TO_8, SCHEMA_VERSION,
 };
 
 pub(super) const MAX_FILE_SIZE_BYTES: u64 = 512 * 1024 * 1024;
@@ -198,7 +198,8 @@ impl Storage {
                         })?;
                 }
                 5 => {}
-                6 => {}
+                6 => {},
+                7 => {},
                 version => {
                     return Err(format!("No migration path from database version {version}"));
                 }
@@ -210,9 +211,17 @@ impl Storage {
                     .map_err(|error| format!("Cannot migrate database schema 5 to 6: {error}"))?;
             }
 
-            transaction
-                .execute_batch(MIGRATION_6_TO_7)
-                .map_err(|error| format!("Cannot migrate database schema 6 to 7: {error}"))?;
+            if current_version < 7 {
+                transaction
+                    .execute_batch(MIGRATION_6_TO_7)
+                    .map_err(|error| format!("Cannot migrate database schema 6 to 7: {error}"))?;
+            }
+
+            if current_version < 8 {
+                transaction
+                    .execute_batch(MIGRATION_7_TO_8)
+                    .map_err(|error| format!("Cannot migrate database schema 7 to 8: {error}"))?;
+            }
 
             transaction
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
