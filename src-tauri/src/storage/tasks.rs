@@ -463,7 +463,10 @@ fn persist_task_coverage_evidence(
         )
         .map_err(|error| format!("Cannot resolve persisted task evidence: {error}"))?;
 
-    // Inventory proves that source metadata and bytes were persisted; it does not prove\n    // that a worker independently inspected the content. Keep ordinary units\n    // processed until an explicit verification step promotes them to verified.\n    let (status, error_code, error_message) = terminal.unwrap_or(("processed", "", ""));
+    // Inventory proves that source metadata and bytes were persisted; it does not prove
+    // that a worker independently inspected the content. Keep ordinary units
+    // processed until an explicit verification step promotes them to verified.
+    let (status, error_code, error_message) = terminal.unwrap_or(("processed", "", ""));
     tx.execute(
         "UPDATE document_coverage_units
          SET status = ?4, evidence_id = ?5, error_code = ?6, error_message = ?7,
