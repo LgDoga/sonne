@@ -14,6 +14,12 @@ export function createMastraRuntime(dataDirectory: string, hostBridge: HostBridg
       url: getMastraDatabaseUrl(dataDirectory),
     }),
     gateways: { localOllamaGateway: getLocalGateway() },
+    recovery: {
+      workflows: "auto",
+      workflowConcurrency: 1,
+      workflowScanIntervalMs: 15_000,
+      workflowGraceMs: 2_000,
+    },
     agents: { supervisorAgent },
     workflows: {
       checkpointProbeWorkflow,
