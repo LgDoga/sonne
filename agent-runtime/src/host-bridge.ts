@@ -15,7 +15,7 @@ const HostMethodSchema = z.enum([
   "get_document_coverage_summary",
 ]);
 
-export type HostMethod = z.infer<typeof HostMethodSchema>;
+export type HostMethod = z.infer<typeof HostMethodSchema>;\nexport type HostBridge = ReturnType<typeof createHostBridge>;
 
 export const HostResponseSchema = z.discriminatedUnion("ok", [
   z.object({

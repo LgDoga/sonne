@@ -6,7 +6,7 @@ import {
   getModelName,
   OLLAMA_TAGS_URL,
 } from "./config.js";
-import { CoverageManifestSchema } from "./tools/coverage-manifest.js";
+import { CoverageManifestSchema } from "./tools/coverage-manifest.js";\nimport type { HostBridge } from "./host-bridge.js";
 
 function asErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -18,7 +18,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
   await mkdir(dataDirectory, { recursive: true });
 
   const mastra = createMastraRuntime(dataDirectory, hostBridge);
-  const checkpointWorkflow = mastra.getWorkflow("checkpointProbeWorkflow");
+  const checkpointWorkflow = mastra.getWorkflow("checkpointProbeWorkflow");\n  const taskPlanningWorkflow = mastra.getWorkflow("taskPlanningWorkflow");
 
   return {
     async health() {
@@ -124,6 +124,21 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
         status: result.status,
         result: result.status === "success" ? result.result : null,
       };
+    },
+
+    async startTaskPlanning(taskId: string) {
+      const run = await taskPlanningWorkflow.createRun({ runId: taskId });
+      const result = await run.start({ inputData: { taskId } });
+      if (result.status !== "success") {
+        throw new Error("Task planning workflow did not complete: " + result.status);
+      }
+      return result.result;
+    },
+
+    async taskPlanningStatus(taskId: string) {
+      const state = await taskPlanningWorkflow.getWorkflowRunById(taskId);
+      return state ? { runId: taskId, found: true, status: state.status } :
+        { runId: taskId, found: false };
     },
 
     async startCheckpointProbe(taskId: string) {
