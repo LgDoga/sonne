@@ -623,11 +623,17 @@ impl Storage {
                         || lower.contains("recognition") || lower.contains("timeout")
                 }).collect::<Vec<_>>();
             let asset_warnings = read_warnings("assetExtractionWarnings");
+            let mut archive_warnings = read_warnings("archiveWarnings");
+            let archive_warnings_omitted = metadata.get("archiveWarningsOmitted")
+                .and_then(Value::as_i64).unwrap_or(0);
+            if archive_warnings_omitted > 0 {
+                archive_warnings.push(format!("{archive_warnings_omitted} additional archive warnings were omitted"));
+            }
             documents.push(
                 serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
             "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
             "imageAssetCount":m.7,"describedImageAssetCount":m.8,"archiveIncompleteCount":m.9,
-            "ocrWarnings":ocr_warnings,"assetExtractionWarnings":asset_warnings}),
+            "ocrWarnings":ocr_warnings,"assetExtractionWarnings":asset_warnings,"archiveWarnings":archive_warnings}),
             );
         }
         let mut steps = Vec::new();
