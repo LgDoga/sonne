@@ -1,0 +1,151 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+
+const HostMethodSchema = z.enum([
+  "get_agent_task",
+  "set_agent_task_status",
+  "save_agent_task_plan",
+  "set_agent_task_runtime_run",
+  "upsert_agent_task_step",
+  "set_agent_task_step_status",
+  "request_agent_task_cancel",
+  "upsert_document_coverage_units",
+  "save_document_evidence",
+  "set_document_coverage_unit_status",
+  "get_document_coverage_summary",
+]);
+
+export type HostMethod = z.infer<typeof HostMethodSchema>;
+
+export const HostResponseSchema = z.discriminatedUnion("ok", [
+  z.object({
+    kind: z.literal("host.response"),
+    requestId: z.string().uuid(),
+    ok: z.literal(true),
+    result: z.unknown(),
+  }),
+  z.object({
+    kind: z.literal("host.response"),
+    requestId: z.string().uuid(),
+    ok: z.literal(false),
+    error: z.object({
+      code: z.string().min(1).max(128),
+      message: z.string().min(1).max(2048),
+    }),
+  }),
+]);
+
+export const HostRequestEventSchema = z.object({
+  kind: z.literal("host.request"),
+  requestId: z.string().uuid(),
+  method: HostMethodSchema,
+  params: z.record(z.string(), z.unknown()),
+});
+
+export type HostRequestEvent = z.infer<typeof HostRequestEventSchema>;
+
+type PendingRequest = {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+};
+
+export type HostBridgeOptions = {
+  send: (event: HostRequestEvent) => void;
+  timeoutMs?: number;
+};
+
+export function createHostBridge(options: HostBridgeOptions) {
+  const pending = new Map<string, PendingRequest>();
+  let closed = false;
+  const timeoutMs = options.timeoutMs ?? 30_000;
+
+  function request<T>(
+    method: HostMethod,
+    params: Record<string, unknown>,
+  ): Promise<T> {
+    if (closed) {
+      return Promise.reject(new Error("Rust host bridge is closed."));
+    }
+
+    const requestId = randomUUID();
+    const event = HostRequestEventSchema.parse({
+      kind: "host.request",
+      requestId,
+      method,
+      params,
+    });
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(requestId);
+        reject(new Error("Rust host request timed out: " + method));
+      }, timeoutMs);
+      timer.unref();
+
+      pending.set(requestId, {
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer,
+      });
+
+      try {
+        options.send(event);
+      } catch (error) {
+        clearTimeout(timer);
+        pending.delete(requestId);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  function handleResponse(value: unknown): boolean {
+    const parsed = HostResponseSchema.safeParse(value);
+    if (!parsed.success) {
+      return false;
+    }
+
+    const response = parsed.data;
+    const waiter = pending.get(response.requestId);
+    if (!waiter) {
+      return true;
+    }
+
+    clearTimeout(waiter.timer);
+    pending.delete(response.requestId);
+
+    if (response.ok) {
+      waiter.resolve(response.result);
+    } else {
+      waiter.reject(
+        new Error(response.error.code + ": " + response.error.message),
+      );
+    }
+
+    return true;
+  }
+
+  function close(reason = "Rust host bridge closed.") {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    for (const [requestId, waiter] of pending) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error(reason));
+      pending.delete(requestId);
+    }
+  }
+
+  return {
+    request,
+    handleResponse,
+    close,
+    get pendingCount() {
+      return pending.size;
+    },
+    get isClosed() {
+      return closed;
+    },
+  };
+}
