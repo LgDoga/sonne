@@ -344,9 +344,17 @@ fn task_document_ids(
               WHERE d2.blob_sha256=v.blob_sha256 AND d2.status='completed'
                 AND d2.extractor=json_extract(t.request_json,'$.extractor')
                 AND d2.extractor_version=json_extract(t.request_json,'$.extractorVersion')
-              ORDER BY d2.updated_at DESC LIMIT 1) WHERE t.id=?1
+              ORDER BY d2.updated_at DESC LIMIT 1)
+            WHERE t.id=?1
+              AND (
+                json_extract(t.request_json,'$.sourceAttachmentIds') IS NULL
+                OR EXISTS (
+                  SELECT 1 FROM json_each(json_extract(t.request_json,'$.sourceAttachmentIds')) source_id
+                  WHERE source_id.value IN (r.id, v.id, v.attachment_id)
+                )
+              )
             UNION SELECT ae.nested_document_id, docs.depth+1 FROM archive_entries ae
-            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<2
+            JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<3
         ) SELECT DISTINCT id FROM docs ORDER BY id"
     ).map_err(|e|format!("Prepare task documents: {e}"))?;
     let rows = statement
