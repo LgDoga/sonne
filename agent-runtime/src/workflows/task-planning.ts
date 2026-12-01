@@ -139,6 +139,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
       const cancellation = new AbortController();
       const relayAbort = () => cancellation.abort(abortSignal?.reason ?? new Error("Task planning cancelled."));
       abortSignal?.addEventListener("abort", relayAbort, { once: true });
+      if (abortSignal?.aborted) relayAbort();
       let cancellationPoll: ReturnType<typeof setInterval> | undefined;
       const planner = new Agent({
         id: "sonne-task-planner",
