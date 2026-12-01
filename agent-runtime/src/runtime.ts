@@ -223,7 +223,7 @@ async function runDefaultWorker(
 
 function isRetryableWorkerError(error: unknown): boolean {
   const message = asErrorMessage(error).toLowerCase();
-  return /timeout|timed out|econnreset|econnrefused|econnaborted|fetch failed|network error|socket hang up|temporarily unavailable|\\b5\\d\\d\\b|\\b429\\b/.test(message);
+  return /timeout|timed out|econnreset|econnrefused|econnaborted|fetch failed|network error|socket hang up|temporarily unavailable|\b5\d\d\b|\b429\b/.test(message);
 }
 
 function delayWithAbort(milliseconds: number, signal?: AbortSignal): Promise<void> {
