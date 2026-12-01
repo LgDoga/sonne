@@ -518,7 +518,7 @@ impl Storage {
                AND (a.metadata_json LIKE '%visionDescription%' OR a.metadata_json LIKE '%ocrText%' OR a.metadata_json LIKE '%altText%')),
              (SELECT COUNT(*) FROM archive_entries a WHERE a.document_id=d.id AND
                (a.extraction_status IN ('failed','pending','processing') OR a.entry_type='unsupported'))
-             FROM extracted_documents d WHERE d.id=?1 AND d.status='completed",[&id],
+             FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",[&id],
              |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
              .map_err(|e|format!("Inspect document {id}: {e}"))?;
           documents.push(serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
