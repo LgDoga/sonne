@@ -5,9 +5,11 @@ on:
     branches:
       - work/stage2-document-pipeline-20261201
       - fix/full-file-pipeline-20261201
+      - fix/agent-runtime-reliability-stage1-20261201
   pull_request:
     branches:
       - main
+      - fix/full-file-pipeline-20261201
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
