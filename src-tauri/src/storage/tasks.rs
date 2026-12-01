@@ -1968,6 +1968,33 @@ pub fn create_agent_task(
 }
 
 #[tauri::command]
+pub fn list_recoverable_agent_tasks(
+    state: State<'_, Mutex<Storage>>,
+    limit: Option<i64>,
+) -> Result<Vec<AgentTaskRecord>, String> {
+    let limit = limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err("Recoverable task page size must be between 1 and 100".into());
+    }
+    let storage = lock_storage(&state)?;
+    let ids = {
+        let mut statement = storage.connection.prepare(
+            "SELECT id FROM agent_tasks
+             WHERE status IN ('planning', 'running', 'verifying')
+               AND cancel_requested = 0 AND plan_json IS NOT NULL
+             ORDER BY updated_at ASC LIMIT ?1"
+        ).map_err(|error| format!("Prepare recoverable task list: {error}"))?;
+        let rows = statement.query_map([limit], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Query recoverable task list: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Read recoverable task list: {error}"))?
+    };
+    ids.iter().map(|id| query_task(&storage.connection, id))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|tasks| tasks.into_iter().flatten().collect())
+}
+
+#[tauri::command]
 pub fn get_agent_task(
     state: State<'_, Mutex<Storage>>,
     task_id: String,
