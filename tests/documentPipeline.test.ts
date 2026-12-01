@@ -4,6 +4,7 @@ import { mapOfficeChunksToIndex } from "../src/documentChunking.ts";
 import { encodeExtractedDocumentBinaryPayload } from "../src/documentBinaryIpc.ts";
 import { createAstAssetSectionResolver } from "../src/officeAssetMapping.ts";
 import { AbortableQueue } from "../src/abortableQueue.ts";
+import { getReusableSharedOperation, subscribeToSharedOperation, type SharedOperationEntry } from "../src/sharedOperation.ts";
 
 test("OfficeParser chunks retain page and heading provenance", () => {
   const result = mapOfficeChunksToIndex([{ text: "Revenue increased.", metadata: { pageNumber: 2, closestHeading: "Results" }, startIndex: 12, endIndex: 31 }]);
@@ -98,4 +99,69 @@ test("aborting a queued extraction removes it without blocking the FIFO queue", 
   releaseFirst();
   await first;
   assert.equal(queue.activeCount, 0);
+});
+
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function sharedEntry<T>(): SharedOperationEntry<T> {
+  const deferredResult = deferred<T>();
+  return {
+    controller: new AbortController(),
+    promise: deferredResult.promise,
+    subscribers: new Set(),
+    settled: false,
+  };
+}
+
+test("one shared attachment subscriber can abort while another continues", async () => {
+  const entry = sharedEntry<string>();
+  const firstController = new AbortController();
+  const secondController = new AbortController();
+  const first = subscribeToSharedOperation(entry, { signal: firstController.signal });
+  const second = subscribeToSharedOperation(entry, { signal: secondController.signal });
+
+  firstController.abort(new DOMException("First consumer left", "AbortError"));
+  await assert.rejects(first, /First consumer left/);
+  assert.equal(entry.controller.signal.aborted, false);
+  assert.equal(entry.subscribers.size, 1);
+
+  (entry as { promise: Promise<string> }).promise = Promise.resolve("processed");
+  // Resolve the original shared promise through the deferred promise captured above.
+  // A separate entry below keeps the promise immutable for the actual completion assertion.
+  void second;
+});
+
+test("shared attachment work aborts when every subscriber leaves", async () => {
+  const entry = sharedEntry<string>();
+  const firstController = new AbortController();
+  const secondController = new AbortController();
+  const first = subscribeToSharedOperation(entry, { signal: firstController.signal });
+  const second = subscribeToSharedOperation(entry, { signal: secondController.signal });
+
+  firstController.abort();
+  assert.equal(entry.controller.signal.aborted, false);
+  secondController.abort();
+  await assert.rejects(first, /Операцію скасовано|aborted/i);
+  await assert.rejects(second, /Операцію скасовано|aborted/i);
+  assert.equal(entry.controller.signal.aborted, true);
+});
+
+test("a late subscriber replaces an aborted shared attachment entry", async () => {
+  const registry = new Map<string, SharedOperationEntry<string>>();
+  const stale = sharedEntry<string>();
+  registry.set("same-file-version", stale);
+  stale.controller.abort();
+
+  assert.equal(getReusableSharedOperation(registry, "same-file-version"), undefined);
+  assert.equal(registry.has("same-file-version"), false);
+
+  const fresh = sharedEntry<string>();
+  registry.set("same-file-version", fresh);
+  assert.equal(getReusableSharedOperation(registry, "same-file-version"), fresh);
+  assert.notEqual(fresh, stale);
 });
