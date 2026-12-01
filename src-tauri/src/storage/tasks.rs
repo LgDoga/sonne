@@ -1,4 +1,6 @@
 use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -18,6 +20,8 @@ const MAX_LOCATOR_JSON_BYTES: usize = 256 * 1024;
 const MAX_EVIDENCE_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_COVERAGE_UNITS_PER_OPERATION: usize = 500;
 const MAX_TASK_PAGE_SIZE: i64 = 200;
+const MAX_AGENT_ASSET_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_AGENT_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -661,10 +665,38 @@ impl Storage {
                     "{archive_warnings_omitted} additional archive warnings were omitted"
                 ));
             }
+            let mut image_assets = Vec::new();
+            {
+                let mut assets = self.connection.prepare(
+                    "SELECT a.id, a.mime_type, a.file_name, a.ordinal, a.metadata_json,
+                            b.sha256, b.original_size
+                     FROM document_assets a
+                     JOIN blobs b ON b.sha256 = a.blob_sha256
+                     WHERE a.document_id = ?1 AND a.asset_type = 'image'
+                     ORDER BY a.ordinal, a.id"
+                ).map_err(|error| format!("Prepare task image assets: {error}"))?;
+                let rows = assets.query_map([&id], |row| {
+                    let metadata_json: Option<String> = row.get(4)?;
+                    Ok(serde_json::json!({
+                        "assetId": row.get::<_, String>(0)?,
+                        "mimeType": row.get::<_, Option<String>>(1)?,
+                        "fileName": row.get::<_, Option<String>>(2)?,
+                        "ordinal": row.get::<_, i64>(3)?,
+                        "metadata": metadata_json.as_deref()
+                            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                            .unwrap_or(Value::Null),
+                        "assetBlobSha256": row.get::<_, String>(5)?,
+                        "sizeBytes": row.get::<_, i64>(6)?
+                    }))
+                }).map_err(|error| format!("Query task image assets: {error}"))?;
+                image_assets = rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| format!("Read task image assets: {error}"))?;
+            }
             documents.push(
                 serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
             "tableCount":m.3,"chunkCount":m.4,"tableChunkCount":m.5,"assetCount":m.6,
             "imageAssetCount":m.7,"describedImageAssetCount":m.8,"visionDescribedImageAssetCount":m.9,"archiveEntryCount":m.10,"archiveIncompleteCount":m.11,
+            "imageAssets":image_assets,
             "ocrWarnings":ocr_warnings,"parserWarnings":parser_warnings,"assetExtractionWarnings":asset_warnings,"archiveWarnings":archive_warnings}),
             );
         }
@@ -2533,6 +2565,58 @@ pub fn dispatch_agent_host_request(
             params.get("offset").and_then(Value::as_i64).unwrap_or(0),
             params.get("limit").and_then(Value::as_i64).unwrap_or(20),
         )?,
+        "read_task_document_asset_chunk" => {
+            let document_id = host_required_string(&params, "documentId")?;
+            let asset_id = host_required_string(&params, "assetId")?;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let allowed_documents = task_document_ids(&storage.connection, assigned_task_id)?;
+            if !allowed_documents.iter().any(|id| id == document_id) {
+                return Err("Image asset is outside the assigned task document scope".into());
+            }
+            let (relative_path, mime_type, expected_size, asset_hash): (String, Option<String>, u64, String) =
+                storage.connection.query_row(
+                    "SELECT b.relative_path, a.mime_type, b.original_size, b.sha256
+                     FROM document_assets a
+                     JOIN extracted_documents d ON d.id = a.document_id
+                     JOIN blobs b ON b.sha256 = a.blob_sha256
+                     WHERE a.id = ?1 AND a.document_id = ?2
+                       AND a.asset_type = 'image' AND d.status = 'completed'",
+                    params![asset_id, document_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64, row.get(3)?)),
+                ).map_err(|error| format!("Cannot resolve task image asset: {error}"))?;
+            if expected_size == 0 || expected_size > MAX_AGENT_ASSET_BYTES {
+                return Err(format!("Image asset size {expected_size} is outside the supported 1..={MAX_AGENT_ASSET_BYTES} byte range"));
+            }
+            if offset >= expected_size {
+                return Err("Image asset read offset is at or beyond end of file".into());
+            }
+            let path = storage.resolve_blob_path(&relative_path)?;
+            let mut file = File::open(path).map_err(|error| format!("Cannot open task image asset: {error}"))?;
+            let actual_size = file.metadata().map_err(|error| format!("Cannot inspect task image asset: {error}"))?.len();
+            if actual_size != expected_size {
+                return Err("Image asset size differs from its registered blob metadata".into());
+            }
+            file.seek(SeekFrom::Start(offset)).map_err(|error| format!("Cannot seek task image asset: {error}"))?;
+            let remaining = (expected_size - offset) as usize;
+            let mut bytes = vec![0_u8; remaining.min(MAX_AGENT_ASSET_CHUNK_BYTES)];
+            let read = file.read(&mut bytes).map_err(|error| format!("Cannot read task image asset: {error}"))?;
+            bytes.truncate(read);
+            if bytes.is_empty() {
+                return Err("Image asset read returned an empty chunk before EOF".into());
+            }
+            serde_json::json!({
+                "documentId": document_id,
+                "assetId": asset_id,
+                "offset": offset,
+                "totalBytes": expected_size,
+                "nextOffset": offset + bytes.len() as u64,
+                "hasMore": offset + bytes.len() as u64 < expected_size,
+                "mimeType": mime_type,
+                "assetBlobSha256": asset_hash,
+                "bytes": bytes
+            })
+        },
+
         "inventory_task_document_coverage" => {
             storage.inventory_task_document_coverage_record(assigned_task_id)?
         }
