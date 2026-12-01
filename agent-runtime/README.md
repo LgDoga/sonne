@@ -92,3 +92,18 @@ The 1 MiB IPC frame and per-command schema are transport safety limits, not docu
 ## Current phase boundary
 
 This package does not yet replace `src/App.tsx` summary orchestration, does not modify the existing storage schema, and does not yet bundle Node as a Tauri sidecar. Those changes depend on proving local tool calling and restart/resume first. Tauri sidecar packaging will be validated for Apple Silicon and Windows separately before any production claim.
+
+
+## One-command local integration test
+
+Run the end-to-end local smoke test from the repository root:
+
+\`\`\`bash
+npm run integration:local --prefix agent-runtime
+\`\`\`
+
+The script checks that the Ollama loopback endpoint is available and the selected model is installed; verifies that the model executes the typed readCoverageManifest tool; creates a suspended Mastra workflow checkpoint; forcibly terminates the runtime with SIGKILL; starts a fresh process against the same isolated SQLite file; and resumes the original workflow run.
+
+Each run creates a unique directory below agent-runtime/.data/. It never touches Sonne's main storage database or production documents. The fixture is synthetic: passing this smoke test proves local tool calling and checkpoint persistence, not yet the production document-analysis pipeline.
+
+The default model is sonne-pro-ai:latest. Override it by setting SONNE_AGENT_MODEL before running the command.
