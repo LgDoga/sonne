@@ -512,24 +512,35 @@ impl Storage {
         limit: i64,
     ) -> Result<Value, String> {
         if offset < 0 || !(1..=50).contains(&limit) {
-            return Err("Document chunk page requires offset >= 0 and limit between 1 and 50".into());
+            return Err(
+                "Document chunk page requires offset >= 0 and limit between 1 and 50".into(),
+            );
         }
-        if !task_document_ids(&self.connection, task_id)?.iter().any(|id| id == document_id) {
+        if !task_document_ids(&self.connection, task_id)?
+            .iter()
+            .any(|id| id == document_id)
+        {
             return Err("Document is not assigned to this task".into());
         }
-        let total: i64 = self.connection.query_row(
-            "SELECT COUNT(*) FROM document_chunks WHERE document_id = ?1",
-            [document_id],
-            |row| row.get(0),
-        ).map_err(|error| format!("Count task document chunks: {error}"))?;
+        let total: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM document_chunks WHERE document_id = ?1",
+                [document_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("Count task document chunks: {error}"))?;
         let chunks = {
-            let mut statement = self.connection.prepare(
-                "SELECT c.id, c.ordinal, c.chunk_type, c.content, c.metadata_json, s.title
+            let mut statement = self
+                .connection
+                .prepare(
+                    "SELECT c.id, c.ordinal, c.chunk_type, c.content, c.metadata_json, s.title
                  FROM document_chunks c
                  LEFT JOIN document_sections s ON s.id = c.section_id
                  WHERE c.document_id = ?1
-                 ORDER BY c.ordinal, c.id LIMIT ?2 OFFSET ?3"
-            ).map_err(|error| format!("Prepare task document chunks: {error}"))?;
+                 ORDER BY c.ordinal, c.id LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|error| format!("Prepare task document chunks: {error}"))?;
             let rows = statement.query_map(params![document_id, limit, offset], |row| {
                 let metadata: Option<String> = row.get(4)?;
                 Ok(serde_json::json!({
@@ -610,27 +621,45 @@ impl Storage {
              FROM extracted_documents d WHERE d.id=?1 AND d.status='completed'",[&id],
              |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?)))
              .map_err(|e|format!("Inspect document {id}: {e}"))?;
-                        let metadata = m.2.as_deref()
-                .and_then(|value| serde_json::from_str::<Value>(value).ok())
-                .unwrap_or(Value::Null);
+            let metadata =
+                m.2.as_deref()
+                    .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                    .unwrap_or(Value::Null);
             let read_warnings = |key: &str| -> Vec<String> {
-                metadata.get(key).and_then(Value::as_array)
-                    .map(|values| values.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                metadata
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
                     .unwrap_or_default()
             };
             let parser_warnings = read_warnings("parserWarnings");
-            let ocr_warnings = parser_warnings.iter().cloned()
+            let ocr_warnings = parser_warnings
+                .iter()
+                .cloned()
                 .filter(|warning| {
                     let lower = warning.to_ascii_lowercase();
-                    lower.contains("ocr") || lower.contains("tesseract")
-                        || lower.contains("recognition") || lower.contains("timeout")
-                }).collect::<Vec<_>>();
+                    lower.contains("ocr")
+                        || lower.contains("tesseract")
+                        || lower.contains("recognition")
+                        || lower.contains("timeout")
+                })
+                .collect::<Vec<_>>();
             let asset_warnings = read_warnings("assetExtractionWarnings");
             let mut archive_warnings = read_warnings("archiveWarnings");
-            let archive_warnings_omitted = metadata.get("archiveWarningsOmitted")
-                .and_then(Value::as_i64).unwrap_or(0);
+            let archive_warnings_omitted = metadata
+                .get("archiveWarningsOmitted")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             if archive_warnings_omitted > 0 {
-                archive_warnings.push(format!("{archive_warnings_omitted} additional archive warnings were omitted"));
+                archive_warnings.push(format!(
+                    "{archive_warnings_omitted} additional archive warnings were omitted"
+                ));
             }
             documents.push(
                 serde_json::json!({"documentId":id,"blobSha256":m.0,"detectedFormat":m.1,
@@ -662,8 +691,19 @@ impl Storage {
                 })
                 .map_err(|e| format!("Query steps: {e}"))?;
             for row in rows {
-                let (id, key, kind, ordinal, status, deps, input, output, checkpoint, attempt_count, max_attempts) =
-                    row.map_err(|e| format!("Read step: {e}"))?;
+                let (
+                    id,
+                    key,
+                    kind,
+                    ordinal,
+                    status,
+                    deps,
+                    input,
+                    output,
+                    checkpoint,
+                    attempt_count,
+                    max_attempts,
+                ) = row.map_err(|e| format!("Read step: {e}"))?;
                 steps.push(serde_json::json!({"stepId":id,"stepKey":key,"workerKind":kind,"ordinal":ordinal,
               "status":status,"dependencies":serde_json::from_str::<Value>(&deps).unwrap_or(Value::Null),
               "input":input.and_then(|v|serde_json::from_str::<Value>(&v).ok()),
@@ -677,54 +717,98 @@ impl Storage {
     }
     fn verify_task_document_coverage_record(&mut self, task_id: &str) -> Result<Value, String> {
         let timestamp = now_timestamp()?;
-        let tx = self.connection.transaction()
+        let tx = self
+            .connection
+            .transaction()
             .map_err(|error| format!("Begin coverage verification: {error}"))?;
         let units = {
-            let mut statement = tx.prepare(
-                "SELECT c.document_id, c.unit_key, c.unit_kind, c.evidence_id,
+            let mut statement = tx
+                .prepare(
+                    "SELECT c.document_id, c.unit_key, c.unit_kind, c.evidence_id,
                         d.blob_sha256, e.source_blob_sha256, e.content_text,
                         e.structured_content_json, e.content_sha256, e.asset_blob_sha256
                  FROM document_coverage_units c
                  JOIN extracted_documents d ON d.id = c.document_id
                  LEFT JOIN document_evidence e ON e.id = c.evidence_id
                  WHERE c.task_id = ?1 AND c.required = 1 AND c.status = 'processed'
-                 ORDER BY c.document_id, c.unit_key"
-            ).map_err(|error| format!("Prepare coverage verification: {error}"))?;
-            let rows = statement.query_map([task_id], |row| Ok((
-                row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?, row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?, row.get::<_, Option<String>>(9)?,
-            ))).map_err(|error| format!("Query coverage verification: {error}"))?;
+                 ORDER BY c.document_id, c.unit_key",
+                )
+                .map_err(|error| format!("Prepare coverage verification: {error}"))?;
+            let rows = statement
+                .query_map([task_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                    ))
+                })
+                .map_err(|error| format!("Query coverage verification: {error}"))?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|error| format!("Read coverage verification: {error}"))?
         };
 
         let mut verified = 0_i64;
         let mut failed = 0_i64;
-        for (document_id, unit_key, unit_kind, evidence_id, source_hash,
-             evidence_source_hash, content_text, structured_json, content_hash, asset_hash) in units {
+        for (
+            document_id,
+            unit_key,
+            unit_kind,
+            evidence_id,
+            source_hash,
+            evidence_source_hash,
+            content_text,
+            structured_json,
+            content_hash,
+            asset_hash,
+        ) in units
+        {
             let mut failure: Option<(&str, String)> = None;
-            if evidence_id.is_none() || evidence_source_hash.as_deref() != Some(source_hash.as_str()) {
-                failure = Some(("evidence_source_mismatch", "Evidence is missing or belongs to a different source blob".into()));
+            if evidence_id.is_none()
+                || evidence_source_hash.as_deref() != Some(source_hash.as_str())
+            {
+                failure = Some((
+                    "evidence_source_mismatch",
+                    "Evidence is missing or belongs to a different source blob".into(),
+                ));
             } else if content_text.is_none() && structured_json.is_none() {
                 failure = Some(("evidence_empty", "Evidence has no persisted content".into()));
             } else {
                 let mut hasher = Sha256::new();
-                if let Some(value) = content_text.as_deref() { hasher.update(value.as_bytes()); }
-                if let Some(value) = structured_json.as_deref() { hasher.update(value.as_bytes()); }
-                if let Some(value) = asset_hash.as_deref() { hasher.update(value.as_bytes()); }
-                let calculated = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                if let Some(value) = content_text.as_deref() {
+                    hasher.update(value.as_bytes());
+                }
+                if let Some(value) = structured_json.as_deref() {
+                    hasher.update(value.as_bytes());
+                }
+                if let Some(value) = asset_hash.as_deref() {
+                    hasher.update(value.as_bytes());
+                }
+                let calculated = hasher
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
                 if content_hash.as_deref() != Some(calculated.as_str()) {
-                    failure = Some(("evidence_hash_mismatch", "Persisted evidence content hash does not match its content".into()));
+                    failure = Some((
+                        "evidence_hash_mismatch",
+                        "Persisted evidence content hash does not match its content".into(),
+                    ));
                 }
             }
 
             if failure.is_none() {
-                let (prefix, source_id) = unit_key.split_once('-')
+                let (prefix, source_id) = unit_key
+                    .split_once('-')
                     .ok_or_else(|| format!("Invalid coverage unit key: {unit_key}"))?;
-                let structured = structured_json.as_deref()
+                let structured = structured_json
+                    .as_deref()
                     .and_then(|value| serde_json::from_str::<Value>(value).ok())
                     .unwrap_or(Value::Null);
                 let source_matches = match prefix {
@@ -766,13 +850,22 @@ impl Storage {
                     _ => false,
                 };
                 if !source_matches {
-                    failure = Some(("source_evidence_mismatch", format!("Evidence does not match canonical source for {unit_key}")));
+                    failure = Some((
+                        "source_evidence_mismatch",
+                        format!("Evidence does not match canonical source for {unit_key}"),
+                    ));
                 }
             }
 
             let (status, error_code, error_message) = match failure {
-                Some((code, message)) => { failed += 1; ("failed", Some(code), Some(message)) },
-                None => { verified += 1; ("verified", None, None) },
+                Some((code, message)) => {
+                    failed += 1;
+                    ("failed", Some(code), Some(message))
+                }
+                None => {
+                    verified += 1;
+                    ("verified", None, None)
+                }
             };
             tx.execute(
                 "UPDATE document_coverage_units
@@ -781,12 +874,18 @@ impl Storage {
                  WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3 AND status = 'processed'",
                 params![task_id, document_id, unit_key, status, error_code, error_message, timestamp],
             ).map_err(|error| format!("Persist coverage verification: {error}"))?;
-            append_event(&tx, task_id, None, "coverage.unit-verified",
+            append_event(
+                &tx,
+                task_id,
+                None,
+                "coverage.unit-verified",
                 &serde_json::json!({"documentId":document_id,"unitKey":unit_key,"status":status,"errorCode":error_code}),
-                timestamp)?;
+                timestamp,
+            )?;
         }
         refresh_progress(&tx, task_id, timestamp)?;
-        tx.commit().map_err(|error| format!("Commit coverage verification: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("Commit coverage verification: {error}"))?;
         let summary = Storage::read_document_coverage_summary(&self.connection, task_id)?;
         Ok(serde_json::json!({"verifiedNow":verified,"failedNow":failed,"summary":summary}))
     }
@@ -1423,35 +1522,49 @@ impl Storage {
         if !(5_000..=300_000).contains(&lease_duration_ms) {
             return Err("Task step lease duration must be between 5 and 300 seconds".into());
         }
-        let tx = self.connection.transaction()
+        let tx = self
+            .connection
+            .transaction()
             .map_err(|error| format!("Cannot begin task step claim: {error}"))?;
         let timestamp = now_timestamp()?;
         let expires_at = timestamp
             .checked_add(lease_duration_ms)
             .ok_or_else(|| "Task step lease expiry overflow".to_string())?;
-        let cancelled: bool = tx.query_row(
-            "SELECT cancel_requested FROM agent_tasks WHERE id = ?1",
-            [task_id],
-            |row| Ok(row.get::<_, i64>(0)? != 0),
-        ).optional().map_err(|error| format!("Cannot inspect task cancellation: {error}"))?
-          .ok_or_else(|| "Agent task not found".to_string())?;
+        let cancelled: bool = tx
+            .query_row(
+                "SELECT cancel_requested FROM agent_tasks WHERE id = ?1",
+                [task_id],
+                |row| Ok(row.get::<_, i64>(0)? != 0),
+            )
+            .optional()
+            .map_err(|error| format!("Cannot inspect task cancellation: {error}"))?
+            .ok_or_else(|| "Agent task not found".to_string())?;
         if cancelled {
             return Err("Cannot claim a step for a task with cancellation requested".into());
         }
-        let changed = tx.execute(
-            "UPDATE agent_task_steps
+        let changed = tx
+            .execute(
+                "UPDATE agent_task_steps
              SET lease_owner = ?3, lease_expires_at = ?4, updated_at = ?5
              WHERE id = ?1 AND task_id = ?2
                AND status IN ('queued', 'failed', 'running', 'waiting_for_tool', 'verifying')
                AND (lease_owner = ?3 OR lease_owner IS NULL
                     OR lease_expires_at IS NULL OR lease_expires_at <= ?5)",
-            params![step_id, task_id, lease_owner, expires_at, timestamp],
-        ).map_err(|error| format!("Cannot claim task step: {error}"))?;
+                params![step_id, task_id, lease_owner, expires_at, timestamp],
+            )
+            .map_err(|error| format!("Cannot claim task step: {error}"))?;
         if changed == 1 {
-            append_event(&tx, task_id, Some(step_id), "task.step-lease-claimed",
-                &serde_json::json!({"leaseExpiresAt": expires_at}), timestamp)?;
+            append_event(
+                &tx,
+                task_id,
+                Some(step_id),
+                "task.step-lease-claimed",
+                &serde_json::json!({"leaseExpiresAt": expires_at}),
+                timestamp,
+            )?;
         }
-        tx.commit().map_err(|error| format!("Cannot commit task step claim: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("Cannot commit task step claim: {error}"))?;
         Ok(changed == 1)
     }
 
@@ -1467,16 +1580,20 @@ impl Storage {
             return Err("Task step lease duration must be between 5 and 300 seconds".into());
         }
         let timestamp = now_timestamp()?;
-        let expires_at = timestamp.checked_add(lease_duration_ms)
+        let expires_at = timestamp
+            .checked_add(lease_duration_ms)
             .ok_or_else(|| "Task step lease expiry overflow".to_string())?;
-        let changed = self.connection.execute(
-            "UPDATE agent_task_steps
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE agent_task_steps
              SET lease_expires_at = ?4, updated_at = ?5
              WHERE id = ?1 AND task_id = ?2 AND lease_owner = ?3
                AND lease_expires_at > ?5
                AND status IN ('queued', 'running', 'waiting_for_tool', 'verifying', 'failed')",
-            params![step_id, task_id, lease_owner, expires_at, timestamp],
-        ).map_err(|error| format!("Cannot renew task step lease: {error}"))?;
+                params![step_id, task_id, lease_owner, expires_at, timestamp],
+            )
+            .map_err(|error| format!("Cannot renew task step lease: {error}"))?;
         Ok(changed == 1)
     }
 
@@ -1488,19 +1605,30 @@ impl Storage {
     ) -> Result<bool, String> {
         validate_token(lease_owner, "task step lease token", 128)?;
         let timestamp = now_timestamp()?;
-        let tx = self.connection.transaction()
+        let tx = self
+            .connection
+            .transaction()
             .map_err(|error| format!("Cannot begin task step lease release: {error}"))?;
-        let changed = tx.execute(
-            "UPDATE agent_task_steps
+        let changed = tx
+            .execute(
+                "UPDATE agent_task_steps
              SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?4
              WHERE id = ?1 AND task_id = ?2 AND lease_owner = ?3",
-            params![step_id, task_id, lease_owner, timestamp],
-        ).map_err(|error| format!("Cannot release task step lease: {error}"))?;
+                params![step_id, task_id, lease_owner, timestamp],
+            )
+            .map_err(|error| format!("Cannot release task step lease: {error}"))?;
         if changed == 1 {
-            append_event(&tx, task_id, Some(step_id), "task.step-lease-released",
-                &serde_json::json!({}), timestamp)?;
+            append_event(
+                &tx,
+                task_id,
+                Some(step_id),
+                "task.step-lease-released",
+                &serde_json::json!({}),
+                timestamp,
+            )?;
         }
-        tx.commit().map_err(|error| format!("Cannot commit task step lease release: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("Cannot commit task step lease release: {error}"))?;
         Ok(changed == 1)
     }
 
@@ -2082,19 +2210,24 @@ pub fn list_recoverable_agent_tasks(
     }
     let storage = lock_storage(&state)?;
     let ids = {
-        let mut statement = storage.connection.prepare(
-            "SELECT id FROM agent_tasks
+        let mut statement = storage
+            .connection
+            .prepare(
+                "SELECT id FROM agent_tasks
              WHERE status IN ('queued', 'planning', 'running', 'verifying')
                AND cancel_requested = 0
                AND (status = 'queued' OR plan_json IS NOT NULL)
-             ORDER BY updated_at ASC LIMIT ?1"
-        ).map_err(|error| format!("Prepare recoverable task list: {error}"))?;
-        let rows = statement.query_map([limit], |row| row.get::<_, String>(0))
+             ORDER BY updated_at ASC LIMIT ?1",
+            )
+            .map_err(|error| format!("Prepare recoverable task list: {error}"))?;
+        let rows = statement
+            .query_map([limit], |row| row.get::<_, String>(0))
             .map_err(|error| format!("Query recoverable task list: {error}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("Read recoverable task list: {error}"))?
     };
-    ids.iter().map(|id| query_task(&storage.connection, id))
+    ids.iter()
+        .map(|id| query_task(&storage.connection, id))
         .collect::<Result<Vec<_>, _>>()
         .map(|tasks| tasks.into_iter().flatten().collect())
 }
@@ -2209,7 +2342,10 @@ pub fn claim_agent_task_step(
     lease_duration_ms: Option<i64>,
 ) -> Result<bool, String> {
     lock_storage(&state)?.claim_agent_task_step_record(
-        &task_id, &step_id, &lease_token, lease_duration_ms.unwrap_or(90_000)
+        &task_id,
+        &step_id,
+        &lease_token,
+        lease_duration_ms.unwrap_or(90_000),
     )
 }
 
@@ -2222,7 +2358,10 @@ pub fn renew_agent_task_step_lease(
     lease_duration_ms: Option<i64>,
 ) -> Result<bool, String> {
     lock_storage(&state)?.renew_agent_task_step_lease_record(
-        &task_id, &step_id, &lease_token, lease_duration_ms.unwrap_or(90_000)
+        &task_id,
+        &step_id,
+        &lease_token,
+        lease_duration_ms.unwrap_or(90_000),
     )
 }
 
@@ -2388,14 +2527,12 @@ pub fn dispatch_agent_host_request(
         "get_task_execution_manifest" => {
             storage.get_task_execution_manifest_record(assigned_task_id)?
         }
-        "get_task_document_chunks" => {
-            storage.get_task_document_chunks_record(
-                assigned_task_id,
-                host_required_string(&params, "documentId")?,
-                params.get("offset").and_then(Value::as_i64).unwrap_or(0),
-                params.get("limit").and_then(Value::as_i64).unwrap_or(20),
-            )?
-        }
+        "get_task_document_chunks" => storage.get_task_document_chunks_record(
+            assigned_task_id,
+            host_required_string(&params, "documentId")?,
+            params.get("offset").and_then(Value::as_i64).unwrap_or(0),
+            params.get("limit").and_then(Value::as_i64).unwrap_or(20),
+        )?,
         "inventory_task_document_coverage" => {
             storage.inventory_task_document_coverage_record(assigned_task_id)?
         }
@@ -2461,7 +2598,10 @@ pub fn dispatch_agent_host_request(
                 assigned_task_id,
                 host_required_string(&params, "stepId")?,
                 host_required_string(&params, "leaseToken")?,
-                params.get("leaseDurationMs").and_then(Value::as_i64).unwrap_or(90_000),
+                params
+                    .get("leaseDurationMs")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(90_000),
             )?;
             serde_json::json!({"claimed": claimed})
         }
@@ -2471,7 +2611,10 @@ pub fn dispatch_agent_host_request(
                 assigned_task_id,
                 host_required_string(&params, "stepId")?,
                 host_required_string(&params, "leaseToken")?,
-                params.get("leaseDurationMs").and_then(Value::as_i64).unwrap_or(90_000),
+                params
+                    .get("leaseDurationMs")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(90_000),
             )?;
             serde_json::json!({"renewed": renewed})
         }
@@ -2701,67 +2844,199 @@ mod tests {
     #[test]
     fn task_step_leases_prevent_concurrent_claims_and_reject_stale_owners() {
         let (_directory, mut storage) = test_storage();
-        let task = storage.create_agent_task_record(
-            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None
-        ).unwrap();
-        let step_id = storage.upsert_agent_task_step_record(
-            &task.id, "leased-step", "document", 0, "leased-step-v1", &[], None, 3
-        ).unwrap();
+        let task = storage
+            .create_agent_task_record(
+                "chat-task-test",
+                None,
+                "document-analysis",
+                &serde_json::json!({}),
+                None,
+            )
+            .unwrap();
+        let step_id = storage
+            .upsert_agent_task_step_record(
+                &task.id,
+                "leased-step",
+                "document",
+                0,
+                "leased-step-v1",
+                &[],
+                None,
+                3,
+            )
+            .unwrap();
 
-        assert!(storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-a", 90_000).unwrap());
-        assert!(!storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-b", 90_000).unwrap());
-        assert!(storage.renew_agent_task_step_lease_record(
-            &task.id, &step_id, "runtime-a", 90_000
-        ).unwrap(), "the owner must be able to renew while the step is still queued");
+        assert!(
+            storage
+                .claim_agent_task_step_record(&task.id, &step_id, "runtime-a", 90_000)
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .claim_agent_task_step_record(&task.id, &step_id, "runtime-b", 90_000)
+                .unwrap()
+        );
+        assert!(
+            storage
+                .renew_agent_task_step_lease_record(&task.id, &step_id, "runtime-a", 90_000)
+                .unwrap(),
+            "the owner must be able to renew while the step is still queued"
+        );
 
-        storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "running", None, None, None, None, "runtime-a"
-        ).unwrap();
-        assert!(storage.renew_agent_task_step_lease_record(
-            &task.id, &step_id, "runtime-a", 90_000
-        ).unwrap());
-        storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "failed", None, None, Some("transient"), Some("retry"), "runtime-a"
-        ).unwrap();
-        storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "queued", None, None, None, None, "runtime-a"
-        ).unwrap();
-        assert!(storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "completed", None, None, None, None, "runtime-b"
-        ).is_err());
-        storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "running", None, None, None, None, "runtime-a"
-        ).unwrap();
-        storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "completed", None, None, None, None, "runtime-a"
-        ).unwrap();
-        assert!(!storage.renew_agent_task_step_lease_record(
-            &task.id, &step_id, "runtime-a", 90_000
-        ).unwrap());
+        storage
+            .set_agent_task_step_status_record(
+                &task.id,
+                &step_id,
+                "running",
+                None,
+                None,
+                None,
+                None,
+                "runtime-a",
+            )
+            .unwrap();
+        assert!(
+            storage
+                .renew_agent_task_step_lease_record(&task.id, &step_id, "runtime-a", 90_000)
+                .unwrap()
+        );
+        storage
+            .set_agent_task_step_status_record(
+                &task.id,
+                &step_id,
+                "failed",
+                None,
+                None,
+                Some("transient"),
+                Some("retry"),
+                "runtime-a",
+            )
+            .unwrap();
+        storage
+            .set_agent_task_step_status_record(
+                &task.id,
+                &step_id,
+                "queued",
+                None,
+                None,
+                None,
+                None,
+                "runtime-a",
+            )
+            .unwrap();
+        assert!(
+            storage
+                .set_agent_task_step_status_record(
+                    &task.id,
+                    &step_id,
+                    "completed",
+                    None,
+                    None,
+                    None,
+                    None,
+                    "runtime-b"
+                )
+                .is_err()
+        );
+        storage
+            .set_agent_task_step_status_record(
+                &task.id,
+                &step_id,
+                "running",
+                None,
+                None,
+                None,
+                None,
+                "runtime-a",
+            )
+            .unwrap();
+        storage
+            .set_agent_task_step_status_record(
+                &task.id,
+                &step_id,
+                "completed",
+                None,
+                None,
+                None,
+                None,
+                "runtime-a",
+            )
+            .unwrap();
+        assert!(
+            !storage
+                .renew_agent_task_step_lease_record(&task.id, &step_id, "runtime-a", 90_000)
+                .unwrap()
+        );
     }
 
     #[test]
     fn expired_task_step_lease_can_be_reclaimed_but_old_owner_cannot_write() {
         let (_directory, mut storage) = test_storage();
-        let task = storage.create_agent_task_record(
-            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None
-        ).unwrap();
-        let step_id = storage.upsert_agent_task_step_record(
-            &task.id, "recoverable-step", "document", 0, "recoverable-step-v1", &[], None, 3
-        ).unwrap();
+        let task = storage
+            .create_agent_task_record(
+                "chat-task-test",
+                None,
+                "document-analysis",
+                &serde_json::json!({}),
+                None,
+            )
+            .unwrap();
+        let step_id = storage
+            .upsert_agent_task_step_record(
+                &task.id,
+                "recoverable-step",
+                "document",
+                0,
+                "recoverable-step-v1",
+                &[],
+                None,
+                3,
+            )
+            .unwrap();
 
-        assert!(storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-old", 90_000).unwrap());
-        storage.connection.execute(
-            "UPDATE agent_task_steps SET lease_expires_at = 0 WHERE id = ?1",
-            [&step_id],
-        ).unwrap();
-        assert!(storage.claim_agent_task_step_record(&task.id, &step_id, "runtime-new", 90_000).unwrap());
-        assert!(storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "running", None, None, None, None, "runtime-old"
-        ).is_err());
-        storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "running", None, None, None, None, "runtime-new"
-        ).unwrap();
+        assert!(
+            storage
+                .claim_agent_task_step_record(&task.id, &step_id, "runtime-old", 90_000)
+                .unwrap()
+        );
+        storage
+            .connection
+            .execute(
+                "UPDATE agent_task_steps SET lease_expires_at = 0 WHERE id = ?1",
+                [&step_id],
+            )
+            .unwrap();
+        assert!(
+            storage
+                .claim_agent_task_step_record(&task.id, &step_id, "runtime-new", 90_000)
+                .unwrap()
+        );
+        assert!(
+            storage
+                .set_agent_task_step_status_record(
+                    &task.id,
+                    &step_id,
+                    "running",
+                    None,
+                    None,
+                    None,
+                    None,
+                    "runtime-old"
+                )
+                .is_err()
+        );
+        storage
+            .set_agent_task_step_status_record(
+                &task.id,
+                &step_id,
+                "running",
+                None,
+                None,
+                None,
+                None,
+                "runtime-new",
+            )
+            .unwrap();
     }
 
     #[test]
@@ -2772,19 +3047,29 @@ mod tests {
             "INSERT INTO blobs (sha256,relative_path,original_size,stored_size,created_at,last_accessed_at)
              VALUES (?1,'dd/verify.blob',32,32,1,1)", [&blob_hash]
         ).unwrap();
-        storage.connection.execute(
-            "INSERT INTO extracted_documents
+        storage
+            .connection
+            .execute(
+                "INSERT INTO extracted_documents
              (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
-             VALUES ('doc-verify-source',?1,'test','1','completed',1,1)", [&blob_hash]
-        ).unwrap();
+             VALUES ('doc-verify-source',?1,'test','1','completed',1,1)",
+                [&blob_hash],
+            )
+            .unwrap();
         storage.connection.execute(
             "INSERT INTO document_chunks
              (id,document_id,ordinal,content,chunk_type,metadata_json)
              VALUES ('chunk-verify-source','doc-verify-source',0,'Original source text','text','{}')", []
         ).unwrap();
-        let task = storage.create_agent_task_record(
-            "chat-task-test", None, "document-analysis", &serde_json::json!({}), None
-        ).unwrap();
+        let task = storage
+            .create_agent_task_record(
+                "chat-task-test",
+                None,
+                "document-analysis",
+                &serde_json::json!({}),
+                None,
+            )
+            .unwrap();
         storage.upsert_document_coverage_units_record(
             &task.id,
             "doc-verify-source",
@@ -2795,20 +3080,24 @@ mod tests {
                 required: true,
             }],
         ).unwrap();
-        storage.save_document_evidence_record(
-            &task.id,
-            "doc-verify-source",
-            "chunk-verify-source",
-            "document_chunk",
-            Some("Original source text"),
-            Some(&serde_json::json!({"chunkId":"chunk-verify-source"})),
-            None,
-        ).unwrap();
+        storage
+            .save_document_evidence_record(
+                &task.id,
+                "doc-verify-source",
+                "chunk-verify-source",
+                "document_chunk",
+                Some("Original source text"),
+                Some(&serde_json::json!({"chunkId":"chunk-verify-source"})),
+                None,
+            )
+            .unwrap();
         storage.connection.execute(
             "UPDATE document_chunks SET content='Changed source text' WHERE id='chunk-verify-source'", []
         ).unwrap();
 
-        let result = storage.verify_task_document_coverage_record(&task.id).unwrap();
+        let result = storage
+            .verify_task_document_coverage_record(&task.id)
+            .unwrap();
         assert_eq!(result["verifiedNow"], 0);
         assert_eq!(result["failedNow"], 1);
         assert_eq!(result["summary"]["verified"], 0);
@@ -3092,7 +3381,9 @@ mod tests {
             .unwrap();
         assert_eq!(repeated_evidence_count, 4);
 
-        let verification = storage.verify_task_document_coverage_record(&task.id).unwrap();
+        let verification = storage
+            .verify_task_document_coverage_record(&task.id)
+            .unwrap();
         assert_eq!(verification["verifiedNow"], 3);
         assert_eq!(verification["failedNow"], 0);
         assert_eq!(verification["summary"]["verified"], 3);
@@ -3105,23 +3396,37 @@ mod tests {
         assert_eq!(manifest["documents"][0]["documentId"], "document-task-test");
         assert_eq!(manifest["documents"][0]["imageAssetCount"], 1);
         assert_eq!(manifest["documents"][0]["describedImageAssetCount"], 1);
-        assert_eq!(manifest["documents"][0]["visionDescribedImageAssetCount"], 1);
+        assert_eq!(
+            manifest["documents"][0]["visionDescribedImageAssetCount"],
+            1
+        );
         assert_eq!(manifest["documents"][0]["archiveEntryCount"], 1);
         assert_eq!(manifest["documents"][0]["archiveIncompleteCount"], 1);
-        assert_eq!(manifest["documents"][0]["parserWarnings"][0], "OCR_FAILED: OCR timed out");
-        assert_eq!(manifest["documents"][0]["assetExtractionWarnings"][0], "asset skipped");
-        assert_eq!(manifest["documents"][0]["archiveWarnings"][0], "archive truncated");
+        assert_eq!(
+            manifest["documents"][0]["parserWarnings"][0],
+            "OCR_FAILED: OCR timed out"
+        );
+        assert_eq!(
+            manifest["documents"][0]["assetExtractionWarnings"][0],
+            "asset skipped"
+        );
+        assert_eq!(
+            manifest["documents"][0]["archiveWarnings"][0],
+            "archive truncated"
+        );
         assert_eq!(manifest["sources"].as_array().unwrap().len(), 1);
 
-        let chunk_page = storage.get_task_document_chunks_record(
-            &task.id, "document-task-test", 0, 10
-        ).unwrap();
+        let chunk_page = storage
+            .get_task_document_chunks_record(&task.id, "document-task-test", 0, 10)
+            .unwrap();
         assert_eq!(chunk_page["total"], 1);
         assert_eq!(chunk_page["chunks"][0]["chunkId"], "chunk-task-test");
         assert_eq!(chunk_page["chunks"][0]["content"], "Page evidence");
-        assert!(storage.get_task_document_chunks_record(
-            &task.id, "document-other-extractor", 0, 10
-        ).is_err());
+        assert!(
+            storage
+                .get_task_document_chunks_record(&task.id, "document-other-extractor", 0, 10)
+                .is_err()
+        );
     }
 
     #[test]
