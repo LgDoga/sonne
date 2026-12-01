@@ -2731,7 +2731,10 @@ mod tests {
             &task.id, &step_id, "completed", None, None, None, None, "runtime-b"
         ).is_err());
         storage.set_agent_task_step_status_record(
-            &task.id, &step_id, "completed", None, None, None, None, Some("runtime-a")
+            &task.id, &step_id, "running", None, None, None, None, "runtime-a"
+        ).unwrap();
+        storage.set_agent_task_step_status_record(
+            &task.id, &step_id, "completed", None, None, None, None, "runtime-a"
         ).unwrap();
         assert!(!storage.renew_agent_task_step_lease_record(
             &task.id, &step_id, "runtime-a", 90_000
