@@ -39,3 +39,7 @@ src-tauri/**/*.pre-*
 # Python cache artifacts
 __pycache__/
 *.py[cod]
+
+# Generated local Agent Runtime bundle and platform Node sidecar
+src-tauri/binaries/
+src-tauri/agent-runtime-bundle/

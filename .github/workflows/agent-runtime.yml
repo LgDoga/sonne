@@ -7,6 +7,9 @@ on:
     paths:
       - "agent-runtime/**"
       - "src-tauri/**"
+      - "scripts/**"
+      - "package.json"
+      - ".gitignore"
       - ".github/workflows/agent-runtime.yml"
   pull_request:
     branches:
@@ -14,6 +17,9 @@ on:
     paths:
       - "agent-runtime/**"
       - "src-tauri/**"
+      - "scripts/**"
+      - "package.json"
+      - ".gitignore"
       - ".github/workflows/agent-runtime.yml"
   workflow_dispatch:
 
@@ -50,6 +56,11 @@ jobs:
           sudo apt-get install -y \
             build-essential curl wget file libssl-dev \
             libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.12.0"
+      - name: Prepare self-contained local Agent Runtime and Node sidecar
+        run: npm run prepare:agent-runtime
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
