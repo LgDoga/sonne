@@ -808,6 +808,7 @@ async function readArchiveEntryFile(
  */
 async function extractStoredArchive(
   attachment: StoredAttachmentInput,
+  signal?: AbortSignal,
 ): Promise<{
   type: SupportedFileType;
   content: string;
@@ -845,6 +846,7 @@ async function extractStoredArchive(
     parentPath: string,
     depth: number,
   ): Promise<void> => {
+    throwIfAborted(signal);
     if (stop) return;
     if (depth > 3) {
       warn(`Перевищено глибину вкладених архівів: ${parentPath || attachment.fileName}`);
@@ -858,6 +860,7 @@ async function extractStoredArchive(
     });
 
     for (const entry of entries) {
+      throwIfAborted(signal);
       if (stop) break;
       if (entry.entryType === "directory") continue;
 
@@ -917,7 +920,8 @@ async function extractStoredArchive(
       const entrySectionKey = `archive-entry-${entry.id}`;
       try {
         const entryFile = await readArchiveEntryFile(attachment, entry);
-        const extracted = await extractStoredFile(entryFile);
+        throwIfAborted(signal);
+        const extracted = await extractStoredFile(entryFile, signal);
         const textBytes = extracted.chunks.reduce(
           (total, chunk) => total + new TextEncoder().encode(chunk.content).byteLength,
           0,
@@ -1087,6 +1091,7 @@ async function extractStoredArchive(
 
 async function extractStoredFile(
   file: File,
+  signal?: AbortSignal,
 ): Promise<{
   type: SupportedFileType;
   content: string;
@@ -1108,6 +1113,7 @@ async function extractStoredFile(
     const bytes = new Uint8Array(await file.arrayBuffer());
 
     const ast = await OfficeParser.parseOffice(bytes, {
+      abortSignal: signal,
       fileType: (extension === "tsv" ? "csv" : extension) as "pdf" | "docx" | "odt" | "rtf" | "xlsx" | "ods" | "csv" | "pptx" | "odp" | "epub",
       allowRemoteAssets: false,
       pdfWorkerSrc: PDF_WORKER,
@@ -1786,8 +1792,8 @@ async function processStoredAttachmentOnce(
 
       throwIfAborted(signal);
       const extracted = isArchiveName(attachment.fileName)
-        ? await extractStoredArchive(attachment)
-        : await extractStoredFile(await loadStoredAttachment(attachment));
+        ? await extractStoredArchive(attachment, signal)
+        : await extractStoredFile(await loadStoredAttachment(attachment), signal);
       // Parser workers are not always cooperatively cancellable. Never persist
       // their result after the owning operation has been cancelled.
       throwIfAborted(signal);
