@@ -113,8 +113,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
       });
       try {
         const response = await planner.generate(
-          "Task type: " + task.taskType + "
-User request: " + request,
+          "Task type: " + task.taskType + "\nUser request: " + request,
           {activeTools: ["persistTaskPlan"]},
         );
         const toolResult = response.toolResults?.find(
