@@ -339,6 +339,8 @@ fn task_document_ids(connection: &rusqlite::Connection, task_id: &str) -> Result
             JOIN attachment_versions v ON v.id=r.attachment_version_id
             JOIN extracted_documents d ON d.id=(SELECT d2.id FROM extracted_documents d2
               WHERE d2.blob_sha256=v.blob_sha256 AND d2.status='completed'
+                AND d2.extractor=json_extract(t.request_json,'$.extractor')
+                AND d2.extractor_version=json_extract(t.request_json,'$.extractorVersion')
               ORDER BY d2.updated_at DESC LIMIT 1) WHERE t.id=?1
             UNION SELECT ae.nested_document_id, docs.depth+1 FROM archive_entries ae
             JOIN docs ON docs.id=ae.document_id WHERE ae.nested_document_id IS NOT NULL AND docs.depth<2
@@ -400,12 +402,15 @@ impl Storage {
         {
           let mut s=self.connection.prepare("SELECT r.id,r.attachment_version_id,v.version_number,v.file_name,
             v.extension,v.mime_type,b.original_size,(SELECT d.id FROM extracted_documents d WHERE
-            d.blob_sha256=v.blob_sha256 AND d.status='completed' ORDER BY d.updated_at DESC LIMIT 1)
+            d.blob_sha256=v.blob_sha256 AND d.status='completed'
+              AND d.extractor=json_extract((SELECT request_json FROM agent_tasks WHERE id=?3),'$.extractor')
+              AND d.extractor_version=json_extract((SELECT request_json FROM agent_tasks WHERE id=?3),'$.extractorVersion')
+            ORDER BY d.updated_at DESC LIMIT 1)
             FROM messages m JOIN attachment_references r ON r.message_id=m.id AND r.chat_id=m.chat_id
             AND r.purpose='message' JOIN attachment_versions v ON v.id=r.attachment_version_id
             JOIN blobs b ON b.sha256=v.blob_sha256 WHERE m.id=?1 AND m.chat_id=?2 AND m.role='user'
             ORDER BY r.position,r.created_at").map_err(|e|format!("Prepare sources: {e}"))?;
-          let rows=s.query_map(params![task.message_id.as_deref().unwrap_or(""),task.chat_id],|r|Ok(serde_json::json!({
+          let rows=s.query_map(params![task.message_id.as_deref().unwrap_or(""),task.chat_id,task_id],|r|Ok(serde_json::json!({
             "referenceId":r.get::<_,String>(0)?,"attachmentVersionId":r.get::<_,String>(1)?,
             "versionNumber":r.get::<_,i64>(2)?,"fileName":r.get::<_,String>(3)?,
             "extension":r.get::<_,String>(4)?,"mimeType":r.get::<_,String>(5)?,
