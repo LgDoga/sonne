@@ -450,3 +450,7 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 54 — rewind leak affects the active edit path
 - Extend R48/R102: App's `handleEdit` does not call `rewind_chat` immediately; it stores `rewindMessageId` and the next `handleSendInternal` passes it to `start_turn`. `Storage::start_turn` duplicates the same rewind logic as `rewind_chat`: it restores only the target message's refs to composer, then deletes messages with `rowid >= target`. Therefore the orphan attachment-version leak (R48) and orphan Agent Runtime task leak (R102) affect the normal user-facing edit/resend path, not merely an unused command. Fix the shared rewind logic in one transaction helper and use it from both entry points.
+
+
+## Checkpoint 55 — third full-manifest polling loop in App
+- Extend R61: App's `progressPoll` independently calls `get_task_execution_manifest` every 1.2 seconds while Agent Runtime is active, then reads only `task.status`, progress counters and step states. Combined with the two Node-side 1-second cancellation pollers and per-step manifest reads, the same large manifest can be serialized/transferred several times per second. Replace all progress/cancellation polling with a small task-status/progress RPC and return only changed step summaries; keep the full manifest for initial planning/worker setup.
