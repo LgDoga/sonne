@@ -143,7 +143,7 @@
 | ST2 | confirmed | P2 | Blob reconciliation exists but has no application entry point | Main registry |
 | ST3 | policy/decision | P2 | Hard resource limits are not configurable and can reject otherwise supported large inputs | Main registry |
 | ST4 | confirmed | P2 | Resolver advertises legacy Office formats that the extractor does not support | Main registry |
-| ST5 | updated | — | remains downgraded: reference IDs and version IDs are immutable in current storage paths; the preview pane is not keyed, but it reruns its load effect when 'attachme | Checkpoint 23 — preview, edit and send lifecycle |
+| ST5 | false positive | — | Removed: immutable attachment references change identity when a new version is created; omitted version fields do not create a stale-version bug. See checkpoint 68. | Checkpoint 68 — correction: FilePreviewPane version dependencies are not a confirmed bug |
 | ST6 | confirmed | P2 | Full-file materialization creates multiple large in-memory copies before parsing | Main registry |
 | C1 | confirmed | P2 | Root verification script omits Agent Runtime tests/build | Main registry |
 | C2 | confirmed | P1/P2 | CI formats/mutates source and pushes commits; npm install rather than npm ci | Main registry |
