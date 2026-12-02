@@ -446,3 +446,7 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 53 — correction to message-size validation finding
 - Correct R105 wording: there is no `MAX_MESSAGE_BYTES` check in `records.rs` for `start_turn`, `save_message` or `update_message`; none of these three write paths bounds `content` or `prompt_content`. The earlier note that `save_message` had a cap was inaccurate. All message persistence entry points are currently unbounded at the Rust storage boundary. `handleSendInternal` calls `start_turn` before model-context budgeting, so huge user input is stored as both `content` and `prompt_content` before truncation for inference. Apply one shared backend byte-limit validator to all write/update commands, with a separate higher-level conversation-retention policy if needed.
+
+
+## Checkpoint 54 — rewind leak affects the active edit path
+- Extend R48/R102: App's `handleEdit` does not call `rewind_chat` immediately; it stores `rewindMessageId` and the next `handleSendInternal` passes it to `start_turn`. `Storage::start_turn` duplicates the same rewind logic as `rewind_chat`: it restores only the target message's refs to composer, then deletes messages with `rowid >= target`. Therefore the orphan attachment-version leak (R48) and orphan Agent Runtime task leak (R102) affect the normal user-facing edit/resend path, not merely an unused command. Fix the shared rewind logic in one transaction helper and use it from both entry points.
