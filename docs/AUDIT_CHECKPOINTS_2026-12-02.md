@@ -596,3 +596,7 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 86 — preview also renders unbounded text into React
 - Extend R132: for non-image files `FilePreviewPane` stores `result.content.trim()` in component state and renders the entire string in the preview. For a permitted 512 MiB text file, this means full IPC reconstruction, UTF-8 decoding, chunk construction, and rendering a potentially hundreds-of-megabytes React text node in the DOM. Add a bounded preview window (first/last N bytes or pages with paging/search), do not materialize the entire file, and clearly label that the preview is partial while preserving full indexed content separately.
+
+
+## Checkpoint 87 — chat history re-renders and reparses on every token
+- New R135 (confirmed P2 UI/runtime performance issue; visual redesign excluded, but this is functional scaling): `ChatMessageItem` is exported as a plain function, not memoized. App updates the `messages` array while streaming assistant tokens; the parent therefore re-renders every historical message on every update, and each prior assistant message reruns `parseContent(message.content)` and rebuilds Markdown/code blocks. There is no message-list virtualization in the current component path. Long conversations with many code blocks can cause increasingly expensive per-token rendering and UI jank. Memoize messages by stable message ID/content and isolate the streaming message; virtualize long histories while preserving scroll anchoring.
