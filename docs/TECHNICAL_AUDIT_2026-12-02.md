@@ -149,10 +149,8 @@
 Докази: [attachmentResolver.ts:63-65](../src/attachmentResolver.ts#L63), [fileReader.ts:69-105](../src/fileReader.ts#L69).
 **Фікс:** або виключити legacy extensions із supported types/resolver, або додати локальний conversion adapter. LibreOffice headless — offline варіант, але важкий native dependency. Mammoth не вирішує .doc/.xls/.ppt.
 
-#### ST5. FilePreviewPane може показувати стару версію
-**Підтверджено.** Effect читає attachmentVersionId/versionNumber, але dependency array не включає їх. Якщо version зміниться при незмінному reference id/fileName/size, preview не перезавантажиться.
-Докази: [FilePreviewPane.tsx:70](../src/components/FilePreviewPane.tsx#L70), [FilePreviewPane.tsx:150](../src/components/FilePreviewPane.tsx#L150).
-**Фікс:** додати attachmentVersionId, versionNumber, blobSha256 у dependencies; abort read on unmount; revoke object URL, створений після unmount.
+#### ST5. FilePreviewPane version dependency — знято з реєстру
+**False positive (checkpoint 68).** Після повторного трасування attachment reference є immutable за версією: зміна attachmentVersionId/versionNumber створює інший reference ID. Тому пропущені version-поля в dependency array самі по собі не доводять stale preview. Не реалізовувати цей пункт як окремий фікс; справжні preview lifecycle проблеми залишаються R132/R133/R136.
 
 #### ST6. Повний файл збирається в пам’яті перед parsing/preview
 **Підтверджено.** loadStoredAttachment збирає всі chunk ArrayBuffers у File; fileReader потім робить arrayBuffer/Uint8Array copy. Для великих документів peak memory збільшується разом із parser AST/assets.
@@ -188,6 +186,47 @@ docs/ARCHITECTURE.md описує застарілу структуру; MASTER_
 #### C6. Невикористані залежності та backup artifacts
 mammoth є в root dependencies, але source imports не знайдені. У repo є tracked modelRouting backup/snapshot files. Це збільшує шум і ризик редагування не того source of truth.
 **Фікс:** повторно перевірити dependency graph, прибрати mammoth якщо не потрібен, прибрати tracked source backups/snapshots після перевірки. User prompt backups не видаляти без погодження.
+
+### Додаткові findings після наскрізної перевірки (checkpoints 89–96)
+
+#### R136. Пошук у preview може показати результати попереднього файла (P2)
+**Підтверджено.** FilePreviewPane перевикористовується без key при зміні attachment; асинхронний searchDocuments не перевіряє identity/token запиту. Пізня відповідь старого файла може перезаписати стан нового preview і залишити його заблокованим у searching.
+**Фікс:** скидання стану на attachment identity, request generation token, cancellation, окремі стани для кожного preview.
+Докази: [App.tsx](../src/App.tsx), [FilePreviewPane.tsx](../src/components/FilePreviewPane.tsx).
+
+#### R137. Відновлення чату може перезаписати нове повідомлення старим snapshot (P2)
+**Підтверджено на рівні коду; потрібен delayed-IPC regression test.** restoreChat публікує chatId до завершення всіх асинхронних читань; composer доступний до встановлення повного snapshot. Пізній setMessages(restoredMessages)/setAttachments може перетерти UI-стан нового turn.
+**Фікс:** chatReady gate до завершення restore або merge/reload після snapshot; тест з контрольованими затримками IPC.
+Докази: [App.tsx](../src/App.tsx).
+
+#### R138. Надсилання одразу після New Chat може записати turn у попередній чат (P2)
+**Підтверджено на рівні коду; потрібен delayed-IPC regression test.** New Chat запускає create_chat асинхронно, але composer не блокується і chatId залишається попереднім до завершення запиту.
+**Фікс:** синхронний transition lock, негайний chatReady=false, ігнорування застарілого create result.
+Докази: [App.tsx](../src/App.tsx).
+
+#### R139. Document-search IPC не валідує embedding dimensions/finite values (P3)
+Rust search command копіює довільний Vec<f32> у Vec<u8>, не перевіряючи 768 вимірів і finite values. Frontend caller перевіряє ці інваріанти, але IPC межа — ні.
+**Фікс:** вимагати рівно 768 finite float values до алокації byte buffer; tests 0/767/768/769/NaN/Infinity.
+Доказ: [processing.rs](../src-tauri/src/storage/processing.rs).
+
+#### R140. Generic coverage setter обходить canonical verifier (P2)
+set_document_coverage_unit_status дозволяє processed → verified, якщо evidence_id існує. Він не запускає canonical source verifier і не вимагає його attestation. Completion gate довіряє status=verified. Setter зареєстрований як Tauri command і дозволений у HostBridge.
+**Фікс:** тільки verifier transaction може встановлювати verified; прибрати цю можливість із generic setter або вимагати verifier-generated token.
+Доказ: [tasks.rs](../src-tauri/src/storage/tasks.rs), [lib.rs](../src-tauri/src/lib.rs), [host-bridge.ts](../agent-runtime/src/host-bridge.ts).
+
+#### R141. Coverage inventory дозволяє документ поза task source scope (P2)
+upsert_document_coverage_units_record перевіряє окремо існування task і document, але не належність document до attachment/message цього task. Host dispatcher фіксує taskId, але передає documentId від worker без перевірки task_document_ids.
+**Фікс:** у Rust транзакції вимагати document membership через task_document_ids для кожної task/document mutation; додати cross-task fixtures.
+Доказ: [tasks.rs](../src-tauri/src/storage/tasks.rs).
+
+#### R142. Document-summary IPC не має chat/document ownership scope (P2)
+Summary chunk/parts/final-summary read/write commands приймають лише document UUID. Вони не вимагають chat/reference/version scope або job token. Знаючи UUID іншого документа, caller може прочитати його source chunks/summary або змінити/видалити summary state. Окрема race між summary jobs уже врахована R66 — не дублювати її тут.
+**Фікс:** scope кожної операції через chat/reference/version + source hash; для write/finalize/clear вимагати lease token і перевіряти його транзакційно.
+Доказ: [processing.rs](../src-tauri/src/storage/processing.rs).
+
+#### Migration test coverage (C27, уточнення)
+Поточні schema tests покривають 5→6, 6→7 та 7→8 в ізольованих synthetic schemas; немає fixture upgrade tests для 0→5 або end-to-end Storage::initialize для історичних DB. Це coverage gap, а не доведений migration data-loss defect. Додати representative fixtures для всіх supported schema versions і перевірити foreign keys, triggers, FTS5/sqlite-vec та blob journal.
+
 
 ## 4. Оцінка бібліотек і готових рішень
 
