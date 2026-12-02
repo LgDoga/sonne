@@ -437,3 +437,8 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 51 — unbounded user turn insertion
 - New R105 (confirmed P2 input/resource validation gap): `records.rs::start_turn` inserts `user_content` and `prompt_content` directly without applying the `MAX_MESSAGE_BYTES` validation used by the separate `save_message` path. App calls `start_turn` before `buildBoundedContextPrompt`/`selectHistory`; `ChatInput` has no `maxLength` and the router classifies the entire prompt first. A huge pasted prompt can therefore be scanned by routing, serialized over Tauri and stored twice in SQLite before the later model-context budget trims it. Enforce the same byte limit at the Rust command boundary before starting the transaction, add a reasonable frontend preflight, and keep the model-context budget separate from the storage-message cap.
+
+
+## Checkpoint 52 — command failure feedback
+- Refine R47 (confirmed P2): `handleSend` only has `try/finally`, no `catch`; `handleSendInternal` calls `start_turn` before entering its main processing `try` block (including the model-unavailable branch). A rejected Tauri `start_turn` therefore escapes as an unhandled promise rejection and is not surfaced in the chat/input error state. Add one top-level send error boundary that reports the failure without creating a phantom message.
+- New R106 (confirmed P3 user feedback gap): `restoreChat` and `handleNewChat` catch storage/create errors only with `console.error`; they do not expose an actionable error in the UI. If SQLite/chat creation fails, the user can see an empty/stale chat with no explanation. Use the existing error surface and provide a retry path; keep diagnostic detail in logs.
