@@ -537,3 +537,7 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 72 — evidence hash is not structurally unambiguous
 - New R121 (confirmed P2 evidence-integrity defect): `save_document_evidence_record` computes `content_sha256` by concatenating optional `content_text`, serialized `structured_content_json`, and `asset_blob_sha256` directly into SHA-256 with no field tags, separators or length prefixes. The unique evidence lookup then uses that hash. Distinct tuples can therefore produce the same preimage without breaking SHA-256 (e.g. text `"a"` + structured JSON `"bc"` versus text `"ab"` + JSON `"c"`). A same-locator evidence save can incorrectly reuse/overwrite an existing row, and coverage verification repeats the same ambiguous concatenation so it will accept it. Hash a versioned, length-prefixed canonical structure with explicit presence markers and field names; migrate/recompute existing evidence hashes.
+
+
+## Checkpoint 73 — evidence-hash collision example corrected
+- Clarify R121's constructive example using valid JSON values: `(content_text="a", structured_json=10)` and `(content_text="a1", structured_json=0)` both hash the concatenated bytes `a10`. This is a real ambiguity even though `structured_json` is valid serialized JSON; no SHA-256 collision is required.
