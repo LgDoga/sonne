@@ -47,3 +47,22 @@ These IDs are retained as leads, not treated as final truth until each is traced
 6. Review benchmark scripts/data, vendored resources, backup/snapshot files and production inclusion.
 7. Cross-trace critical scenarios and run/inspect available tests and CI evidence where possible; separate source-confirmed issues from runtime-only hypotheses.
 8. Update the main audit with verified/superseded/new findings and exact evidence. No implementation changes until audit verification is complete.
+
+
+## Checkpoint 3 — Rust/storage + packaging/CI follow-up
+- Inspected function/command inventories in `commands.rs`, `attachments.rs`, `preview.rs`, `reconciliation.rs`, `records.rs`, `tasks.rs`; targeted source sections in `agent_runtime.rs`, `storage/mod.rs`, `schema.rs`, `archive.rs`, `tasks.rs`.
+- Confirmed R1's exact cause: the four Agent Runtime Tauri commands (`health`, `probe_tool_calling`, `start_task_planning`, `execute_task`) use plain synchronous `#[tauri::command]`; unlike the many storage commands marked `#[tauri::command(async)]`, they call `recv_timeout` synchronously. This is consistent with Tauri's documented command scheduling: plain sync commands run on the main thread; `#[tauri::command(async)]` runs a sync body on the async runtime. R1 remains a confirmed issue, not a false positive. Official reference checked: https://v2.tauri.app/develop/calling-rust/ and https://docs.rs/tauri/latest/tauri/attr.command.html.
+- Confirmed ST5 at source level: preview-loading effect dependency list omits `attachmentVersionId` and `versionNumber`, despite using both in the captured input.
+- Confirmed C1/C2/C3 leads in current manifests/workflows: root `npm run check` does not call `npm run check --prefix agent-runtime`; Agent Runtime CI grants `contents: write` and can commit/push rustfmt changes; its branch filters omit the audit branch; dev command builds nested runtime without first installing its nested dependencies; root README does not give the nested install as mandatory first step. Need inspect GitHub workflow history/runs and exact setup UX before final priority.
+- New documentation drift: `agent-runtime/README.md` calls Agent Runtime an unintegrated spike and says it is not wired to React/Tauri, while current `src-tauri/src/lib.rs` registers its health/probe/planning/execution commands and startup spawns the service. Confirmed stale docs.
+- `index.html` still has Vite template title/favicon and `lang="en"`; low-priority product/accessibility cleanup candidate.
+- Reconciliation remains not called by startup based on the inspected initialization path; confirm full call graph before final classification.
+- Archive schema confirms `nested_depth BETWEEN 0 AND 2` while runtime constant permits 32. Need determine whether the depth field is written for all recursive descendants and whether existing migration alters this constraint; do not call it a confirmed runtime failure until tested.
+- The old context/audit artifacts are historical source snapshots (not automatically a canonical findings register). They must be mined for prior changes and known findings, then compared to current source; do not blindly treat every old code excerpt as a current defect.
+
+## Checkpoint 4 — still pending
+- Finish every Rust file: full `schema.rs` migrations and table/index constraints; full `import.rs`, `blobs.rs`, `processing.rs`, `tasks.rs`; commands and tests; inspect path authorization and every IPC surface.
+- Finish every frontend file and the complete 112 KB `App.tsx`, 78 KB `fileReader.ts`, 28 KB `modelRouting.ts`, 26 KB `documentSummaries.ts`; inspect all component effects, cleanup, stale async results, message persistence, attachment lifecycle, queue semantics and all invoke names.
+- Finish every Agent Runtime source/test file and its workflow persistence/recovery state machine.
+- Review all remaining 403 tree entries, including scripts, docs/specs, benchmark corpus, vendored binaries/licenses, prompt files, backups and snapshots; distinguish runtime assets from development-only data.
+- Validate every prior finding and new candidate against source, schema, tests, docs and (where required) live macOS/Ollama behavior.
