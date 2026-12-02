@@ -578,3 +578,7 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 82 — translation intent loses to image-keyword detection
 - New R130 (confirmed P2 routing bug): `detectIntent` checks `imageRequests` and returns `"image"` before calling `isTranslationRequest`. A normal translation request containing a quoted phrase such as `Translate "create image" into Ukrainian` or `Переклади фразу "generate image"` is therefore routed to image mode instead of translation/chat. The nearby comment says translation takes priority over formatting/code/complexity, but the implementation omits the image check from that priority. Detect translation intent before image-generation keywords, while preserving explicit image-generation requests that are not translations; add quoted-term regression tests.
+
+
+## Checkpoint 83 — generic “draw” keyword misroutes non-image requests
+- New R131 (confirmed P2 routing false positive): `imageRequests` includes the standalone English token `"draw"`, matched by `containsTerm`. Ordinary requests such as “draw a conclusion from this table”, “draw a comparison”, or “draw up an architecture plan” are classified as image generation even though they ask for analysis/writing/engineering. Remove the unqualified token and require an image/artwork noun or explicit visual-generation phrase (e.g. “draw a diagram/image”). Add negative routing tests for common idioms.
