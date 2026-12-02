@@ -5,6 +5,8 @@
 Базовий commit: 01d021853d4abe33aa50e124f869463e8879a43f  
 Статус: source-level audit; source code fixes не застосовувалися.
 
+**Повний зведений індекс усіх findings і їхніх статусів:** [AUDIT_FINDINGS_INDEX_2026-12-02.md](./AUDIT_FINDINGS_INDEX_2026-12-02.md). Детальні докази/корекції поетапно записані в [AUDIT_CHECKPOINTS_2026-12-02.md](./AUDIT_CHECKPOINTS_2026-12-02.md).
+
 ## 1. Межі аудиту
 
 Переглянуто основні наскрізні шляхи поточної гілки: React/TypeScript, Tauri v2/Rust, SQLite та migrations, blob/storage, import, archive extraction, OfficeParser/PDF/OCR, embeddings/search, Agent Runtime/Mastra, Ollama, IPC, CI, build scripts, документацію й тести.
