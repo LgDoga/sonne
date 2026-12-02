@@ -454,3 +454,7 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 55 — third full-manifest polling loop in App
 - Extend R61: App's `progressPoll` independently calls `get_task_execution_manifest` every 1.2 seconds while Agent Runtime is active, then reads only `task.status`, progress counters and step states. Combined with the two Node-side 1-second cancellation pollers and per-step manifest reads, the same large manifest can be serialized/transferred several times per second. Replace all progress/cancellation polling with a small task-status/progress RPC and return only changed step summaries; keep the full manifest for initial planning/worker setup.
+
+
+## Checkpoint 56 — Vision worker output is not merged into same-turn prompt
+- Confirm D4 at the call-chain level: App builds `visionContextText` from its direct Vision loop before creating/running the Agent Runtime task. Agent Runtime may then successfully describe images that the direct loop failed to describe and persist those descriptions as `vision_description` evidence. After `agent_runtime_execute_task`, App only extracts `document`/`data` worker `batches` into `agentAnalyses`; it does not re-read `list_attachment_document_assets`/task manifest Vision evidence or append the new Vision descriptions. Thus Agent Runtime Vision fallback results are unavailable to the final model prompt in the same turn. Re-read the authoritative image evidence after task execution and rebuild the Vision context before final prompt packing.
