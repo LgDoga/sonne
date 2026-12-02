@@ -541,3 +541,7 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 73 — evidence-hash collision example corrected
 - Clarify R121's constructive example using valid JSON values: `(content_text="a", structured_json=10)` and `(content_text="a1", structured_json=0)` both hash the concatenated bytes `a10`. This is a real ambiguity even though `structured_json` is valid serialized JSON; no SHA-256 collision is required.
+
+
+## Checkpoint 74 — empty evidence can pass coverage verification
+- New R122 (confirmed P1/P2 coverage-integrity defect): `save_document_evidence_record` rejects evidence only when all three fields are `None`; `Some("")`, whitespace-only text, and structured JSON values such as `null`, `{}` or `[]` are accepted. `verify_task_document_coverage_record` considers evidence empty only when both `content_text` and `structured_json` are `None`; it does not trim/check text or validate structured payloads by `evidence_kind`. A worker can therefore mark a required unit processed with empty/meaningless evidence and the final coverage gate can still count it verified (especially when an asset hash is present without a Vision description). Add kind-specific non-empty schemas and repeat the same validation in the verifier; an asset reference alone must not satisfy a `vision_description` unit.
