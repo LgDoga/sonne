@@ -519,3 +519,7 @@ These IDs are retained as leads, not treated as final truth until each is traced
 
 ## Checkpoint 68 — correction: FilePreviewPane version dependencies are not a confirmed bug
 - Reclassify ST5 as a false positive under the current storage model. `attachment_references.attachment_version_id` is immutable after insertion: the code paths insert new references for new versions and only update `purpose`/`message_id` during promotion/rewind; no current Rust command updates a reference's version in place. `FilePreviewPane` depends on the reference ID, which changes when a new version reference is created. Therefore omitting `attachmentVersionId`/`versionNumber` from the effect dependency array cannot currently leave the same reference ID pointing at a different version. Keep effect cleanup/abortability (R44/R89) as a real issue, but remove ST5 from the confirmed defect list unless a future API introduces in-place version mutation.
+
+
+## Checkpoint 69 — recoverable-task query hard cap
+- New R117 (confirmed P2 recovery completeness gap): `list_recoverable_agent_tasks` returns at most 25 tasks (`LIMIT 25`) and App calls it once during startup with no cursor/offset or subsequent drain loop. If more than 25 tasks are queued/planning/running/verifying, the remaining tasks are never resumed or surfaced as deferred; they can remain stranded indefinitely. Replace the silent cap with pagination or a bounded recovery scheduler that records/announces deferred task count and resumes in controlled batches.
