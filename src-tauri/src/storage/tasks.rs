@@ -367,6 +367,67 @@ fn task_document_ids(
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Read task documents: {e}"))
 }
+fn ensure_task_is_mutable(connection: &rusqlite::Connection, task_id: &str) -> Result<(), String> {
+    let status: Option<String> = connection
+        .query_row(
+            "SELECT status FROM agent_tasks WHERE id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Cannot read task before coverage mutation: {error}"))?;
+    let status = status.ok_or_else(|| "Agent task not found".to_string())?;
+    if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
+        return Err(format!(
+            "Cannot modify document coverage for terminal task status: {status}"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_task_document_linked(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    document_id: &str,
+) -> Result<(), String> {
+    ensure_task_is_mutable(connection, task_id)?;
+    let document_ids = task_document_ids(connection, task_id)?;
+    if document_ids.iter().any(|id| id == document_id) {
+        Ok(())
+    } else {
+        Err("Extracted document is not linked to this task message".into())
+    }
+}
+
+fn validate_task_coverage_document_membership(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+) -> Result<(), String> {
+    let linked_documents = task_document_ids(connection, task_id)?;
+    let required_documents = {
+        let mut statement = connection
+            .prepare(
+                "SELECT DISTINCT document_id FROM document_coverage_units
+                 WHERE task_id = ?1 AND required = 1 ORDER BY document_id",
+            )
+            .map_err(|error| format!("Prepare task coverage document validation: {error}"))?;
+        let rows = statement
+            .query_map([task_id], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Query task coverage documents: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Read task coverage documents: {error}"))?
+    };
+    if let Some(document_id) = required_documents
+        .iter()
+        .find(|document_id| !linked_documents.contains(*document_id))
+    {
+        return Err(format!(
+            "Required coverage document {document_id} is not linked to this task message"
+        ));
+    }
+    Ok(())
+}
+
 fn persist_task_coverage_evidence(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -800,6 +861,8 @@ impl Storage {
             .connection
             .transaction()
             .map_err(|error| format!("Begin coverage verification: {error}"))?;
+        ensure_task_is_mutable(&tx, task_id)?;
+        validate_task_coverage_document_membership(&tx, task_id)?;
         let units = {
             let mut statement = tx
                 .prepare(
@@ -809,7 +872,7 @@ impl Storage {
                  FROM document_coverage_units c
                  JOIN extracted_documents d ON d.id = c.document_id
                  LEFT JOIN document_evidence e ON e.id = c.evidence_id
-                 WHERE c.task_id = ?1 AND c.required = 1 AND c.status = 'processed'
+                 WHERE c.task_id = ?1 AND c.required = 1 AND c.status IN ('processed', 'verified')
                  ORDER BY c.document_id, c.unit_key",
                 )
                 .map_err(|error| format!("Prepare coverage verification: {error}"))?;
@@ -950,7 +1013,7 @@ impl Storage {
                 "UPDATE document_coverage_units
                  SET status = ?4, error_code = ?5, error_message = ?6,
                      completed_at = ?7, updated_at = ?7
-                 WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3 AND status = 'processed'",
+                 WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3 AND status IN ('processed', 'verified')",
                 params![task_id, document_id, unit_key, status, error_code, error_message, timestamp],
             ).map_err(|error| format!("Persist coverage verification: {error}"))?;
             append_event(
@@ -970,15 +1033,16 @@ impl Storage {
     }
 
     fn inventory_task_document_coverage_record(&mut self, task_id: &str) -> Result<Value, String> {
-        let ids = task_document_ids(&self.connection, task_id)?;
-        if ids.is_empty() {
-            return Err("No completed extracted documents linked to this task message".into());
-        }
         let timestamp = now_timestamp()?;
         let tx = self
             .connection
             .transaction()
             .map_err(|e| format!("Begin inventory: {e}"))?;
+        ensure_task_is_mutable(&tx, task_id)?;
+        let ids = task_document_ids(&tx, task_id)?;
+        if ids.is_empty() {
+            return Err("No completed extracted documents linked to this task message".into());
+        }
         let mut count = 0_i64;
         for doc in &ids {
             let source_hash:String=tx.query_row("SELECT blob_sha256 FROM extracted_documents WHERE id=?1 AND status='completed'",
@@ -1312,6 +1376,30 @@ impl Storage {
             return Err("Task error details exceed the allowed size".into());
         }
 
+        if next_status == "completed" {
+            let should_revalidate_coverage = self
+                .connection
+                .query_row(
+                    "SELECT status, task_type FROM agent_tasks WHERE id = ?1",
+                    [task_id],
+                    |row| {
+                        let current: String = row.get(0)?;
+                        let task_type: String = row.get(1)?;
+                        Ok(task_transition_allowed(&current, next_status)
+                            && matches!(
+                                task_type.as_str(),
+                                "document-analysis" | "file-analysis" | "document-indexing"
+                            ))
+                    },
+                )
+                .optional()
+                .map_err(|error| format!("Cannot preflight task completion: {error}"))?
+                .unwrap_or(false);
+            if should_revalidate_coverage {
+                self.verify_task_document_coverage_record(task_id)?;
+            }
+        }
+
         let timestamp = now_timestamp()?;
         let tx = self
             .connection
@@ -1339,6 +1427,7 @@ impl Storage {
                 "document-analysis" | "file-analysis" | "document-indexing"
             )
         {
+            validate_task_coverage_document_membership(&tx, task_id)?;
             let (expected, not_verified): (i64, i64) = tx
                 .query_row(
                     "SELECT
@@ -1878,23 +1967,7 @@ impl Storage {
             .transaction()
             .map_err(|error| format!("Cannot begin coverage inventory transaction: {error}"))?;
 
-        let task_exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id = ?1)",
-                [task_id],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("Cannot validate task for coverage: {error}"))?;
-        let document_exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM extracted_documents WHERE id = ?1)",
-                [document_id],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("Cannot validate document for coverage: {error}"))?;
-        if !task_exists || !document_exists {
-            return Err("Coverage inventory task or extracted document was not found".into());
-        }
+        ensure_task_document_linked(&tx, task_id, document_id)?;
 
         for unit in units {
             validate_token(&unit.unit_key, "coverage unit key", 256)?;
@@ -1910,6 +1983,26 @@ impl Storage {
                     source_locator_json, required, status, created_at, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'expected', ?8, ?8)
                  ON CONFLICT(task_id, document_id, unit_key) DO UPDATE SET
+                    status = CASE
+                        WHEN unit_kind IS NOT excluded.unit_kind
+                          OR source_locator_json IS NOT excluded.source_locator_json
+                        THEN 'expected' ELSE status END,
+                    evidence_id = CASE
+                        WHEN unit_kind IS NOT excluded.unit_kind
+                          OR source_locator_json IS NOT excluded.source_locator_json
+                        THEN NULL ELSE evidence_id END,
+                    error_code = CASE
+                        WHEN unit_kind IS NOT excluded.unit_kind
+                          OR source_locator_json IS NOT excluded.source_locator_json
+                        THEN NULL ELSE error_code END,
+                    error_message = CASE
+                        WHEN unit_kind IS NOT excluded.unit_kind
+                          OR source_locator_json IS NOT excluded.source_locator_json
+                        THEN NULL ELSE error_message END,
+                    completed_at = CASE
+                        WHEN unit_kind IS NOT excluded.unit_kind
+                          OR source_locator_json IS NOT excluded.source_locator_json
+                        THEN NULL ELSE completed_at END,
                     unit_kind = excluded.unit_kind,
                     source_locator_json = excluded.source_locator_json,
                     required = excluded.required,
@@ -1976,6 +2069,7 @@ impl Storage {
             .connection
             .transaction()
             .map_err(|error| format!("Cannot begin evidence transaction: {error}"))?;
+        ensure_task_document_linked(&tx, task_id, document_id)?;
         let (locator_json, source_blob_sha256): (String, String) = tx
             .query_row(
                 "SELECT c.source_locator_json, d.blob_sha256
@@ -2077,7 +2171,7 @@ impl Storage {
 
         tx.execute(
             "UPDATE document_coverage_units
-             SET status = CASE WHEN status = 'verified' THEN 'verified' ELSE 'processed' END,
+             SET status = 'processed',
                  evidence_id = ?4, error_code = NULL, error_message = NULL,
                  completed_at = ?5, updated_at = ?5
              WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3",
@@ -2112,9 +2206,14 @@ impl Storage {
         error_code: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<(), String> {
+        if next_status == "verified" {
+            return Err(
+                "Verified coverage status can only be assigned by canonical document coverage verification".into(),
+            );
+        }
         if !matches!(
             next_status,
-            "queued" | "processing" | "verified" | "failed" | "unsupported"
+            "queued" | "processing" | "failed" | "unsupported"
         ) {
             return Err("Invalid document coverage status".into());
         }
@@ -2129,16 +2228,17 @@ impl Storage {
             .connection
             .transaction()
             .map_err(|error| format!("Cannot begin coverage status transaction: {error}"))?;
-        let current: Option<(String, Option<String>)> = tx
+        ensure_task_document_linked(&tx, task_id, document_id)?;
+        let current: Option<String> = tx
             .query_row(
                 "SELECT status, evidence_id FROM document_coverage_units
              WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3",
                 params![task_id, document_id, unit_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()
             .map_err(|error| format!("Cannot read coverage unit status: {error}"))?;
-        let (current_status, evidence_id) =
+        let current_status =
             current.ok_or_else(|| "Document coverage unit not found".to_string())?;
 
         let allowed = match (current_status.as_str(), next_status) {
@@ -2146,7 +2246,7 @@ impl Storage {
             ("expected", "queued" | "processing" | "failed" | "unsupported") => true,
             ("queued", "processing" | "failed" | "unsupported") => true,
             ("processing", "queued" | "failed" | "unsupported") => true,
-            ("processed", "verified" | "failed") => true,
+            ("processed", "failed") => true,
             ("failed" | "unsupported", "queued") => true,
             _ => false,
         };
@@ -2155,15 +2255,11 @@ impl Storage {
                 "Invalid coverage transition: {current_status} -> {next_status}"
             ));
         }
-        if next_status == "verified" && evidence_id.is_none() {
-            return Err("A coverage unit must have saved evidence before verification".into());
-        }
-
         tx.execute(
             "UPDATE document_coverage_units
              SET status = ?4, error_code = ?5, error_message = ?6,
                  attempt_count = attempt_count + CASE WHEN ?4 = 'processing' AND status <> 'processing' THEN 1 ELSE 0 END,
-                 completed_at = CASE WHEN ?4 IN ('verified', 'failed', 'unsupported')
+                 completed_at = CASE WHEN ?4 IN ('failed', 'unsupported')
                                      THEN ?7 ELSE NULL END,
                  updated_at = ?7
              WHERE task_id = ?1 AND document_id = ?2 AND unit_key = ?3",
@@ -2894,6 +2990,83 @@ mod tests {
         (directory, storage)
     }
 
+    fn create_task_with_attached_document(
+        storage: &mut Storage,
+        document_id: &str,
+        blob_hash: &str,
+        extractor: &str,
+        extractor_version: &str,
+    ) -> AgentTaskRecord {
+        let message_id = format!("message-{document_id}");
+        let attachment_id = format!("attachment-{document_id}");
+        let version_id = format!("version-{document_id}");
+        let reference_id = format!("reference-{document_id}");
+        let relative_path = format!("{}/{}.blob", &blob_hash[..2], blob_hash);
+
+        storage.connection.execute(
+            "INSERT INTO blobs (sha256,relative_path,original_size,stored_size,created_at,last_accessed_at)
+             VALUES (?1,?2,32,32,1,1)",
+            rusqlite::params![blob_hash, relative_path],
+        ).unwrap();
+        storage
+            .connection
+            .execute(
+                "INSERT INTO messages (id,chat_id,role,content,created_at)
+             VALUES (?1,'chat-task-test','user','analyze attached source',2)",
+                [&message_id],
+            )
+            .unwrap();
+        storage
+            .connection
+            .execute(
+                "INSERT INTO attachments (id,created_at,updated_at) VALUES (?1,1,1)",
+                [&attachment_id],
+            )
+            .unwrap();
+        storage
+            .connection
+            .execute(
+                "INSERT INTO attachment_versions
+             (id,attachment_id,version_number,blob_sha256,file_name,extension,mime_type,created_at)
+             VALUES (?1,?2,1,?3,'source.bin','bin','application/octet-stream',1)",
+                rusqlite::params![version_id, attachment_id, blob_hash],
+            )
+            .unwrap();
+        storage
+            .connection
+            .execute(
+                "INSERT INTO attachment_references
+             (id,chat_id,attachment_version_id,message_id,purpose,position,created_at)
+             VALUES (?1,'chat-task-test',?2,?3,'message',0,2)",
+                rusqlite::params![reference_id, version_id, message_id],
+            )
+            .unwrap();
+        storage
+            .connection
+            .execute(
+                "INSERT INTO extracted_documents
+             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,'completed',3,3)",
+                rusqlite::params![document_id, blob_hash, extractor, extractor_version],
+            )
+            .unwrap();
+
+        let request = serde_json::json!({
+            "extractor": extractor,
+            "extractorVersion": extractor_version,
+            "sourceAttachmentIds": [reference_id]
+        });
+        storage
+            .create_agent_task_record(
+                "chat-task-test",
+                Some(&message_id),
+                "document-analysis",
+                &request,
+                None,
+            )
+            .unwrap()
+    }
+
     #[test]
     fn task_state_transitions_and_completion_require_verified_document_coverage() {
         let (_directory, mut storage) = test_storage();
@@ -3197,38 +3370,24 @@ mod tests {
     fn canonical_verification_rejects_evidence_that_no_longer_matches_source() {
         let (_directory, mut storage) = test_storage();
         let blob_hash = "d".repeat(64);
-        storage.connection.execute(
-            "INSERT INTO blobs (sha256,relative_path,original_size,stored_size,created_at,last_accessed_at)
-             VALUES (?1,'dd/verify.blob',32,32,1,1)", [&blob_hash]
-        ).unwrap();
-        storage
-            .connection
-            .execute(
-                "INSERT INTO extracted_documents
-             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
-             VALUES ('doc-verify-source',?1,'test','1','completed',1,1)",
-                [&blob_hash],
-            )
-            .unwrap();
+        let task = create_task_with_attached_document(
+            &mut storage,
+            "doc-verify-source",
+            &blob_hash,
+            "test",
+            "1",
+        );
         storage.connection.execute(
             "INSERT INTO document_chunks
              (id,document_id,ordinal,content,chunk_type,metadata_json)
-             VALUES ('chunk-verify-source','doc-verify-source',0,'Original source text','text','{}')", []
+             VALUES ('chunk-verify-source','doc-verify-source',0,'Original source text','text','{}')",
+            [],
         ).unwrap();
-        let task = storage
-            .create_agent_task_record(
-                "chat-task-test",
-                None,
-                "document-analysis",
-                &serde_json::json!({}),
-                None,
-            )
-            .unwrap();
         storage.upsert_document_coverage_units_record(
             &task.id,
             "doc-verify-source",
             &[CoverageUnitInput {
-                unit_key: "chunk-verify-source".into(),
+                unit_key: "chunk-chunk-verify-source".into(),
                 unit_kind: "text".into(),
                 source_locator: serde_json::json!({"source":"document_chunk","chunkId":"chunk-verify-source"}),
                 required: true,
@@ -3238,7 +3397,7 @@ mod tests {
             .save_document_evidence_record(
                 &task.id,
                 "doc-verify-source",
-                "chunk-verify-source",
+                "chunk-chunk-verify-source",
                 "document_chunk",
                 Some("Original source text"),
                 Some(&serde_json::json!({"chunkId":"chunk-verify-source"})),
@@ -3262,42 +3421,27 @@ mod tests {
     fn coverage_evidence_and_verification_are_reconciled_without_summaries() {
         let (_directory, mut storage) = test_storage();
         let blob_hash = "a".repeat(64);
-        storage
-            .connection
-            .execute(
-                "INSERT INTO blobs (
-                sha256, relative_path, original_size, stored_size, created_at, last_accessed_at
-             ) VALUES (?1, 'aa/test.blob', 10, 10, 1, 1)",
-                [&blob_hash],
-            )
-            .unwrap();
-        storage
-            .connection
-            .execute(
-                "INSERT INTO extracted_documents (
-                id, blob_sha256, extractor, extractor_version, status, created_at, updated_at
-             ) VALUES ('doc-coverage-test', ?1, 'test', '1', 'completed', 1, 1)",
-                [&blob_hash],
-            )
-            .unwrap();
-
-        let task = storage
-            .create_agent_task_record(
-                "chat-task-test",
-                None,
-                "document-analysis",
-                &serde_json::json!({}),
-                None,
-            )
-            .unwrap();
+        let task = create_task_with_attached_document(
+            &mut storage,
+            "doc-coverage-test",
+            &blob_hash,
+            "test",
+            "1",
+        );
+        storage.connection.execute(
+            "INSERT INTO document_chunks
+             (id,document_id,ordinal,content,chunk_type,metadata_json)
+             VALUES ('chunk-coverage-test','doc-coverage-test',0,'Original page content','text','{}')",
+            [],
+        ).unwrap();
         let summary = storage
             .upsert_document_coverage_units_record(
                 &task.id,
                 "doc-coverage-test",
                 &[CoverageUnitInput {
-                    unit_key: "page:1".into(),
-                    unit_kind: "page".into(),
-                    source_locator: serde_json::json!({"page": 1}),
+                    unit_key: "chunk-chunk-coverage-test".into(),
+                    unit_kind: "text".into(),
+                    source_locator: serde_json::json!({"source":"document_chunk","chunkId":"chunk-coverage-test"}),
                     required: true,
                 }],
             )
@@ -3308,25 +3452,32 @@ mod tests {
             .save_document_evidence_record(
                 &task.id,
                 "doc-coverage-test",
-                "page:1",
-                "page",
+                "chunk-chunk-coverage-test",
+                "document_chunk",
                 Some("Original page content"),
-                Some(&serde_json::json!({"paragraphs": 2})),
+                Some(&serde_json::json!({"chunkId":"chunk-coverage-test"})),
                 None,
             )
             .unwrap();
         assert!(!evidence_id.is_empty());
 
-        storage
-            .update_document_coverage_unit_record(
-                &task.id,
-                "doc-coverage-test",
-                "page:1",
-                "verified",
-                None,
-                None,
-            )
+        let direct_verification = storage.update_document_coverage_unit_record(
+            &task.id,
+            "doc-coverage-test",
+            "chunk-chunk-coverage-test",
+            "verified",
+            None,
+            None,
+        );
+        assert!(
+            direct_verification.is_err(),
+            "generic status updates must not bypass canonical verification"
+        );
+        let verification = storage
+            .verify_task_document_coverage_record(&task.id)
             .unwrap();
+        assert_eq!(verification["verifiedNow"], 1);
+        assert_eq!(verification["failedNow"], 0);
 
         let summary =
             Storage::read_document_coverage_summary(&storage.connection, &task.id).unwrap();
@@ -3349,37 +3500,421 @@ mod tests {
     }
 
     #[test]
-    fn evidence_cannot_be_saved_without_an_inventoried_source_unit() {
+    fn updating_evidence_invalidates_previous_coverage_verification() {
         let (_directory, mut storage) = test_storage();
-        let blob_hash = "b".repeat(64);
+        let blob_hash = "f".repeat(64);
+        let task = create_task_with_attached_document(
+            &mut storage,
+            "doc-evidence-reset",
+            &blob_hash,
+            "test",
+            "1",
+        );
         storage
             .connection
             .execute(
-                "INSERT INTO blobs (
-                sha256, relative_path, original_size, stored_size, created_at, last_accessed_at
-             ) VALUES (?1, 'bb/test.blob', 10, 10, 1, 1)",
-                [&blob_hash],
+                "INSERT INTO document_chunks
+             (id,document_id,ordinal,content,chunk_type,metadata_json)
+             VALUES ('chunk-evidence-reset','doc-evidence-reset',0,'Original content','text','{}')",
+                [],
             )
             .unwrap();
+        storage.upsert_document_coverage_units_record(
+            &task.id,
+            "doc-evidence-reset",
+            &[CoverageUnitInput {
+                unit_key: "chunk-chunk-evidence-reset".into(),
+                unit_kind: "text".into(),
+                source_locator: serde_json::json!({"source":"document_chunk","chunkId":"chunk-evidence-reset"}),
+                required: true,
+            }],
+        ).unwrap();
         storage
-            .connection
-            .execute(
-                "INSERT INTO extracted_documents (
-                id, blob_sha256, extractor, extractor_version, status, created_at, updated_at
-             ) VALUES ('doc-no-unit', ?1, 'test', '1', 'completed', 1, 1)",
-                [&blob_hash],
-            )
-            .unwrap();
-        let task = storage
-            .create_agent_task_record(
-                "chat-task-test",
-                None,
-                "document-analysis",
-                &serde_json::json!({}),
+            .save_document_evidence_record(
+                &task.id,
+                "doc-evidence-reset",
+                "chunk-chunk-evidence-reset",
+                "document_chunk",
+                Some("Original content"),
+                Some(&serde_json::json!({"chunkId":"chunk-evidence-reset"})),
                 None,
             )
             .unwrap();
 
+        let first_verification = storage
+            .verify_task_document_coverage_record(&task.id)
+            .unwrap();
+        assert_eq!(first_verification["verifiedNow"], 1);
+        assert_eq!(first_verification["summary"]["verified"], 1);
+
+        storage.upsert_document_coverage_units_record(
+            &task.id,
+            "doc-evidence-reset",
+            &[CoverageUnitInput {
+                unit_key: "chunk-chunk-evidence-reset".into(),
+                unit_kind: "text".into(),
+                source_locator: serde_json::json!({"source":"document_chunk","chunkId":"chunk-evidence-reset","revision":2}),
+                required: true,
+            }],
+        ).unwrap();
+        let after_definition_change =
+            Storage::read_document_coverage_summary(&storage.connection, &task.id).unwrap();
+        assert_eq!(after_definition_change.processed, 0);
+        assert_eq!(after_definition_change.verified, 0);
+        let stale_evidence: Option<String> = storage.connection.query_row(
+            "SELECT evidence_id FROM document_coverage_units WHERE task_id=?1 AND document_id='doc-evidence-reset' AND unit_key='chunk-chunk-evidence-reset'",
+            [&task.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(
+            stale_evidence.is_none(),
+            "changing the source definition must detach old evidence"
+        );
+
+        storage
+            .save_document_evidence_record(
+                &task.id,
+                "doc-evidence-reset",
+                "chunk-chunk-evidence-reset",
+                "document_chunk",
+                Some("Original content"),
+                Some(&serde_json::json!({"chunkId":"chunk-evidence-reset"})),
+                None,
+            )
+            .unwrap();
+        let reverified = storage
+            .verify_task_document_coverage_record(&task.id)
+            .unwrap();
+        assert_eq!(reverified["verifiedNow"], 1);
+
+        storage
+            .save_document_evidence_record(
+                &task.id,
+                "doc-evidence-reset",
+                "chunk-chunk-evidence-reset",
+                "document_chunk",
+                Some("Changed evidence content"),
+                Some(&serde_json::json!({"chunkId":"chunk-evidence-reset"})),
+                None,
+            )
+            .unwrap();
+        let after_update =
+            Storage::read_document_coverage_summary(&storage.connection, &task.id).unwrap();
+        assert_eq!(after_update.processed, 1);
+        assert_eq!(after_update.verified, 0);
+
+        let second_verification = storage
+            .verify_task_document_coverage_record(&task.id)
+            .unwrap();
+        assert_eq!(second_verification["verifiedNow"], 0);
+        assert_eq!(second_verification["failedNow"], 1);
+        assert_eq!(second_verification["summary"]["verified"], 0);
+        assert_eq!(second_verification["summary"]["failed"], 1);
+    }
+
+    #[test]
+    fn legacy_verified_coverage_is_revalidated_before_task_completion() {
+        let (_directory, mut storage) = test_storage();
+        let blob_hash = "e".repeat(64);
+        let task = create_task_with_attached_document(
+            &mut storage,
+            "doc-legacy-verified",
+            &blob_hash,
+            "test",
+            "1",
+        );
+        storage.connection.execute(
+            "INSERT INTO document_chunks
+             (id,document_id,ordinal,content,chunk_type,metadata_json)
+             VALUES ('chunk-legacy-verified','doc-legacy-verified',0,'Canonical source text','text','{}')",
+            [],
+        ).unwrap();
+
+        let unit_key = "chunk-chunk-legacy-verified";
+        storage
+            .upsert_document_coverage_units_record(
+                &task.id,
+                "doc-legacy-verified",
+                &[CoverageUnitInput {
+                    unit_key: unit_key.into(),
+                    unit_kind: "text".into(),
+                    source_locator: serde_json::json!({
+                        "source":"document_chunk",
+                        "chunkId":"chunk-legacy-verified"
+                    }),
+                    required: true,
+                }],
+            )
+            .unwrap();
+        storage
+            .save_document_evidence_record(
+                &task.id,
+                "doc-legacy-verified",
+                unit_key,
+                "document_chunk",
+                Some("Stale evidence text"),
+                Some(&serde_json::json!({"chunkId":"chunk-legacy-verified"})),
+                None,
+            )
+            .unwrap();
+
+        // Simulate a persisted row written by the old generic setter.
+        storage
+            .connection
+            .execute(
+                "UPDATE document_coverage_units
+             SET status='verified', completed_at=5
+             WHERE task_id=?1 AND document_id='doc-legacy-verified' AND unit_key=?2",
+                rusqlite::params![task.id, unit_key],
+            )
+            .unwrap();
+
+        storage
+            .set_agent_task_status_record(&task.id, "running", None, None)
+            .unwrap();
+        storage
+            .set_agent_task_status_record(&task.id, "verifying", None, None)
+            .unwrap();
+        let completion = storage.set_agent_task_status_record(&task.id, "completed", None, None);
+        assert!(
+            completion.unwrap_err().contains("not verified"),
+            "stale legacy verification must not permit task completion"
+        );
+
+        let summary =
+            Storage::read_document_coverage_summary(&storage.connection, &task.id).unwrap();
+        assert_eq!(summary.verified, 0);
+        assert_eq!(summary.failed, 1);
+        let status: String = storage
+            .connection
+            .query_row(
+                "SELECT status FROM document_coverage_units
+             WHERE task_id=?1 AND document_id='doc-legacy-verified' AND unit_key=?2",
+                rusqlite::params![task.id, unit_key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn completed_tasks_reject_coverage_mutations() {
+        let (_directory, mut storage) = test_storage();
+        let blob_hash = "c".repeat(64);
+        let task = create_task_with_attached_document(
+            &mut storage,
+            "doc-terminal-coverage",
+            &blob_hash,
+            "test",
+            "1",
+        );
+        storage.connection.execute(
+            "INSERT INTO document_chunks
+             (id,document_id,ordinal,content,chunk_type,metadata_json)
+             VALUES ('chunk-terminal-coverage','doc-terminal-coverage',0,'Terminal source text','text','{}')",
+            [],
+        ).unwrap();
+
+        let inventory = storage
+            .inventory_task_document_coverage_record(&task.id)
+            .unwrap();
+        assert_eq!(inventory["processed"], 1);
+        let verification = storage
+            .verify_task_document_coverage_record(&task.id)
+            .unwrap();
+        assert_eq!(verification["verifiedNow"], 1);
+
+        storage
+            .set_agent_task_status_record(&task.id, "running", None, None)
+            .unwrap();
+        storage
+            .set_agent_task_status_record(&task.id, "verifying", None, None)
+            .unwrap();
+        let completed = storage
+            .set_agent_task_status_record(&task.id, "completed", None, None)
+            .unwrap();
+        assert_eq!(completed.status, "completed");
+
+        let unit_key = "chunk-chunk-terminal-coverage";
+        let mutation_input = CoverageUnitInput {
+            unit_key: unit_key.into(),
+            unit_kind: "text".into(),
+            source_locator: serde_json::json!({
+                "source":"document_chunk",
+                "chunkId":"chunk-terminal-coverage"
+            }),
+            required: true,
+        };
+        let upsert = storage.upsert_document_coverage_units_record(
+            &task.id,
+            "doc-terminal-coverage",
+            &[mutation_input],
+        );
+        assert!(upsert.unwrap_err().contains("terminal task"));
+
+        let evidence = storage.save_document_evidence_record(
+            &task.id,
+            "doc-terminal-coverage",
+            unit_key,
+            "document_chunk",
+            Some("Changed after completion"),
+            Some(&serde_json::json!({"chunkId":"chunk-terminal-coverage"})),
+            None,
+        );
+        assert!(evidence.unwrap_err().contains("terminal task"));
+
+        let status = storage.update_document_coverage_unit_record(
+            &task.id,
+            "doc-terminal-coverage",
+            unit_key,
+            "failed",
+            Some("late_update"),
+            Some("late update after completion"),
+        );
+        assert!(status.unwrap_err().contains("terminal task"));
+
+        let late_inventory = storage.inventory_task_document_coverage_record(&task.id);
+        assert!(late_inventory.unwrap_err().contains("terminal task"));
+        let late_verification = storage.verify_task_document_coverage_record(&task.id);
+        assert!(late_verification.unwrap_err().contains("terminal task"));
+
+        let summary =
+            Storage::read_document_coverage_summary(&storage.connection, &task.id).unwrap();
+        assert_eq!(summary.verified, 1);
+        assert_eq!(summary.failed, 0);
+    }
+
+    #[test]
+    fn coverage_rejects_documents_not_attached_to_the_task_and_rolls_back_batches() {
+        let (_directory, mut storage) = test_storage();
+        let linked_hash = "a".repeat(64);
+        let task = create_task_with_attached_document(
+            &mut storage,
+            "doc-linked-only",
+            &linked_hash,
+            "test",
+            "1",
+        );
+        let foreign_hash = "b".repeat(64);
+        storage.connection.execute(
+            "INSERT INTO blobs (sha256,relative_path,original_size,stored_size,created_at,last_accessed_at)
+             VALUES (?1,'bb/foreign.blob',32,32,1,1)",
+            [&foreign_hash],
+        ).unwrap();
+        storage
+            .connection
+            .execute(
+                "INSERT INTO extracted_documents
+             (id,blob_sha256,extractor,extractor_version,status,created_at,updated_at)
+             VALUES ('doc-not-attached',?1,'test','1','completed',4,4)",
+                [&foreign_hash],
+            )
+            .unwrap();
+
+        let foreign_unit = CoverageUnitInput {
+            unit_key: "chunk-foreign".into(),
+            unit_kind: "text".into(),
+            source_locator: serde_json::json!({"source":"document_chunk","chunkId":"foreign"}),
+            required: true,
+        };
+        let foreign_upsert = storage.upsert_document_coverage_units_record(
+            &task.id,
+            "doc-not-attached",
+            &[foreign_unit],
+        );
+        assert!(foreign_upsert.unwrap_err().contains("not linked"));
+
+        let foreign_evidence = storage.save_document_evidence_record(
+            &task.id,
+            "doc-not-attached",
+            "chunk-foreign",
+            "document_chunk",
+            Some("foreign content"),
+            Some(&serde_json::json!({"chunkId":"foreign"})),
+            None,
+        );
+        assert!(foreign_evidence.unwrap_err().contains("not linked"));
+
+        let foreign_status = storage.update_document_coverage_unit_record(
+            &task.id,
+            "doc-not-attached",
+            "chunk-foreign",
+            "failed",
+            Some("test_failure"),
+            Some("foreign document"),
+        );
+        assert!(foreign_status.unwrap_err().contains("not linked"));
+
+        let partial_batch = storage.upsert_document_coverage_units_record(
+            &task.id,
+            "doc-linked-only",
+            &[
+                CoverageUnitInput {
+                    unit_key: "chunk-first-valid".into(),
+                    unit_kind: "text".into(),
+                    source_locator: serde_json::json!({"source":"document_chunk","chunkId":"first"}),
+                    required: true,
+                },
+                CoverageUnitInput {
+                    unit_key: "x".repeat(257),
+                    unit_kind: "text".into(),
+                    source_locator: serde_json::json!({"source":"document_chunk","chunkId":"second"}),
+                    required: true,
+                },
+            ],
+        );
+        assert!(partial_batch.is_err());
+        let coverage_count: i64 = storage
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM document_coverage_units WHERE task_id=?1",
+                [&task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let evidence_count: i64 = storage
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM document_evidence WHERE task_id=?1",
+                [&task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            coverage_count, 0,
+            "failed batch must roll back earlier inserts"
+        );
+        assert_eq!(evidence_count, 0, "foreign evidence must not be persisted");
+
+        storage.connection.execute(
+            "INSERT INTO document_coverage_units
+             (id,task_id,document_id,unit_key,unit_kind,source_locator_json,required,status,created_at,updated_at)
+             VALUES ('legacy-foreign-unit',?1,'doc-not-attached','chunk-legacy-foreign','text','{}',1,'verified',5,5)",
+            [&task.id],
+        ).unwrap();
+        let verification = storage.verify_task_document_coverage_record(&task.id);
+        assert!(verification.unwrap_err().contains("not linked"));
+        storage
+            .set_agent_task_status_record(&task.id, "running", None, None)
+            .unwrap();
+        storage
+            .set_agent_task_status_record(&task.id, "verifying", None, None)
+            .unwrap();
+        let completion = storage.set_agent_task_status_record(&task.id, "completed", None, None);
+        assert!(completion.unwrap_err().contains("not linked"));
+    }
+
+    #[test]
+    fn evidence_cannot_be_saved_without_an_inventoried_source_unit() {
+        let (_directory, mut storage) = test_storage();
+        let blob_hash = "b".repeat(64);
+        let task = create_task_with_attached_document(
+            &mut storage,
+            "doc-no-unit",
+            &blob_hash,
+            "test",
+            "1",
+        );
         let result = storage.save_document_evidence_record(
             &task.id,
             "doc-no-unit",
