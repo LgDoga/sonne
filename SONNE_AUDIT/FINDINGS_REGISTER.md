@@ -764,3 +764,37 @@ The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDI
 - **External evidence:** https://github.com/asg017/sqlite-vec/issues/324 ; https://github.com/asg017/sqlite-vec/pull/338
 - **Discovered during:** Stage 12 — Dependencies & Libraries.
 
+
+| F-032 | Vision worker serializes per-image 120-second requests and retries the entire stale batch | AI orchestration / Performance / Recovery | Agent Runtime Vision worker | P2 | CONFIRMED (source behavior; runtime impact not reproduced) | 15 — Supplemental Review | [15_SUPPLEMENTAL_REVIEW.md](15_SUPPLEMENTAL_REVIEW.md#3-new-confirmed-source-finding) |
+| F-033 | Concurrent archive-entry previews can associate stale content with the newly selected entry | UI async lifecycle / Data provenance | ArchiveBrowser | P2 | CONFIRMED (source-level race) | 15 — Supplemental Review | [15_SUPPLEMENTAL_REVIEW.md](15_SUPPLEMENTAL_REVIEW.md#6-additional-frontend-files-reviewed) |
+
+### F-032 — Vision worker serializes per-image 120-second requests and retries the entire stale batch
+
+- **Category:** AI orchestration / Performance / Recovery
+- **Component:** Agent Runtime Vision worker and task step retry loop
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED source behavior; exact user-observed 600-second failure not runtime-reproduced.
+- **Affected files:** `agent-runtime/src/workers/vision.ts:88–175`; `agent-runtime/src/runtime.ts:264–267, 348–359, 403–485`; `agent-runtime/test/vision-worker.test.ts`; `agent-runtime/test/task-execution.test.ts`.
+- **Technical evidence:** Vision makes one sequential Ollama request per image, each with a 120-second timeout. Task steps default to three attempts, and timeout/network failures are retryable. The document manifest is loaded before the worker step and reused during retries. Existing tests cover one successful image and generic retry behavior, but not a multi-image timeout on a later asset or retry from durable per-asset evidence.
+- **Mechanism:** Multiple sequential image timeouts accumulate. A later-asset failure retries the complete worker using the old in-memory manifest, so assets successfully persisted earlier in the attempt may be analyzed again. Progress is only emitted after a successful asset is persisted.
+- **Impact:** Long apparent stalls, duplicate local inference and delayed/failing completion for multi-image documents.
+- **Recommended fix direction:** Add bounded batch deadlines, per-asset durable status/reload, failed-asset-only retries, in-flight progress/heartbeat and explicit cancellation/timeout semantics.
+- **Acceptance criteria:** A retry resumes only unresolved assets; each asset has explicit status; total duration and current asset are observable; deterministic tests cover later-asset timeout, cancellation and persisted earlier evidence.
+- **Related findings:** F-009, F-016, F-019.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
+### F-033 — Concurrent archive-entry previews can associate stale content with the newly selected entry
+
+- **Category:** UI async lifecycle / Data provenance
+- **Component:** `src/components/ArchiveBrowser.tsx`
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED source-level race; runtime reproduction not performed.
+- **Affected files:** `src/components/ArchiveBrowser.tsx:153–225, 310–365, 400–412`.
+- **Technical evidence:** Multiple archive entries remain selectable while a preview request is in flight. Each asynchronous read writes to shared preview/loading state without a request token or AbortController. The add-to-context action combines the currently selected entry metadata with the shared preview content.
+- **Mechanism:** If entry A's request finishes after entry B is selected, A's content can be displayed/added to context with B's path and entry ID.
+- **Impact:** Incorrect archive evidence can enter chat context with false source attribution.
+- **Recommended fix direction:** Bind preview content to exact entry ID and commit state only for the active request; cancel or supersede stale requests.
+- **Acceptance criteria:** A deterministic delayed-A/fast-B test proves only B content is displayed and added to context; stale completions cannot clear active loading state.
+- **Related findings:** F-005, F-007, F-013, F-014.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
