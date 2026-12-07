@@ -378,6 +378,85 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Discovered during:** Stage 6 — AI and Ollama Integration.
 - **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
+
+| F-017 | Rust execution IPC timeout abandons the caller but does not cancel Node execution or preserve host task scope | Agent Runtime / IPC / Cancellation | Rust↔Node task execution | P1 | CONFIRMED | 07 — Agent Runtime | [07_AGENT_RUNTIME_AUDIT.md](07_AGENT_RUNTIME_AUDIT.md#5-confirmed-finding-f-017--execution-ipc-timeout-does-not-cancel-the-underlying-task) |
+| F-018 | Planning task without persisted plan may be omitted from startup recovery | Agent Runtime / Recovery | Planner lifecycle and task recovery | P2 | PROVISIONAL | 07 — Agent Runtime | [07_AGENT_RUNTIME_AUDIT.md](07_AGENT_RUNTIME_AUDIT.md#6-provisional-finding-f-018--planning-tasks-without-a-saved-plan-may-be-omitted-from-recovery) |
+| F-019 | Recovered completed worker outputs are replaced with a reuse marker instead of restored | Agent Runtime / Result integrity | Worker recovery and frontend response assembly | P1 | CONFIRMED | 07 — Agent Runtime | [07_AGENT_RUNTIME_AUDIT.md](07_AGENT_RUNTIME_AUDIT.md#7-confirmed-finding-f-019--recovered-completed-worker-outputs-are-not-returned-to-react) |
+
+### F-017 — Rust execution IPC timeout abandons the caller but does not cancel Node execution or preserve host task scope
+
+- **Category:** Agent Runtime / IPC / Cancellation
+- **Component:** Rust AgentRuntimeService, Node JSON-lines command queue, Host Bridge
+- **Severity:** P1 — High
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed architectural/runtime control-flow defect; timeout reproduction not executed
+- **Scope:** Task execution may outlive the fixed Rust IPC wait timeout.
+- **Affected files and lines:**
+  - `src-tauri/src/agent_runtime.rs:294–362`
+  - `src-tauri/src/agent_runtime.rs:401–424`
+  - `src-tauri/src/agent_runtime.rs:174–208`
+  - `agent-runtime/src/index.ts:45–119`
+  - `agent-runtime/src/runtime.ts:747–781`
+- **Technical evidence:** Rust `request` uses `recv_timeout`; on timeout it removes the pending response and returns an error. It sends no cancellation message and does not stop the child process. `execute_task` sets `active_task_id`, waits with a 120-second timeout and clears `active_task_id` when the call returns, including timeout. Node's command queue awaits the current task execution and exposes no runtime task-cancel command. The worker's cancellation poll checks only the persisted user cancellation flag. Rust Host Bridge dispatch rejects host requests when no active task scope exists or when the request task ID differs from the current scope.
+- **Trigger / reproduction conditions:** A task execution exceeds 120 seconds, for example due to many document chunks, images, archive entries or slow local inference.
+- **Mechanism:** Rust abandons its wait and clears the active task assignment while Node continues the awaited task. Later worker host RPCs are rejected because the assigned task scope has been removed or reassigned. The Node command queue remains occupied until the original operation exits.
+- **Root cause:** Caller-side IPC timeout is not connected to a coordinated cancellation/acknowledgement protocol; task scope lifetime is incorrectly coupled to the Rust wait lifetime rather than the actual Node operation lifetime.
+- **System impact:** The frontend receives a timeout while work may continue. The runtime can lose the ability to persist progress, step output or terminal status. The canonical task can remain running until recovery; subsequent task requests can be rejected or queued behind the still-running command.
+- **Potential consequences:** Stuck tasks, lost progress/result persistence, stale leases and blocked subsequent agent work. Actual occurrence under normal user workloads was not measured.
+- **Recommended fix direction (not implementation):** Add an explicit task execution cancellation/timeout protocol with acknowledgement and stable host scope until Node work exits. Coordinate timeout, user cancellation, lease release, child-process exit and durable terminal/recoverable state. Consider operation-specific or renewable deadlines for long local tasks.
+- **Dependencies / related findings:** F-016 global Ollama scheduling; Stage 8 task/history recovery; Stage 9 long-running performance; Stage 11 crash/timeout integration tests; Stage 13 end-to-end integration.
+- **Acceptance criteria:** A deliberately slow worker exceeds the current 120-second boundary; host and Node agree whether it remains active, was cancelled or completed; no writes occur under a cleared/reassigned scope; the task reaches a durable terminal or explicitly recoverable state; a subsequent task can start; tests cover timeout, cancellation acknowledgement, late response, child exit and bridge cleanup.
+- **Discovered during:** Stage 7 — Agent Runtime and Orchestration.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-018 — Planning task without persisted plan may be omitted from startup recovery
+
+- **Category:** Agent Runtime / Recovery
+- **Component:** Mastra planning workflow, Rust recoverable task query, React startup recovery
+- **Severity:** P2 — Medium
+- **Status:** PROVISIONAL
+- **Evidence level:** source-confirmed recovery gap; actual Mastra automatic recovery behavior not verified
+- **Affected files and lines:**
+  - `agent-runtime/src/workflows/task-planning.ts:128–150`
+  - `src-tauri/src/storage/tasks.rs:2377–2407`
+  - `src/App.tsx:700–742`
+  - `agent-runtime/src/mastra.ts:14–20`
+- **Technical evidence:** Planning records the Mastra run ID and changes canonical task status to `planning` before generating and persisting the plan. Rust's recoverable-task query filters to queued/planning/running/verifying but further requires `status = 'queued' OR plan_json IS NOT NULL`; therefore planning-without-plan is excluded. React's recovery loop restarts planning only for queued tasks without plans; if a planning task has no plan, it exits that recovery attempt. Mastra has automatic workflow recovery enabled, which may independently recover the planner run.
+- **Trigger / reproduction conditions:** Application/runtime stops after canonical status becomes planning but before the plan is persisted.
+- **Mechanism:** Canonical task recovery query excludes the row, and the frontend recovery loop does not restart planning for that state. Mastra's workflow recovery may cover the gap, but this was not demonstrated.
+- **Root cause:** Recovery responsibility is split between canonical task status/plan fields and Mastra workflow snapshots without a verified reconciliation rule for a planner run that has no persisted plan.
+- **System impact:** If Mastra does not recover the persisted run, the task may remain indefinitely in planning and never re-enter the normal app recovery path.
+- **Recommended fix direction (not implementation):** Reconcile canonical task state with Mastra run state at startup. Resume an active persisted planning run, restart planning if no recoverable run exists, or mark an explicit recoverable failure. Add crash-injection tests around each planning persistence boundary.
+- **Dependencies / related findings:** F-017 timeout lifecycle; Stage 8 task recovery; Stage 11 crash recovery tests; Stage 13 integration.
+- **Acceptance criteria:** Simulate termination before run creation, after run creation, after status transition, during model generation and immediately before/after plan persistence. Every task resumes exactly once or enters an explicit retryable/terminal state; none remain indefinitely planning without active workflow or persisted plan.
+- **Discovered during:** Stage 7 — Agent Runtime and Orchestration.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+- **Status rationale:** Provisional because Mastra automatic workflow recovery is configured; exact recovery semantics for this crash window were not executed or verified.
+
+### F-019 — Recovered completed worker outputs are replaced with a reuse marker instead of restored
+
+- **Category:** Agent Runtime / Result integrity
+- **Component:** Worker recovery and React final-answer assembly
+- **Severity:** P1 — High
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed cross-layer result-contract defect
+- **Affected files and lines:**
+  - `src-tauri/src/storage/tasks.rs:633–850`
+  - `agent-runtime/src/runtime.ts:349–380`
+  - `agent-runtime/src/runtime.ts:390–396`
+  - `src/App.tsx:2420–2448`
+- **Technical evidence:** Rust's execution manifest reads and returns persisted `output_json` for each task step. Runtime builds a map of prior steps. For a step already completed or skipped, it marks the dependency complete but appends an output object containing only `{ reused: true }`, discarding the output already returned in the manifest. React scans returned document/data worker outputs for `batches[].analysis` and throws if no non-empty analysis is found.
+- **Trigger / reproduction conditions:** Execution is interrupted after a document or data step has completed and persisted output, but before the entire task is completed; startup recovery then resumes the task.
+- **Mechanism:** The completed worker is skipped correctly for idempotency, but its persisted result is not included in the resumed execution response. Later verification can complete and the task can be marked completed, while React cannot reconstruct the original analysis batches.
+- **Root cause:** The recovery branch treats completed steps only as dependency markers and fails to restore the durable step output into the runtime result contract.
+- **System impact:** A recovered task can complete its evidence workflow but fail final-answer assembly because the frontend receives no analysis from completed document/data workers.
+- **Potential consequences:** User sees a failed/incomplete answer despite persisted successful analysis; re-running completed model work is not currently used as a fallback.
+- **Recommended fix direction (not implementation):** Return the canonical persisted step output when reusing completed steps. Keep SQLite as the source of truth and add a recovery integration test covering persisted document/data batches and final frontend assembly.
+- **Dependencies / related findings:** F-017 timeout path can create interrupted execution windows; Stage 8 task/chat history; Stage 13 cross-system integration.
+- **Acceptance criteria:** Persist completed document/data output, interrupt before task completion, resume, and assert the exact original batches are returned unchanged; React receives at least one valid analysis batch and final answer assembly succeeds; completed worker inference is not repeated.
+- **Discovered during:** Stage 7 — Agent Runtime and Orchestration.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
 ## Historical leads awaiting revalidation
 
 The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
