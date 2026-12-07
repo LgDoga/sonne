@@ -538,3 +538,13 @@ Batch-и можна об'єднувати лише якщо спільна state
 - Roadmap та Findings Register оновлені: fixed finding має commit SHA, test evidence і посилання на regression test.
 
 **Фінальний принцип:** спочатку відновлюємо передбачуваність системи (стани, cancellation, persistence, recovery), потім коректність даних (formats, assets, provenance, storage), потім продуктивність та нові можливості. Це зменшує ризик, що швидкий локальний фікс приховає глибшу втрату даних або створить нову проблему в іншому шарі.
+
+## 8. Source branch revalidation — 2026-12-07
+
+- GitHub remote branch checked: `fix/agent-coverage-integrity-20261202`.
+- Current remote HEAD: `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+- Pinned source SHA used by the audit: `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+- Result: exact SHA match. The remote source branch has no commit drift relative to the audited baseline; the 34 findings remain tied to the same source snapshot. No source-code rebase or finding-by-finding drift adjustment is currently indicated by GitHub branch history.
+- Audit branch at this verification: `audit/sonne-full-project-audit`; this roadmap and the reconciled register are documentation-only commits.
+- **Not verified:** the user's local working tree, local branch checkout, staged/unstaged/untracked files, local backups and local-only commits cannot be inferred from GitHub. These must be checked locally before implementation, without reset/clean operations.
+- This is a remote branch/SHA reconciliation, not a runtime retest. The limitations in Sections 5 and the final audit summary remain in force.
