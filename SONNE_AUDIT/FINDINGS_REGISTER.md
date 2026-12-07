@@ -16,6 +16,19 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 
 ## Register
 
+## Duplicate consolidation map
+
+The following historical IDs remain for traceability but are not separate active findings:
+
+| Historical ID | Canonical ID | Consolidation rationale |
+|---|---|---|
+| F-017 | F-009 | Same Rust↔Node execution timeout, missing cancellation, host-scope clearing and inability to persist task progress |
+| F-022 | F-002 | Same swallowed `update_message` failure in the assistant persistence helper; canonical severity remains P1 |
+| F-027 | F-010 | Same incoming JSONL line allocation before size validation; practical impact remains provisional |
+
+**Canonical inventory:** 28 active findings; 25 CONFIRMED, 3 PROVISIONAL; 3 MERGED historical aliases. Severity among active findings: 4 P1, 23 P2, 1 P3, 0 P0. Merged aliases are excluded.
+
+
 | ID | Title | Category | Component | Severity | Status | Audit stage | Detail |
 |---|---|---|---|---|---|---|---|
 | F-001 | App.tsx is an oversized application orchestration boundary | Architecture / Maintainability | React frontend | P2 | CONFIRMED | 01 — Architecture | [01_REPOSITORY_ARCHITECTURE.md](01_REPOSITORY_ARCHITECTURE.md#5-confirmed-architecture-finding) |
@@ -630,6 +643,33 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Component:**
 - **Severity:** P0 / P1 / P2 / P3
 - **Status:** CONFIRMED / PROVISIONAL / FALSE POSITIVE
+- **Evidence level:** source-confirmed / test-reproduced / runtime-reproduced / not verified
+- **Scope:**
+- **Affected files and lines:**
+- **Technical evidence:**
+- **Trigger / reproduction conditions:**
+- **Mechanism:**
+- **Root cause:**
+- **System impact:**
+- **Potential consequences:**
+- **Recommended fix direction (not implementation):**
+- **Dependencies / related findings:**
+- **Acceptance criteria:**
+- **Discovered during:**
+- **Last revalidated at commit:**
+
+## Historical leads awaiting revalidation
+
+The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
+
+## Required finding template
+
+### F-XXX — [short title]
+
+- **Category:**
+- **Component:**
+- **Severity:** P0 / P1 / P2 / P3
+- **Status:** CONFIRMED / PROVISIONAL / FALSE POSITIVE / MERGED
 - **Evidence level:** source-confirmed / test-reproduced / runtime-reproduced / not verified
 - **Scope:**
 - **Affected files and lines:**
