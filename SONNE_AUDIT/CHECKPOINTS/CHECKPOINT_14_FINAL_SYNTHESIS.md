@@ -46,6 +46,10 @@ Merged aliases are retained for traceability and excluded from active finding co
 
 ## Verification performed
 
+- Final register integrity correction: restored the historical-leads policy and reusable finding template after duplicate consolidation; preserved all F-028–F-031 entries and the three MERGED aliases.
+- Final register verification commit before this checkpoint update: `5081eed4cf743708d1ad72eb59e6138355b2b0eb`.
+
+
 - Re-read the audit branch tree and confirmed all 13 stage reports, all 14 checkpoints and the findings register exist.
 - Verified register row counts and status/severity distributions after deduplication.
 - Verified every merged alias points to its canonical finding.
