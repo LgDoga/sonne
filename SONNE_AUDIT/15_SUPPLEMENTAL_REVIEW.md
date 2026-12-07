@@ -67,3 +67,40 @@ No new confirmed defect is registered from this source review alone. Runtime con
 - No product code, dependencies, configuration, migrations, user data or generated build artifacts were changed.
 - No document corpus was imported during this review.
 - The complete audit remains OPEN until the remaining production files and all relevant NOT VERIFIED items receive explicit review/disposition, the findings register and final synthesis are reconciled, and the resulting reports are committed to this audit branch.
+
+
+## 6. Additional frontend files reviewed
+
+### `src/components/ArchiveBrowser.tsx` — all 453 lines
+
+Reviewed archive listing, virtual directory construction, nested archive navigation, chunked entry reads and preview/context insertion.
+
+#### F-033 — Concurrent archive-entry previews can associate stale content with the newly selected entry
+
+- **Category:** UI async lifecycle / Data provenance
+- **Component:** `ArchiveBrowser`
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED (source-level race)
+- **Evidence:**
+  - `src/components/ArchiveBrowser.tsx:153–225`: `openTextEntry` starts an asynchronous sequence of chunk IPC reads and a `readFile` extraction without a request identity or cancellation controller.
+  - `src/components/ArchiveBrowser.tsx:310–365`: every completed archive entry remains clickable while another entry is being read; `readingId` is used for display only and does not disable other entries.
+  - `src/components/ArchiveBrowser.tsx:222–224`: whichever request finishes last writes its content into the shared `preview` state and clears the shared `readingId`.
+  - `src/components/ArchiveBrowser.tsx:400–412`: the context action combines the currently selected entry's ID/path with the shared preview string.
+- **Mechanism:** Start previewing entry A, then select entry B before A's chunk reads/extraction finish. If A finishes after B, A's content can replace B's preview while B remains selected. The user can then add A's content to context while the context metadata names B. An earlier request can also clear `readingId` while the newer request is still active.
+- **Impact:** Incorrect archive content can be attached to the conversation under another entry's source path, undermining source attribution and answer correctness.
+- **Recommended direction (audit only):** Use a monotonically increasing request token or AbortController per selection; commit preview/error/loading state only if the request still owns the current selection. Clear preview immediately on selection change and bind preview content to the exact entry ID. Consider disabling competing selections if cancellation is unavailable.
+- **Acceptance criteria:** Deterministic test with delayed A and fast B proves only B can update the preview; add-to-context always carries content and metadata from the same entry; stale completion cannot clear the active loading state.
+- **Related findings:** F-007 (preview request cancellation), F-005 (frontend integration test coverage), archive lifecycle findings F-013/F-014.
+
+### `src/components/MarkdownText.tsx` — all 466 lines
+
+Reviewed code-fence parsing, inline formatting, headings, blockquotes, tables, lists and React rendering.
+- Text is rendered as React text nodes; this file does not inject document-derived HTML through `dangerouslySetInnerHTML`.
+- Raw HTML documents are extracted as fenced HTML code for display rather than executed in this renderer.
+- The parser is intentionally lightweight: nested lists, Markdown links/images, strikethrough and richer CommonMark edge cases are not implemented here. This is a renderer capability limitation, not a security finding from this review.
+- Table parsing treats subsequent lines containing `|` as table rows until a line without a pipe; pipe-containing prose immediately following a table can therefore be consumed as a row. This is a low-confidence formatting edge case and is not promoted without a focused fixture.
+- No new confirmed finding is registered from this file.
+
+## 7. Updated audit status
+
+The canonical finding inventory now has two supplemental findings beyond the historical 28: F-032 and F-033. The full repository audit remains OPEN. Remaining path-level review and runtime validation gaps must be closed before the final report and remediation roadmap are declared authoritative.
