@@ -162,11 +162,6 @@ async function main(): Promise<void> {
           if (taskId && ["task.plan", "task.execute"].includes(
             (value as { method?: string }).method ?? "",
           )) {
-            writeResponse({
-              id: "runtime-finished-" + taskId,
-              ok: true,
-              result: { kind: "runtime.task.finished", taskId },
-            });
             process.stdout.write(JSON.stringify({ kind: "runtime.task.finished", taskId }) + "\n");
           }
         }
