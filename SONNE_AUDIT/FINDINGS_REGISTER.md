@@ -798,3 +798,20 @@ The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDI
 - **Related findings:** F-005, F-007, F-013, F-014.
 - **Discovered during:** Stage 15 — Supplemental Review.
 
+
+| F-034 | Product architecture and model specification documents are materially stale against audited source | Documentation / Configuration governance | Root specifications and docs | P3 | CONFIRMED | 15 — Supplemental Review | [15_SUPPLEMENTAL_REVIEW.md](15_SUPPLEMENTAL_REVIEW.md#9-product-documentation-and-model-policy-review) |
+
+### F-034 — Product architecture and model specification documents are materially stale against the audited source
+
+- **Category:** Documentation / Configuration governance
+- **Component:** Root specifications and `docs/`
+- **Severity:** P3 — Low
+- **Status:** CONFIRMED
+- **Affected files:** `docs/MASTER_SPECIFICATION.md`, `docs/ARCHITECTURE.md`, `README.md`, `Model_Configuration_Architecture.md`, `Model_Parameters_Specification.md`, `src/modelRouting.ts`, `Modelfile.pro-ai`, `Modelfile.gemma`.
+- **Technical evidence:** The master specification and architecture document describe chats/history as missing or in-memory-only and describe an older app without current storage/test/runtime boundaries. The current source contains Rust/SQLite persistence, Agent Runtime, separate Ollama client, and root tests. Model documents identify base model IDs that differ from the active routing identifiers in `src/modelRouting.ts`.
+- **Impact:** Stale design assumptions can cause duplicated implementation, incorrect model configuration, and unsafe planning decisions.
+- **Recommended fix direction:** Preserve historical documents but label their source date/commit; designate one current architecture source; update current-state and model-ID claims after implementation decisions are approved.
+- **Acceptance criteria:** Current docs accurately describe persisted chat/file/task architecture and active model IDs; historical snapshots are clearly labeled; README documents all required validation gates.
+- **Related findings:** F-001, F-029, F-030.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
