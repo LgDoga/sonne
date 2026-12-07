@@ -10,6 +10,7 @@
 - **CONFIRMED** — supported by current source evidence and/or reproducible test.
 - **PROVISIONAL** — credible evidence exists, but impact, reachability, or reproduction is not established.
 - **FALSE POSITIVE** — investigated and disproved.
+- **MERGED** — duplicate/alias retained for traceability; canonical active finding is named in its detail block.
 
 Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 
@@ -379,35 +380,17 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
 
-| F-017 | Rust execution IPC timeout abandons the caller but does not cancel Node execution or preserve host task scope | Agent Runtime / IPC / Cancellation | Rust↔Node task execution | P1 | CONFIRMED | 07 — Agent Runtime | [07_AGENT_RUNTIME_AUDIT.md](07_AGENT_RUNTIME_AUDIT.md#5-confirmed-finding-f-017--execution-ipc-timeout-does-not-cancel-the-underlying-task) |
+| F-017 | Merged duplicate of F-009 — Rust execution timeout and task-scope loss | Agent Runtime / IPC / Cancellation | Rust↔Node task execution | P1 | MERGED | 07 — Agent Runtime | [F-009 canonical finding](FINDINGS_REGISTER.md#f-009--agent-execution-timeout-clears-task-host-scope-without-cancelling-the-runtime-execution) |
 | F-018 | Planning task without persisted plan has no functioning cross-system recovery path | Agent Runtime / Recovery / Host bridge scope | Mastra restart, Rust task scope and React recovery | P2 | CONFIRMED | 13 — Cross-System Integration | [13_INTEGRATION_AUDIT.md](13_INTEGRATION_AUDIT.md#51-f-018--planning-recovery-has-no-functioning-cross-system-path) |
 | F-019 | Recovered completed worker outputs are replaced with a reuse marker instead of restored | Agent Runtime / Result integrity | Worker recovery and frontend response assembly | P1 | CONFIRMED | 07 — Agent Runtime | [07_AGENT_RUNTIME_AUDIT.md](07_AGENT_RUNTIME_AUDIT.md#7-confirmed-finding-f-019--recovered-completed-worker-outputs-are-not-returned-to-react) |
 
 ### F-017 — Rust execution IPC timeout abandons the caller but does not cancel Node execution or preserve host task scope
 
-- **Category:** Agent Runtime / IPC / Cancellation
-- **Component:** Rust AgentRuntimeService, Node JSON-lines command queue, Host Bridge
-- **Severity:** P1 — High
-- **Status:** CONFIRMED
-- **Evidence level:** source-confirmed architectural/runtime control-flow defect; timeout reproduction not executed
-- **Scope:** Task execution may outlive the fixed Rust IPC wait timeout.
-- **Affected files and lines:**
-  - `src-tauri/src/agent_runtime.rs:294–362`
-  - `src-tauri/src/agent_runtime.rs:401–424`
-  - `src-tauri/src/agent_runtime.rs:174–208`
-  - `agent-runtime/src/index.ts:45–119`
-  - `agent-runtime/src/runtime.ts:747–781`
-- **Technical evidence:** Rust `request` uses `recv_timeout`; on timeout it removes the pending response and returns an error. It sends no cancellation message and does not stop the child process. `execute_task` sets `active_task_id`, waits with a 120-second timeout and clears `active_task_id` when the call returns, including timeout. Node's command queue awaits the current task execution and exposes no runtime task-cancel command. The worker's cancellation poll checks only the persisted user cancellation flag. Rust Host Bridge dispatch rejects host requests when no active task scope exists or when the request task ID differs from the current scope.
-- **Trigger / reproduction conditions:** A task execution exceeds 120 seconds, for example due to many document chunks, images, archive entries or slow local inference.
-- **Mechanism:** Rust abandons its wait and clears the active task assignment while Node continues the awaited task. Later worker host RPCs are rejected because the assigned task scope has been removed or reassigned. The Node command queue remains occupied until the original operation exits.
-- **Root cause:** Caller-side IPC timeout is not connected to a coordinated cancellation/acknowledgement protocol; task scope lifetime is incorrectly coupled to the Rust wait lifetime rather than the actual Node operation lifetime.
-- **System impact:** The frontend receives a timeout while work may continue. The runtime can lose the ability to persist progress, step output or terminal status. The canonical task can remain running until recovery; subsequent task requests can be rejected or queued behind the still-running command.
-- **Potential consequences:** Stuck tasks, lost progress/result persistence, stale leases and blocked subsequent agent work. Actual occurrence under normal user workloads was not measured.
-- **Recommended fix direction (not implementation):** Add an explicit task execution cancellation/timeout protocol with acknowledgement and stable host scope until Node work exits. Coordinate timeout, user cancellation, lease release, child-process exit and durable terminal/recoverable state. Consider operation-specific or renewable deadlines for long local tasks.
-- **Dependencies / related findings:** F-016 global Ollama scheduling; Stage 8 task/history recovery; Stage 9 long-running performance; Stage 11 crash/timeout integration tests; Stage 13 end-to-end integration.
-- **Acceptance criteria:** A deliberately slow worker exceeds the current 120-second boundary; host and Node agree whether it remains active, was cancelled or completed; no writes occur under a cleared/reassigned scope; the task reaches a durable terminal or explicitly recoverable state; a subsequent task can start; tests cover timeout, cancellation acknowledgement, late response, child exit and bridge cleanup.
-- **Discovered during:** Stage 7 — Agent Runtime and Orchestration.
-- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+- **Status:** MERGED — canonical finding: **F-009**.
+- **Reason:** Same root cause, trigger, affected Rust↔Node execution boundary and impact as F-009. F-009 remains canonical because it was registered first; the richer cross-process evidence from this entry is retained in F-009.
+- **Canonical severity/status:** P1 / CONFIRMED.
+- **Historical source:** Stage 7 — Agent Runtime; revalidated during Stage 13.
+- **Do not count F-017 separately.** Historical stage reports may continue to cite this ID.
 
 ### F-018 — Planning task without persisted plan has no functioning cross-system recovery path
 
@@ -417,17 +400,17 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Status:** CONFIRMED
 - **Evidence level:** source-confirmed cross-system control-flow defect; crash/restart scenario not runtime-reproduced
 - **Affected files and lines:**
-  - \`agent-runtime/src/workflows/task-planning.ts:100–128\`
-  - \`agent-runtime/src/mastra.ts:14–20\`
-  - \`agent-runtime/src/runtime.ts\` — runtime initialization and \`restartAllActiveWorkflowRuns()\`
-  - \`src-tauri/src/storage/tasks.rs:2377–2407\`
-  - \`src/App.tsx:700–742\`
-  - \`src-tauri/src/agent_runtime.rs:174–190, 386–424\`
+  - `agent-runtime/src/workflows/task-planning.ts:100–128`
+  - `agent-runtime/src/mastra.ts:14–20`
+  - `agent-runtime/src/runtime.ts` — runtime initialization and `restartAllActiveWorkflowRuns()`
+  - `src-tauri/src/storage/tasks.rs:2377–2407`
+  - `src/App.tsx:700–742`
+  - `src-tauri/src/agent_runtime.rs:174–190, 386–424`
 - **Technical evidence:**
-  1. The Rust recoverable-task query selects queued/planning/running/verifying tasks but further requires \`status = 'queued' OR plan_json IS NOT NULL\`. A task in planning without a persisted plan is excluded.
+  1. The Rust recoverable-task query selects queued/planning/running/verifying tasks but further requires `status = 'queued' OR plan_json IS NOT NULL`. A task in planning without a persisted plan is excluded.
   2. React's startup recovery loop explicitly starts planning only for queued tasks without a plan. For a planning task with no plan, it reads the task, observes no plan and exits that recovery attempt without restarting planning.
-  3. Mastra automatic workflow recovery is enabled. Runtime initialization starts Mastra workers and calls \`restartAllActiveWorkflowRuns()\` before an explicit Tauri planning/execution call assigns \`RuntimeShared.active_task_id\`.
-  4. The Rust host-request dispatcher rejects all Node host requests unless \`active_task_id\` exists and matches the task ID. The field is initialized to \`None\`; only the explicit Rust \`start_task_planning\` and \`execute_task\` methods assign it.
+  3. Mastra automatic workflow recovery is enabled. Runtime initialization starts Mastra workers and calls `restartAllActiveWorkflowRuns()` before an explicit Tauri planning/execution call assigns `RuntimeShared.active_task_id`.
+  4. The Rust host-request dispatcher rejects all Node host requests unless `active_task_id` exists and matches the task ID. The field is initialized to `None`; only the explicit Rust `start_task_planning` and `execute_task` methods assign it.
   5. The task-planning workflow begins by calling the Rust host to read the task and persist runtime/status state. An automatically resumed workflow during sidecar startup therefore has no valid host task scope.
 - **Trigger / reproduction conditions:** The application or Agent Runtime stops after canonical task status becomes planning but before the plan is persisted; the application is then restarted.
 - **Mechanism:** The canonical Rust/React recovery path omits the planning-without-plan row. The alternative Mastra auto-recovery path starts before the Rust host task scope is restored, so the first task-scoped host RPC is rejected. The source does not contain a startup reconciliation step that binds the active Mastra run to the corresponding Rust task before resumption.
@@ -438,7 +421,7 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Dependencies / related findings:** F-017 execution timeout/scope lifetime; F-019 recovered worker output contract; Stage 8 task/history recovery; Stage 11 crash-injection validation; Stage 13 integration.
 - **Acceptance criteria:** Inject termination before run creation, after run creation, after canonical planning status, during model generation and immediately before/after plan persistence. On restart, each task must either resume exactly once with a valid scoped host bridge or enter an explicit retryable/terminal state. No task may remain indefinitely in planning without a recoverable run or plan.
 - **Discovered during:** Stage 7 — Agent Runtime; revalidated and upgraded during Stage 13 — Cross-System Integration.
-- **Last revalidated at commit:** \`01672a87985bb4b9a932060cfa4ce68e39a19f9e\`.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 - **Status rationale:** CONFIRMED because both configured recovery paths have a source-confirmed gap: React/Rust excludes the no-plan planning state, while Mastra automatic recovery starts without the Rust in-memory task scope required for host RPC. Runtime crash/restart reproduction remains NOT VERIFIED.
 ### F-019 — Recovered completed worker outputs are replaced with a reuse marker instead of restored
 
@@ -467,7 +450,7 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 
 | F-020 | Re-extraction replaces document chunks but leaves final and intermediate Map-Reduce summaries cached | Memory / Context / Document summaries | Extraction-to-summary cache invalidation | P2 | CONFIRMED | 08 — Memory & Context | [08_MEMORY_CONTEXT_AUDIT.md](08_MEMORY_CONTEXT_AUDIT.md#42-confirmed-finding-f-020--re-extraction-does-not-invalidate-cached-summaries) |
 | F-021 | Assistant stream output is persisted only at terminal completion/cancel/error, not during generation | Conversation persistence / Reliability | Streaming response durability | P2 | CONFIRMED | 08 — Memory & Context | [08_MEMORY_CONTEXT_AUDIT.md](08_MEMORY_CONTEXT_AUDIT.md#61-confirmed-finding-f-021--streaming-assistant-content-is-not-durably-checkpointed) |
-| F-022 | update_message persistence errors are swallowed and UI continues as if response were saved | Conversation persistence / Error handling | Assistant message persistence | P2 | CONFIRMED | 08 — Memory & Context | [08_MEMORY_CONTEXT_AUDIT.md](08_MEMORY_CONTEXT_AUDIT.md#62-confirmed-finding-f-022--final-message-persistence-failure-is-swallowed) |
+| F-022 | Merged duplicate of F-002 — final assistant-message persistence failure is swallowed | Conversation persistence / Error handling | Assistant message persistence | P2 | MERGED | 08 — Memory & Context | [F-002 canonical finding](FINDINGS_REGISTER.md#f-002--assistant-response-persistence-failures-are-swallowed) |
 | F-023 | Existing chats are persisted but there is no UI flow to select or reopen older chats | Conversation history / Missing functionality | Chat navigation | P2 | CONFIRMED | 08 — Memory & Context | [08_MEMORY_CONTEXT_AUDIT.md](08_MEMORY_CONTEXT_AUDIT.md#63-confirmed-finding-f-023--older-chats-cannot-be-selected-or-reopened-in-the-ui) |
 
 ### F-020 — Re-extraction does not invalidate cached summaries
@@ -520,25 +503,11 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 
 ### F-022 — Final message persistence failure is swallowed
 
-- **Category:** Conversation persistence / Error handling
-- **Component:** React assistant message persistence helper
-- **Severity:** P2 — Medium
-- **Status:** CONFIRMED
-- **Evidence level:** source-confirmed error-handling defect; forced failure not executed
-- **Affected files and lines:**
-  - `src/App.tsx:1293–1304`
-  - `src/App.tsx:2784–2788`
-  - `src/App.tsx:2826–2841`
-- **Technical evidence:** persistAssistantMessage catches errors from update_message, writes console.error and returns normally. The normal completion, cancellation and model-error paths await this helper but cannot distinguish successful persistence from a failed write.
-- **Trigger / reproduction conditions:** SQLite/Tauri update_message rejects after a final response, cancellation partial response or error text is generated.
-- **Mechanism:** UI state retains the answer while the helper absorbs the database error. No visible unsaved state or retry path is entered, and the turn cleanup proceeds.
-- **Root cause:** The persistence operation is treated as best-effort logging rather than a required success condition in the generation state machine.
-- **System impact:** The user may believe the response is durably stored although the database retains an empty placeholder or older content.
-- **Recommended fix direction (not implementation):** Return a typed persistence result, preserve response text for retry, surface an explicit unsaved indicator and do not claim durable completion until SQLite confirms the update.
-- **Dependencies / related findings:** F-021 crash window; Stage 3 backend error propagation; Stage 9 write/retry performance; Stage 13 end-to-end persistence contract.
-- **Acceptance criteria:** Force update_message failure after a completed response; UI visibly reports unsaved state and retains exact text for retry; successful retry stores exact content once; tests cover success, cancel and error paths.
-- **Discovered during:** Stage 8 — Memory, Context and Conversation History.
-- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+- **Status:** MERGED — canonical finding: **F-002**.
+- **Reason:** Same `persistAssistantMessage()` helper, same rejected `update_message` operation, same swallowed error and same unsaved-response impact. F-002 remains canonical and retains the higher P1 severity assigned in the earlier frontend audit; the P2 duplicate does not reduce it.
+- **Canonical severity/status:** P1 / CONFIRMED.
+- **Historical source:** Stage 8 — Memory, Context and Conversation History.
+- **Do not count F-022 separately.** F-021 is distinct: it concerns the crash window before terminal persistence, not a failed terminal write.
 
 ### F-023 — Older chats cannot be selected or reopened in the UI
 
@@ -568,7 +537,7 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 | F-024 | Streaming flush rescans the full accumulated response and updates the full transcript on every frame | Performance / Frontend | React streaming and transcript rendering | P2 | CONFIRMED | 09 — Performance & Scalability | [09_PERFORMANCE_AUDIT.md](09_PERFORMANCE_AUDIT.md#31-streaming-response-update-path) |
 | F-025 | Chat startup restores attachments through one IPC request per message, fanning out over full history | Performance / Startup | Chat restoration and attachment hydration | P2 | CONFIRMED | 09 — Performance & Scalability | [09_PERFORMANCE_AUDIT.md](09_PERFORMANCE_AUDIT.md#33-startup-history-restoration) |
 | F-026 | Binary asset upload and Rust decode create simultaneous copies of aggregate asset bytes | Performance / Memory | Document binary IPC bridge | P2 | CONFIRMED | 09 — Performance & Scalability | [09_PERFORMANCE_AUDIT.md](09_PERFORMANCE_AUDIT.md#43-binary-asset-upload-and-decode) |
-| F-027 | Agent Runtime incoming line is fully allocated before its 8 MiB frame-size check | Performance / Resource exhaustion | Agent Runtime stdout framing | P2 | PROVISIONAL | 09 — Performance & Scalability | [09_PERFORMANCE_AUDIT.md](09_PERFORMANCE_AUDIT.md#8-agent-runtime-resource-observations) |
+| F-027 | Merged duplicate of F-010 — incoming Agent Runtime frame is allocated before size validation | Performance / Resource exhaustion | Agent Runtime stdout framing | P2 | MERGED | 09 — Performance & Scalability | [F-010 canonical finding](FINDINGS_REGISTER.md#f-010--agent-runtime-stdout-frame-limit-is-checked-after-unbounded-line-allocation) |
 
 ### F-024 — Streaming UI repeatedly scans the full accumulated response and re-renders the transcript
 
@@ -649,32 +618,11 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 
 ### F-027 — Agent Runtime line reader allocates incoming frame before applying the 8 MiB limit
 
-- **Category:** Performance / Resource exhaustion
-- **Component:** Rust Agent Runtime stdout framing
-- **Severity:** P2 — Medium
-- **Status:** PROVISIONAL
-- **Evidence level:** source-confirmed ordering; practical exploitability/runtime impact not verified
-- **Scope:** Incoming newline-delimited frames emitted by the locally spawned Agent Runtime sidecar.
-- **Affected files and lines:**
-  - `src-tauri/src/agent_runtime.rs:22`
-  - `src-tauri/src/agent_runtime.rs:103–153`
-- **Technical evidence:** The stdout reader iterates BufReader.lines(). Each successful item is already an allocated String before the code checks line.len() against MAX_IPC_FRAME_BYTES. The configured limit is 8 MiB. Outgoing requests are separately serialized and checked before writing.
-- **Trigger / reproduction conditions:** Sidecar stdout emits a newline-delimited line substantially larger than 8 MiB, or emits a very long line before the newline.
-- **Mechanism:** The line iterator must read and construct the line String before the application-level length check can reject it. Thus the 8 MiB check limits accepted frames, not the maximum memory allocated while reading an incoming frame.
-- **Root cause:** Frame-size validation occurs after unbounded line materialization instead of during bounded byte reading.
-- **System impact:** A malformed or runaway sidecar response may cause transient memory allocation beyond the intended frame limit. The sidecar is locally spawned, and no reproduction was run.
-- **Potential consequences:** Memory pressure or process termination if an unexpectedly large line is produced.
-- **Recommended fix direction (not implementation):** Use bounded incremental frame reading that stops and drains/rejects once the configured maximum is exceeded; define behavior for missing newline, invalid UTF-8 and oversized frame recovery.
-- **Dependencies / related findings:** Stage 7 Agent Runtime reliability; Stage 10 security/resource-exhaustion review; Stage 13 sidecar host bridge integration.
-- **Acceptance criteria:** Feed a frame exactly at the limit, one byte over, a very large no-newline stream, invalid JSON and invalid UTF-8; verify bounded memory behavior, deterministic rejection, pending-request failure behavior and reader recovery.
-- **Discovered during:** Stage 9 — Performance & Scalability.
-- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
-
-## Historical leads awaiting revalidation
-
-The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
-
-## Required finding template
+- **Status:** MERGED — canonical finding: **F-010**.
+- **Reason:** Same `BufRead::lines()` / line-materialization-before-size-check mechanism, same 8 MiB configured limit and same unverified practical memory impact. F-010 remains canonical because it was registered first; Stage 9/10 evidence remains in the stage reports and canonical entry.
+- **Canonical severity/status:** P2 / PROVISIONAL.
+- **Historical source:** Stage 9 — Performance & Scalability; cross-referenced in Stage 10.
+- **Do not count F-027 separately.** Runtime exploitability and memory impact remain unverified.
 
 ### F-XXX — [short title]
 
