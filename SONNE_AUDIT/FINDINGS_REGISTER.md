@@ -457,6 +457,106 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Discovered during:** Stage 7 — Agent Runtime and Orchestration.
 - **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
+
+| F-020 | Re-extraction replaces document chunks but leaves final and intermediate Map-Reduce summaries cached | Memory / Context / Document summaries | Extraction-to-summary cache invalidation | P2 | CONFIRMED | 08 — Memory & Context | [08_MEMORY_CONTEXT_AUDIT.md](08_MEMORY_CONTEXT_AUDIT.md#42-confirmed-finding-f-020--re-extraction-does-not-invalidate-cached-summaries) |
+| F-021 | Assistant stream output is persisted only at terminal completion/cancel/error, not during generation | Conversation persistence / Reliability | Streaming response durability | P2 | CONFIRMED | 08 — Memory & Context | [08_MEMORY_CONTEXT_AUDIT.md](08_MEMORY_CONTEXT_AUDIT.md#61-confirmed-finding-f-021--streaming-assistant-content-is-not-durably-checkpointed) |
+| F-022 | update_message persistence errors are swallowed and UI continues as if response were saved | Conversation persistence / Error handling | Assistant message persistence | P2 | CONFIRMED | 08 — Memory & Context | [08_MEMORY_CONTEXT_AUDIT.md](08_MEMORY_CONTEXT_AUDIT.md#62-confirmed-finding-f-022--final-message-persistence-failure-is-swallowed) |
+| F-023 | Existing chats are persisted but there is no UI flow to select or reopen older chats | Conversation history / Missing functionality | Chat navigation | P2 | CONFIRMED | 08 — Memory & Context | [08_MEMORY_CONTEXT_AUDIT.md](08_MEMORY_CONTEXT_AUDIT.md#63-confirmed-finding-f-023--older-chats-cannot-be-selected-or-reopened-in-the-ui) |
+
+### F-020 — Re-extraction does not invalidate cached summaries
+
+- **Category:** Memory / Context / Document summaries
+- **Component:** Document extraction persistence and Map-Reduce summary cache
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed persistence/cache invalidation defect; runtime reproduction not executed
+- **Scope:** Reprocessing an extracted document under the same document identity while its content changes.
+- **Affected files and lines:**
+  - `src-tauri/src/storage/processing.rs:1226–1301`
+  - `src-tauri/src/storage/processing.rs:2174–2192`
+  - `src/documentSummaries.ts:330–372`
+  - `src-tauri/src/storage/schema.rs:314–328`
+- **Technical evidence:** The document save transaction updates the existing extracted document and deletes old assets, vectors, chunks and sections before saving replacement content. It reopens the embedding job but does not delete document_summary_parts or document_summaries. The Vision description update path explicitly deletes both summary tables when it changes document_chunks. The TypeScript cache returns a completed summary when model name and summarizer version match and summary text is non-empty. Intermediate-part validation checks ordinal, model, summarizer version, expected source chunk count and non-empty content, but not a source content revision or chunk fingerprint. Summary tables reference extracted_documents, not individual document_chunks, so replacing chunks does not cascade-delete the summary artifacts.
+- **Trigger / reproduction conditions:** A document has a persisted completed summary and/or intermediate parts, then the same extracted_documents identity is reprocessed with changed chunks. Stale final summary is reused when model/version still match; stale intermediate parts may also be reused if their counts still match.
+- **Mechanism:** The summary cache identity is document ID + model + summarizer version, while the underlying chunk set can be replaced without changing that identity. The cache-hit path returns before finalization's chunk-count check.
+- **Root cause:** Summary artifacts are not bound to an immutable source-content revision, and the extraction replacement transaction omits summary invalidation.
+- **System impact:** AI can receive facts from an earlier extraction instead of the current canonical document chunks. This is conditional; ordinary imports of an immutable same-version blob do not necessarily trigger it.
+- **Recommended fix direction (not implementation):** Delete final summary and all intermediate stages in the same transaction that replaces chunks/sections/assets, or persist and validate a source-content revision/fingerprint for every summary artifact.
+- **Dependencies / related findings:** File Intelligence extraction identity; Stage 5 storage consistency; Stage 13 extraction-to-summary integration.
+- **Acceptance criteria:** Create summary and intermediate parts; reprocess the same document identity with changed chunks but identical chunk count; subsequent request must not return old summary or parts; rollback/failure must preserve consistent old state; add Rust invalidation and TypeScript cache-revision tests.
+- **Discovered during:** Stage 8 — Memory, Context and Conversation History.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-021 — Streaming assistant content is not durably checkpointed
+
+- **Category:** Conversation persistence / Reliability
+- **Component:** React streaming response lifecycle and SQLite message row
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed control-flow gap; crash reproduction not executed
+- **Affected files and lines:**
+  - `src-tauri/src/storage/records.rs:120–297`
+  - `src/App.tsx:1230–1270`
+  - `src/App.tsx:1293–1304`
+  - `src/App.tsx:2784–2788`
+  - `src/App.tsx:2826–2841`
+- **Technical evidence:** start_turn creates the assistant placeholder, normally with empty assistant_content. Stream chunks are accumulated in rawFull/pendingContent and reflected through React state updates. The SQLite update_message call is isolated in persistAssistantMessage and is called only after normal stream completion or cancellation/error handling.
+- **Trigger / reproduction conditions:** App/process exits unexpectedly after one or more chunks have been displayed but before a terminal persistence call occurs.
+- **Mechanism:** Partial answer text exists only in frontend memory until the terminal path invokes update_message. Abrupt exit bypasses that call, leaving the durable assistant row empty or at its last explicitly persisted content.
+- **Root cause:** Streaming state and durable message state are separate, with no bounded checkpoint/flush during generation and no durable interrupted-generation marker.
+- **System impact:** A user may lose visible partial assistant output after a crash or forced quit; restored chat can show an empty/incomplete assistant placeholder.
+- **Recommended fix direction (not implementation):** Persist accumulated output periodically at a bounded cadence/batch size or maintain a durable generation checkpoint; mark unfinished generations explicitly on startup. Avoid a database write per token.
+- **Dependencies / related findings:** F-022 terminal persistence failure; Stage 3 Tauri storage/IPC; Stage 9 performance/write amplification; Stage 13 generation lifecycle.
+- **Acceptance criteria:** Terminate after partial visible output but before normal completion; restart must restore the partial text with interrupted status or show an explicit persisted cancellation/failure state; normal completion/cancel/error/crash cases tested; checkpoint frequency must not block streaming or create excessive writes.
+- **Discovered during:** Stage 8 — Memory, Context and Conversation History.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-022 — Final message persistence failure is swallowed
+
+- **Category:** Conversation persistence / Error handling
+- **Component:** React assistant message persistence helper
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed error-handling defect; forced failure not executed
+- **Affected files and lines:**
+  - `src/App.tsx:1293–1304`
+  - `src/App.tsx:2784–2788`
+  - `src/App.tsx:2826–2841`
+- **Technical evidence:** persistAssistantMessage catches errors from update_message, writes console.error and returns normally. The normal completion, cancellation and model-error paths await this helper but cannot distinguish successful persistence from a failed write.
+- **Trigger / reproduction conditions:** SQLite/Tauri update_message rejects after a final response, cancellation partial response or error text is generated.
+- **Mechanism:** UI state retains the answer while the helper absorbs the database error. No visible unsaved state or retry path is entered, and the turn cleanup proceeds.
+- **Root cause:** The persistence operation is treated as best-effort logging rather than a required success condition in the generation state machine.
+- **System impact:** The user may believe the response is durably stored although the database retains an empty placeholder or older content.
+- **Recommended fix direction (not implementation):** Return a typed persistence result, preserve response text for retry, surface an explicit unsaved indicator and do not claim durable completion until SQLite confirms the update.
+- **Dependencies / related findings:** F-021 crash window; Stage 3 backend error propagation; Stage 9 write/retry performance; Stage 13 end-to-end persistence contract.
+- **Acceptance criteria:** Force update_message failure after a completed response; UI visibly reports unsaved state and retains exact text for retry; successful retry stores exact content once; tests cover success, cancel and error paths.
+- **Discovered during:** Stage 8 — Memory, Context and Conversation History.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-023 — Older chats cannot be selected or reopened in the UI
+
+- **Category:** Conversation history / Missing functionality
+- **Component:** Chat navigation in React frontend
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed missing UI capability; interactive runtime not executed
+- **Affected files and lines:**
+  - `src-tauri/src/storage/records.rs:86–109`
+  - `src/App.tsx:624–686`
+  - `src/App.tsx:2882–2907`
+  - `src/components/ChatHeader.tsx:13–24`
+  - `src/components/ChatHeader.tsx:48–80`
+- **Technical evidence:** Rust exposes list_chats ordered by updated_at DESC. React calls list_chats only during startup and restores chats[0]. ChatHeader accepts onNewChat but has no selected-chat/list/onSelectChat interface. The new-chat handler creates a chat and clears the current view; no handler loads a prior chat by ID.
+- **Trigger / reproduction conditions:** User creates multiple chats and wants to reopen a chat other than the latest one or the one currently displayed.
+- **Mechanism:** Data remains in SQLite, but frontend exposes no navigation path to select it. Startup always restores only the most recently updated chat.
+- **Root cause:** Multi-chat persistence exists without a corresponding chat-list/switching feature in the frontend.
+- **System impact:** Older saved conversations are inaccessible through the current app UI, limiting practical use of persistent multi-chat history.
+- **Recommended fix direction (not implementation):** Implement chat navigation that loads messages and composer attachments for the selected chat and invalidates prior session work while retaining session-generation guards.
+- **Dependencies / related findings:** Stage 2 frontend lifecycle; Stage 3 command API; Stage 13 chat-switch and stale-async integration.
+- **Acceptance criteria:** Create multiple chats, populate each, restart, select and reopen any chat; switching must prevent late results from prior chats mutating the selected chat; preserve message order, promptContent and exact attachment references; deleting one chat must not affect others/shared blobs.
+- **Discovered during:** Stage 8 — Memory, Context and Conversation History.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
 ## Historical leads awaiting revalidation
 
 The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
