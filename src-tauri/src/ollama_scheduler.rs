@@ -40,6 +40,7 @@ struct Waiter {
 struct ActiveLease {
     token: String,
     owner: String,
+    expires_at: Instant,
 }
 
 #[derive(Default)]
@@ -88,6 +89,10 @@ impl OllamaScheduler {
         });
 
         loop {
+            if state.active.as_ref().is_some_and(|lease| Instant::now() >= lease.expires_at) {
+                state.active = None;
+                changed.notify_all();
+            }
             let selected = state.waiters.iter().min_by(|left, right| {
                 let priority = (left.priority as u8).cmp(&(right.priority as u8));
                 if priority == CmpOrdering::Equal {
@@ -100,7 +105,7 @@ impl OllamaScheduler {
             if state.active.is_none() && selected {
                 state.waiters.retain(|waiter| waiter.id != request_id);
                 let token = Uuid::new_v4().to_string();
-                state.active = Some(ActiveLease { token: token.clone(), owner });
+                state.active = Some(ActiveLease { token: token.clone(), owner, expires_at: Instant::now() + Duration::from_secs(120) });
                 return Ok(token);
             }
 
@@ -128,6 +133,19 @@ impl OllamaScheduler {
             }
             Some(_) => Err("Ollama scheduler lease owner or token mismatch".into()),
             None => Err("Ollama scheduler has no active lease".into()),
+        }
+    }
+
+    pub(crate) fn renew(&self, owner: &str, token: &str) -> Result<(), String> {
+        let (lock, changed) = &*self.inner;
+        let mut state = lock.lock().map_err(|_| "Ollama scheduler lock poisoned")?;
+        match state.active.as_mut() {
+            Some(active) if active.owner == owner && active.token == token => {
+                active.expires_at = Instant::now() + Duration::from_secs(120);
+                changed.notify_all();
+                Ok(())
+            }
+            _ => Err("Ollama scheduler lease expired or owner/token mismatch".into()),
         }
     }
 
@@ -245,6 +263,16 @@ mod tests {
         assert!(scheduler.cancel_waiting("node", "cancel-me"));
         assert!(!scheduler.cancel_waiting("node", "cancel-me"));
     }
+}
+
+
+#[tauri::command]
+pub fn ollama_scheduler_renew(
+    scheduler: State<'_, OllamaScheduler>,
+    owner: String,
+    token: String,
+) -> Result<(), String> {
+    scheduler.renew(&owner, &token)
 }
 
 #[tauri::command]

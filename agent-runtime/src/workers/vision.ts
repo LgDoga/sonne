@@ -93,7 +93,7 @@ async function describeImage(
   signal?.addEventListener("abort", relay, { once: true });
   const timeout = setTimeout(() => controller.abort(new Error("Vision request timed out after 120 seconds.")), 120_000);
   try {
-    const response = await fetch(OLLAMA_CHAT_URL, {
+    const response = await createSchedulerFetch(hostBridge)(OLLAMA_CHAT_URL, {
       method: "POST",
       headers: { "content-type": "application/json" },
       signal: controller.signal,
@@ -156,7 +156,7 @@ export async function runVisionWorker(options: VisionWorkerOptions) {
     }
 
     const bytes = await readImage(options.hostBridge, documentId, asset, options.signal);
-    const description = await describeImage(model, bytes, options.signal);
+    const description = await describeImage(model, bytes, options.hostBridge, options.signal);
     const saved = await options.hostBridge.request<{ evidenceId: string }>("save_document_evidence", {
       documentId,
       unitKey: "asset-" + asset.assetId,

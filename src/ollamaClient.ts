@@ -70,13 +70,19 @@ async function acquireSharedOllamaLease(
               reject(new DOMException("Ollama operation cancelled", "AbortError"));
             };
             signal.addEventListener("abort", abortListener, { once: true });
+            if (signal.aborted) abortListener();
           }),
         ])
       : await acquire;
     let released = false;
+    const heartbeat = setInterval(() => {
+      void invoke("ollama_scheduler_renew", { owner: OLLAMA_SCHEDULER_OWNER, token })
+        .catch((error) => console.error("[Sonne Ollama] Scheduler lease renewal failed:", error));
+    }, 30_000);
     return () => {
       if (released) return;
       released = true;
+      clearInterval(heartbeat);
       void invoke("ollama_scheduler_release", { owner: OLLAMA_SCHEDULER_OWNER, token })
         .catch((error) => console.error("[Sonne Ollama] Scheduler lease release failed:", error));
     };
@@ -254,7 +260,8 @@ export async function createChatStream(
     while (cleanups.length > 0) {
       cleanups.pop()?.();
     }
-    releaseLease();
+    releaseLease?.();
+    releaseSharedLease();
   };
   const client = new Ollama({
     host,
@@ -399,7 +406,7 @@ export async function createEmbeddings(
   };
 
   try {
-    releaseLease = await acquireInteractiveOllamaLease(operationTimeout.signal);
+    releaseLease = await acquireSharedOllamaLease("interactive", operationTimeout.signal);
     const client = new Ollama({
       host,
       fetch: createAbortableFetch(operationTimeout.signal, (cleanup) => cleanups.push(cleanup)),

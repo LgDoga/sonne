@@ -31,12 +31,19 @@ async function acquireAgentLease(hostBridge: HostBridge, signal?: AbortSignal): 
           reject(signal.reason ?? new Error("Ollama request cancelled."));
         };
         signal.addEventListener("abort", abortListener, { once: true });
+        if (signal.aborted) abortListener();
       }),
     ]) : await acquire;
     let released = false;
+    const heartbeat = setInterval(() => {
+      void hostBridge.request("ollama_scheduler_renew", {
+        owner: SCHEDULER_OWNER, token,
+      }).catch((error: unknown) => console.error("Ollama scheduler lease renewal failed:", error));
+    }, 30_000);
     return () => {
       if (released) return;
       released = true;
+      clearInterval(heartbeat);
       void hostBridge.request("ollama_scheduler_release", {
         owner: SCHEDULER_OWNER, token,
       }).catch((error: unknown) => console.error("Ollama scheduler release failed:", error));

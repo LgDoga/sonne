@@ -76,6 +76,7 @@ pub fn run() {
             get_runtime_instructions,
             ollama_scheduler::ollama_scheduler_acquire,
             ollama_scheduler::ollama_scheduler_release,
+            ollama_scheduler::ollama_scheduler_renew,
             ollama_scheduler::ollama_scheduler_cancel,
             agent_runtime::agent_runtime_health,
             agent_runtime::agent_runtime_probe_tool_calling,

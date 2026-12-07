@@ -4,6 +4,7 @@ import { z } from "zod";
 const HostMethodSchema = z.enum([
   "ollama_scheduler_acquire",
   "ollama_scheduler_release",
+  "ollama_scheduler_renew",
   "ollama_scheduler_cancel",
   "get_task_execution_manifest",
   "get_task_document_chunks",

@@ -232,6 +232,13 @@ impl AgentRuntimeService {
             shared.scheduler.release(owner, token)?;
             return Ok(Value::Bool(true));
         }
+        if method == "ollama_scheduler_renew" {
+            let owner = params.get("owner").and_then(Value::as_str).ok_or("Scheduler owner missing")?;
+            if owner != shared.scheduler_owner { return Err("Scheduler owner mismatch".into()); }
+            let token = params.get("token").and_then(Value::as_str).ok_or("Scheduler lease token missing")?;
+            shared.scheduler.renew(owner, token)?;
+            return Ok(Value::Bool(true));
+        }
         if method == "ollama_scheduler_cancel" {
             let owner = params.get("owner").and_then(Value::as_str).ok_or("Scheduler owner missing")?;
             if owner != shared.scheduler_owner { return Err("Scheduler owner mismatch".into()); }
