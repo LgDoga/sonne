@@ -689,3 +689,26 @@ The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDI
 - **Acceptance criteria:**
 - **Discovered during:**
 - **Last revalidated at commit:**
+
+| F-028 | Main Tauri WebView has no configured Content Security Policy | Security / WebView hardening | Tauri main application WebView | P2 | CONFIRMED | 10 — Security & Reliability | [10_SECURITY_RELIABILITY_AUDIT.md](10_SECURITY_RELIABILITY_AUDIT.md#10-findings) |
+
+### F-028 — Main Tauri WebView has no configured Content Security Policy
+
+- **Category:** Security / WebView hardening
+- **Component:** Tauri main application WebView
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source/configuration confirmed; no exploit demonstrated.
+- **Affected files and locations:** `src-tauri/tauri.conf.json` — `app.security.csp = null`; `src-tauri/src/storage/preview.rs` — separate preview-only CSP.
+- **Technical evidence:** Main app configuration explicitly sets CSP to null. Tauri v2 official documentation states CSP protection is enabled only when configured. The preview handler's `default-src 'none'; sandbox` header applies to preview responses, not the main application document.
+- **Trigger / reproduction conditions:** Static configuration inspection; effective packaged response headers still require runtime verification.
+- **Mechanism:** The primary WebView document has no application-defined CSP, removing an important defense-in-depth layer against script injection.
+- **Root cause:** Main WebView security policy was left unset.
+- **System impact:** Any existing or future XSS/unsafe-rendering defect would have less browser-enforced containment. No injection path or exploit was established in this audit.
+- **Potential consequences:** Increased impact of a separate script-injection vulnerability.
+- **Recommended fix direction:** Design a least-privilege CSP for production and a constrained dev CSP based on actual Tauri IPC, local assets, custom scheme and required local Ollama connections; verify packaged behavior before shipping.
+- **Dependencies / related findings:** F-007 preview lifecycle; F-027 IPC frame allocation; Stages 11 and 13.
+- **Acceptance criteria:** Packaged WebView receives the intended policy; required local app functionality continues to work; untrusted/remote origins and inline execution are blocked unless explicitly justified; preview remains sandboxed.
+- **Discovered during:** Stage 10 — Security & Reliability.
+- **External reference:** https://v2.tauri.app/security/csp/
+
