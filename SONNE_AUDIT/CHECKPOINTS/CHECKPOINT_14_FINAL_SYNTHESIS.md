@@ -8,7 +8,7 @@
 - Source tree SHA: `dfd1ca8405b68bc4ab4e090f143a12c995e69bc5`
 - Master report: `SONNE_AUDIT/14_FINAL_AUDIT_SUMMARY.md`
 - Canonical register: `SONNE_AUDIT/FINDINGS_REGISTER.md`
-- All 13 stage reports and all 14 checkpoints were present in the audit branch tree during synthesis.
+- All 13 stage reports and the 14 stage checkpoints (Stages 0–13) were present during synthesis; this final synthesis checkpoint brings the total checkpoint count to 15.
 
 ## Synthesis completed
 
