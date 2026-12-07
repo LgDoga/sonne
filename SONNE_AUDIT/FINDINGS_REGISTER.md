@@ -815,3 +815,35 @@ The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDI
 - **Related findings:** F-001, F-029, F-030.
 - **Discovered during:** Stage 15 — Supplemental Review.
 
+
+| F-035 | CI does not run the complete validation matrix on the active source branch | CI/CD / Validation coverage | GitHub Actions workflows | P2 | CONFIRMED | 15 — Supplemental Review | [15_SUPPLEMENTAL_REVIEW.md](15_SUPPLEMENTAL_REVIEW.md#10-ci-integration-harness-and-repository-automation-review) |
+| F-036 | Agent Runtime CI automatically commits and pushes Rust formatting changes | CI/CD / Repository mutation | agent-runtime.yml | P2 | CONFIRMED | 15 — Supplemental Review | [15_SUPPLEMENTAL_REVIEW.md](15_SUPPLEMENTAL_REVIEW.md#10-ci-integration-harness-and-repository-automation-review) |
+
+### F-035 — CI does not run the complete validation matrix on the active source branch
+
+- **Category:** CI/CD / Validation coverage
+- **Component:** GitHub Actions branch/path filters and validation scripts
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Affected files:** `.github/workflows/agent-runtime.yml`, `.github/workflows/macos-check.yml`, `package.json`, `agent-runtime/package.json`.
+- **Technical evidence:** Workflow branch filters are fixed to historical branches and omit `fix/agent-coverage-integrity-20261202`. Root `npm run check` does not run Agent Runtime tests/build. Agent Runtime CI does not run the root test/build suite. macOS CI prepares the Agent Runtime bundle but does not run Agent Runtime tests or local integration.
+- **Impact:** No single CI path guarantees the full frontend + Rust + Agent Runtime validation matrix on every active branch.
+- **Recommended fix direction:** Define a complete required PR validation matrix for all supported branches; separate macOS packaged validation.
+- **Acceptance criteria:** Every supported PR branch runs root tests/build, Agent Runtime tests/build, Rust fmt/tests/check and required integration gates.
+- **Related findings:** F-029.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
+### F-036 — Agent Runtime CI automatically commits and pushes Rust formatting changes
+
+- **Category:** CI/CD / Repository mutation
+- **Component:** `.github/workflows/agent-runtime.yml`
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Affected files:** `.github/workflows/agent-runtime.yml:37–38, 78–94`.
+- **Technical evidence:** The workflow grants `contents: write`, runs mutating `cargo fmt`, then stages `src-tauri`, creates a commit and pushes it directly to the triggering branch when checks pass.
+- **Impact:** CI mutates reviewed branches without human review of the diff and can race with developer pushes; write permissions expand workflow compromise impact.
+- **Recommended fix direction:** Use read-only `cargo fmt -- --check`; require a reviewed correction commit; remove write permissions unless separately justified.
+- **Acceptance criteria:** CI does not push to user branches; formatting drift fails with a clear diagnostic; default workflow permissions are read-only.
+- **Related findings:** F-029 and release integrity.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
