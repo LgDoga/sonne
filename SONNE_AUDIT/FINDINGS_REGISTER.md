@@ -712,3 +712,21 @@ The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDI
 - **Discovered during:** Stage 10 — Security & Reliability.
 - **External reference:** https://v2.tauri.app/security/csp/
 
+| F-029 | Root validation gate omits Agent Runtime test and integration checks | Testing / CI validation gap | Root scripts / Agent Runtime | P2 | CONFIRMED | 11 — Testing, CI/CD & Release | [11_TESTING_CICD_AUDIT.md](11_TESTING_CICD_AUDIT.md#4-agent-runtime-tests-and-local-smoke) |
+
+### F-029 — Root validation gate omits Agent Runtime test and integration checks
+
+- **Category:** Testing / CI validation gap
+- **Component:** Root validation scripts and Agent Runtime
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence:** Root `package.json` `check` script runs root tests, frontend build, Rust formatting, Rust tests and cargo check. It does not invoke `npm --prefix agent-runtime run check` or `npm --prefix agent-runtime run integration:local`. `agent-runtime/package.json` separately defines those commands.
+- **Mechanism:** A developer/automation invoking only the root validation gate can get a green result without running the Agent Runtime's own tests/build and local integration smoke.
+- **Root cause:** Validation gates are split between manifests and are not composed into the root gate.
+- **Impact:** Agent-specific regressions can evade the standard top-level validation sequence.
+- **Reproduction:** Compare the scripts in both package manifests.
+- **Recommended direction:** Compose required Agent Runtime tests/build into the root gate or document a mandatory separate command. Keep Ollama-dependent smoke explicitly separated from deterministic offline tests.
+- **Acceptance criteria:** The documented validation sequence includes all required Agent Runtime checks; CI runs them; integration tests clearly identify local mock versus Ollama/model prerequisites.
+- **Related findings:** F-008, F-009, F-016–F-019, F-027.
+- **Discovered during:** Stage 11 — Testing, CI/CD & Release.
+
