@@ -2,6 +2,7 @@ use std::sync::Mutex;
 use tauri::Manager;
 
 mod agent_runtime;
+mod ollama_scheduler;
 mod storage;
 
 const CORE_SYSTEM_RULES: &str = include_str!("../../Core_System_Rules.md");
@@ -61,6 +62,7 @@ pub fn run() {
                 storage::Storage::initialize(&app_data_dir).map_err(std::io::Error::other)?;
 
             app.manage(Mutex::new(storage));
+            app.manage(ollama_scheduler::OllamaScheduler::default());
 
             let runtime = agent_runtime::AgentRuntimeService::spawn(app.handle(), &app_data_dir)
                 .map_err(std::io::Error::other)?;
@@ -71,6 +73,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             get_runtime_instructions,
+            ollama_scheduler::ollama_scheduler_acquire,
+            ollama_scheduler::ollama_scheduler_release,
             agent_runtime::agent_runtime_health,
             agent_runtime::agent_runtime_probe_tool_calling,
             agent_runtime::agent_runtime_start_task_planning,

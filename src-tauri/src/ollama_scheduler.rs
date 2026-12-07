@@ -1,0 +1,242 @@
+use std::{
+    cmp::Ordering as CmpOrdering,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
+};
+
+use serde::Deserialize;
+use tauri::State;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Priority {
+    Interactive = 0,
+    Agent = 1,
+    Background = 2,
+}
+
+impl TryFrom<&str> for Priority {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "interactive" => Ok(Self::Interactive),
+            "agent" => Ok(Self::Agent),
+            "background" => Ok(Self::Background),
+            _ => Err("Unknown Ollama scheduler priority".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Waiter {
+    id: String,
+    owner: String,
+    priority: Priority,
+    sequence: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLease {
+    token: String,
+    owner: String,
+}
+
+#[derive(Default)]
+struct SchedulerState {
+    active: Option<ActiveLease>,
+    waiters: Vec<Waiter>,
+    next_sequence: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct OllamaScheduler {
+    inner: Arc<(Mutex<SchedulerState>, Condvar)>,
+}
+
+impl OllamaScheduler {
+    fn acquire(
+        &self,
+        owner: String,
+        request_id: String,
+        priority: Priority,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        if owner.is_empty() || owner.len() > 128 || request_id.is_empty() || request_id.len() > 128 {
+            return Err("Invalid Ollama scheduler owner or request ID".into());
+        }
+
+        let deadline = Instant::now() + timeout;
+        let (lock, changed) = &*self.inner;
+        let mut state = lock.lock().map_err(|_| "Ollama scheduler lock poisoned")?;
+        if state.waiters.iter().any(|waiter| waiter.id == request_id) {
+            return Err("Duplicate Ollama scheduler request ID".into());
+        }
+        let sequence = state.next_sequence;
+        state.next_sequence = state.next_sequence.wrapping_add(1);
+        state.waiters.push(Waiter {
+            id: request_id.clone(),
+            owner: owner.clone(),
+            priority,
+            sequence,
+        });
+
+        loop {
+            let selected = state.waiters.iter().min_by(|left, right| {
+                let priority = (left.priority as u8).cmp(&(right.priority as u8));
+                if priority == CmpOrdering::Equal {
+                    left.sequence.cmp(&right.sequence)
+                } else {
+                    priority
+                }
+            }).map(|waiter| waiter.id.as_str() == request_id).unwrap_or(false);
+
+            if state.active.is_none() && selected {
+                state.waiters.retain(|waiter| waiter.id != request_id);
+                let token = Uuid::new_v4().to_string();
+                state.active = Some(ActiveLease { token: token.clone(), owner });
+                return Ok(token);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                state.waiters.retain(|waiter| waiter.id != request_id);
+                changed.notify_all();
+                return Err("Timed out waiting for the shared Ollama scheduler".into());
+            }
+            let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(250));
+            let (next, _) = changed.wait_timeout(state, wait)
+                .map_err(|_| "Ollama scheduler lock poisoned")?;
+            state = next;
+        }
+    }
+
+    fn release(&self, owner: &str, token: &str) -> Result<(), String> {
+        let (lock, changed) = &*self.inner;
+        let mut state = lock.lock().map_err(|_| "Ollama scheduler lock poisoned")?;
+        match state.active.as_ref() {
+            Some(active) if active.owner == owner && active.token == token => {
+                state.active = None;
+                changed.notify_all();
+                Ok(())
+            }
+            Some(_) => Err("Ollama scheduler lease owner or token mismatch".into()),
+            None => Err("Ollama scheduler has no active lease".into()),
+        }
+    }
+
+    fn cancel_waiting(&self, owner: &str, request_id: &str) -> bool {
+        let (lock, changed) = &*self.inner;
+        let Ok(mut state) = lock.lock() else { return false; };
+        let before = state.waiters.len();
+        state.waiters.retain(|waiter| waiter.owner != owner || waiter.id != request_id);
+        let removed = before != state.waiters.len();
+        if removed { changed.notify_all(); }
+        removed
+    }
+
+    fn release_owner(&self, owner: &str) {
+        let (lock, changed) = &*self.inner;
+        if let Ok(mut state) = lock.lock() {
+            state.waiters.retain(|waiter| waiter.owner != owner);
+            if state.active.as_ref().is_some_and(|active| active.owner == owner) {
+                state.active = None;
+            }
+            changed.notify_all();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcquireArgs {
+    owner: String,
+    request_id: String,
+    priority: String,
+    timeout_ms: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn ollama_scheduler_acquire(
+    scheduler: State<'_, OllamaScheduler>,
+    args: AcquireArgs,
+) -> Result<String, String> {
+    let scheduler = scheduler.inner().clone();
+    let priority = Priority::try_from(args.priority.as_str())?;
+    let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(180_000).clamp(1_000, 600_000));
+    tauri::async_runtime::spawn_blocking(move || {
+        scheduler.acquire(args.owner, args.request_id, priority, timeout)
+    }).await.map_err(|error| format!("Ollama scheduler worker failed: {error}"))?
+}
+
+#[tauri::command]
+pub fn ollama_scheduler_release(
+    scheduler: State<'_, OllamaScheduler>,
+    owner: String,
+    token: String,
+) -> Result<(), String> {
+    scheduler.release(&owner, &token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grants_a_single_lease_and_rejects_wrong_owner_release() {
+        let scheduler = OllamaScheduler::default();
+        let token = scheduler.acquire("frontend".into(), "one".into(), Priority::Interactive, Duration::from_secs(1)).unwrap();
+        assert!(scheduler.release("agent".into(), &token).is_err());
+        scheduler.release("frontend", &token).unwrap();
+    }
+
+    #[test]
+    fn higher_priority_waiter_is_selected_before_lower_priority_waiter() {
+        let scheduler = OllamaScheduler::default();
+        let first = scheduler.acquire("holder".into(), "holder".into(), Priority::Interactive, Duration::from_secs(1)).unwrap();
+        let low_scheduler = scheduler.clone();
+        let low = std::thread::spawn(move || low_scheduler.acquire("background".into(), "low".into(), Priority::Background, Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(30));
+        let high_scheduler = scheduler.clone();
+        let high = std::thread::spawn(move || high_scheduler.acquire("chat".into(), "high".into(), Priority::Interactive, Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(30));
+        scheduler.release("holder", &first).unwrap();
+        let high_token = high.join().unwrap().unwrap();
+        scheduler.release("chat", &high_token).unwrap();
+        let low_token = low.join().unwrap().unwrap();
+        scheduler.release("background", &low_token).unwrap();
+    }
+
+    #[test]
+    fn timed_out_waiter_does_not_block_later_requests() {
+        let scheduler = OllamaScheduler::default();
+        let first = scheduler.acquire("holder".into(), "holder".into(), Priority::Interactive, Duration::from_secs(1)).unwrap();
+        let result = scheduler.acquire("waiting".into(), "waiter".into(), Priority::Agent, Duration::from_millis(20));
+        assert!(result.unwrap_err().contains("Timed out"));
+        scheduler.release("holder", &first).unwrap();
+        let token = scheduler.acquire("next".into(), "next".into(), Priority::Interactive, Duration::from_secs(1)).unwrap();
+        scheduler.release("next", &token).unwrap();
+    }
+
+    #[test]
+    fn process_cleanup_releases_its_active_lease_and_waiters() {
+        let scheduler = OllamaScheduler::default();
+        let _token = scheduler.acquire("agent-runtime".into(), "active".into(), Priority::Agent, Duration::from_secs(1)).unwrap();
+        scheduler.release_owner("agent-runtime");
+        let token = scheduler.acquire("frontend".into(), "next".into(), Priority::Interactive, Duration::from_secs(1)).unwrap();
+        scheduler.release("frontend", &token).unwrap();
+    }
+
+    #[test]
+    fn queued_request_can_be_cancelled_without_acquiring_the_lease() {
+        let scheduler = OllamaScheduler::default();
+        let _token = scheduler.acquire("holder".into(), "holder".into(), Priority::Interactive, Duration::from_secs(1)).unwrap();
+        // Exercise the same cancellation primitive used by the IPC control path.
+        let (lock, _) = &*scheduler.inner;
+        let mut state = lock.lock().unwrap();
+        state.waiters.push(Waiter { id: "cancel-me".into(), owner: "node".into(), priority: Priority::Agent, sequence: 1 });
+        drop(state);
+        assert!(scheduler.cancel_waiting("node", "cancel-me"));
+        assert!(!scheduler.cancel_waiting("node", "cancel-me"));
+    }
+}
