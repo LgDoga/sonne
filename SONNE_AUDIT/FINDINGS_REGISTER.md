@@ -380,7 +380,7 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 
 
 | F-017 | Rust execution IPC timeout abandons the caller but does not cancel Node execution or preserve host task scope | Agent Runtime / IPC / Cancellation | Rust↔Node task execution | P1 | CONFIRMED | 07 — Agent Runtime | [07_AGENT_RUNTIME_AUDIT.md](07_AGENT_RUNTIME_AUDIT.md#5-confirmed-finding-f-017--execution-ipc-timeout-does-not-cancel-the-underlying-task) |
-| F-018 | Planning task without persisted plan may be omitted from startup recovery | Agent Runtime / Recovery | Planner lifecycle and task recovery | P2 | PROVISIONAL | 07 — Agent Runtime | [07_AGENT_RUNTIME_AUDIT.md](07_AGENT_RUNTIME_AUDIT.md#6-provisional-finding-f-018--planning-tasks-without-a-saved-plan-may-be-omitted-from-recovery) |
+| F-018 | Planning task without persisted plan has no functioning cross-system recovery path | Agent Runtime / Recovery / Host bridge scope | Mastra restart, Rust task scope and React recovery | P2 | CONFIRMED | 13 — Cross-System Integration | [13_INTEGRATION_AUDIT.md](13_INTEGRATION_AUDIT.md#51-f-018--planning-recovery-has-no-functioning-cross-system-path) |
 | F-019 | Recovered completed worker outputs are replaced with a reuse marker instead of restored | Agent Runtime / Result integrity | Worker recovery and frontend response assembly | P1 | CONFIRMED | 07 — Agent Runtime | [07_AGENT_RUNTIME_AUDIT.md](07_AGENT_RUNTIME_AUDIT.md#7-confirmed-finding-f-019--recovered-completed-worker-outputs-are-not-returned-to-react) |
 
 ### F-017 — Rust execution IPC timeout abandons the caller but does not cancel Node execution or preserve host task scope
@@ -409,30 +409,37 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Discovered during:** Stage 7 — Agent Runtime and Orchestration.
 - **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
-### F-018 — Planning task without persisted plan may be omitted from startup recovery
+### F-018 — Planning task without persisted plan has no functioning cross-system recovery path
 
-- **Category:** Agent Runtime / Recovery
-- **Component:** Mastra planning workflow, Rust recoverable task query, React startup recovery
+- **Category:** Agent Runtime / Recovery / Host bridge scope
+- **Component:** Mastra planning workflow, Rust task recovery query, Rust AgentRuntimeService task scope, React startup recovery
 - **Severity:** P2 — Medium
-- **Status:** PROVISIONAL
-- **Evidence level:** source-confirmed recovery gap; actual Mastra automatic recovery behavior not verified
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed cross-system control-flow defect; crash/restart scenario not runtime-reproduced
 - **Affected files and lines:**
-  - `agent-runtime/src/workflows/task-planning.ts:128–150`
-  - `src-tauri/src/storage/tasks.rs:2377–2407`
-  - `src/App.tsx:700–742`
-  - `agent-runtime/src/mastra.ts:14–20`
-- **Technical evidence:** Planning records the Mastra run ID and changes canonical task status to `planning` before generating and persisting the plan. Rust's recoverable-task query filters to queued/planning/running/verifying but further requires `status = 'queued' OR plan_json IS NOT NULL`; therefore planning-without-plan is excluded. React's recovery loop restarts planning only for queued tasks without plans; if a planning task has no plan, it exits that recovery attempt. Mastra has automatic workflow recovery enabled, which may independently recover the planner run.
-- **Trigger / reproduction conditions:** Application/runtime stops after canonical status becomes planning but before the plan is persisted.
-- **Mechanism:** Canonical task recovery query excludes the row, and the frontend recovery loop does not restart planning for that state. Mastra's workflow recovery may cover the gap, but this was not demonstrated.
-- **Root cause:** Recovery responsibility is split between canonical task status/plan fields and Mastra workflow snapshots without a verified reconciliation rule for a planner run that has no persisted plan.
-- **System impact:** If Mastra does not recover the persisted run, the task may remain indefinitely in planning and never re-enter the normal app recovery path.
-- **Recommended fix direction (not implementation):** Reconcile canonical task state with Mastra run state at startup. Resume an active persisted planning run, restart planning if no recoverable run exists, or mark an explicit recoverable failure. Add crash-injection tests around each planning persistence boundary.
-- **Dependencies / related findings:** F-017 timeout lifecycle; Stage 8 task recovery; Stage 11 crash recovery tests; Stage 13 integration.
-- **Acceptance criteria:** Simulate termination before run creation, after run creation, after status transition, during model generation and immediately before/after plan persistence. Every task resumes exactly once or enters an explicit retryable/terminal state; none remain indefinitely planning without active workflow or persisted plan.
-- **Discovered during:** Stage 7 — Agent Runtime and Orchestration.
-- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
-- **Status rationale:** Provisional because Mastra automatic workflow recovery is configured; exact recovery semantics for this crash window were not executed or verified.
-
+  - \`agent-runtime/src/workflows/task-planning.ts:100–128\`
+  - \`agent-runtime/src/mastra.ts:14–20\`
+  - \`agent-runtime/src/runtime.ts\` — runtime initialization and \`restartAllActiveWorkflowRuns()\`
+  - \`src-tauri/src/storage/tasks.rs:2377–2407\`
+  - \`src/App.tsx:700–742\`
+  - \`src-tauri/src/agent_runtime.rs:174–190, 386–424\`
+- **Technical evidence:**
+  1. The Rust recoverable-task query selects queued/planning/running/verifying tasks but further requires \`status = 'queued' OR plan_json IS NOT NULL\`. A task in planning without a persisted plan is excluded.
+  2. React's startup recovery loop explicitly starts planning only for queued tasks without a plan. For a planning task with no plan, it reads the task, observes no plan and exits that recovery attempt without restarting planning.
+  3. Mastra automatic workflow recovery is enabled. Runtime initialization starts Mastra workers and calls \`restartAllActiveWorkflowRuns()\` before an explicit Tauri planning/execution call assigns \`RuntimeShared.active_task_id\`.
+  4. The Rust host-request dispatcher rejects all Node host requests unless \`active_task_id\` exists and matches the task ID. The field is initialized to \`None\`; only the explicit Rust \`start_task_planning\` and \`execute_task\` methods assign it.
+  5. The task-planning workflow begins by calling the Rust host to read the task and persist runtime/status state. An automatically resumed workflow during sidecar startup therefore has no valid host task scope.
+- **Trigger / reproduction conditions:** The application or Agent Runtime stops after canonical task status becomes planning but before the plan is persisted; the application is then restarted.
+- **Mechanism:** The canonical Rust/React recovery path omits the planning-without-plan row. The alternative Mastra auto-recovery path starts before the Rust host task scope is restored, so the first task-scoped host RPC is rejected. The source does not contain a startup reconciliation step that binds the active Mastra run to the corresponding Rust task before resumption.
+- **Root cause:** Recovery ownership is split between Mastra workflow snapshots and Rust task records, while Rust host authorization depends on an in-memory task scope that is only established by explicit Tauri commands. Startup workflow recovery bypasses that scope-establishment path.
+- **System impact:** A task interrupted during planning can remain indefinitely in planning without a usable plan or an executable recovery path. It may never progress to evidence execution or final answer assembly.
+- **Potential consequences:** Stuck task state, user-visible full-document analysis that cannot resume, and stale task records. The exact Mastra restart timing and failure result were not exercised.
+- **Recommended fix direction:** Add a startup reconciliation handshake: enumerate active Mastra runs and canonical Rust tasks, validate their relationship, establish the authorized task scope before resuming a workflow, and restart planning when no recoverable workflow exists. Never trust a task ID supplied by Node as authorization by itself. Provide an explicit recoverable failure state if reconciliation cannot safely resume.
+- **Dependencies / related findings:** F-017 execution timeout/scope lifetime; F-019 recovered worker output contract; Stage 8 task/history recovery; Stage 11 crash-injection validation; Stage 13 integration.
+- **Acceptance criteria:** Inject termination before run creation, after run creation, after canonical planning status, during model generation and immediately before/after plan persistence. On restart, each task must either resume exactly once with a valid scoped host bridge or enter an explicit retryable/terminal state. No task may remain indefinitely in planning without a recoverable run or plan.
+- **Discovered during:** Stage 7 — Agent Runtime; revalidated and upgraded during Stage 13 — Cross-System Integration.
+- **Last revalidated at commit:** \`01672a87985bb4b9a932060cfa4ce68e39a19f9e\`.
+- **Status rationale:** CONFIRMED because both configured recovery paths have a source-confirmed gap: React/Rust excludes the no-plan planning state, while Mastra automatic recovery starts without the Rust in-memory task scope required for host RPC. Runtime crash/restart reproduction remains NOT VERIFIED.
 ### F-019 — Recovered completed worker outputs are replaced with a reuse marker instead of restored
 
 - **Category:** Agent Runtime / Result integrity
