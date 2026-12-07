@@ -566,6 +566,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
   await mkdir(dataDirectory, { recursive: true });
 
   const activeTaskExecutions = new Set<string>();
+  const activeTaskCancellations = new Map<string, (reason: string) => Promise<void>>();
   const mastra = createMastraRuntime(dataDirectory, hostBridge);
   await mastra.startWorkers();
   await mastra.restartAllActiveWorkflowRuns();
@@ -580,6 +581,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
 
   async function runTaskPlanningWorkflow(taskId: string) {
     const run = await taskPlanningWorkflow.createRun({ runId: taskId });
+    activeTaskCancellations.set(taskId, async () => { await run.cancel(); });
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let cancelPoll: ReturnType<typeof setInterval> | undefined;
     let timedOut = false;
@@ -639,10 +641,17 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (cancelPoll) clearInterval(cancelPoll);
+      activeTaskCancellations.delete(taskId);
     }
   }
 
   return {
+    async cancelTask(taskId: string, reason = "cancelled") {
+      const cancel = activeTaskCancellations.get(taskId);
+      if (!cancel) return { taskId, cancelled: false, reason: "no_active_task" };
+      await cancel(reason);
+      return { taskId, cancelled: true };
+    },
     async shutdown() {
       await stopMastraWorkers();
       return { stopped: true };
@@ -767,6 +776,11 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       }
       activeTaskExecutions.add(taskId);
       const cancellation = new AbortController();
+      activeTaskCancellations.set(taskId, async (reason) => {
+        if (!cancellation.signal.aborted) {
+          cancellation.abort(new Error("Task cancellation requested: " + reason));
+        }
+      });
       const cancellationPoll = setInterval(() => {
         void hostBridge.request<{ task: { cancelRequested: boolean } }>(
           "get_task_execution_manifest", { taskId },
@@ -806,6 +820,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       } finally {
         clearInterval(cancellationPoll);
         activeTaskExecutions.delete(taskId);
+        activeTaskCancellations.delete(taskId);
       }
     },
 

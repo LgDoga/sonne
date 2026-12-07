@@ -80,6 +80,18 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (
+      value && typeof value === "object" &&
+      (value as { kind?: unknown }).kind === "runtime.cancel"
+    ) {
+      const control = value as { taskId?: unknown; reason?: unknown };
+      if (typeof control.taskId === "string") {
+        void runtime.cancelTask(control.taskId, typeof control.reason === "string" ? control.reason : "cancelled")
+          .catch((error: unknown) => stderr("Out-of-band task cancellation failed:", error));
+      }
+      return;
+    }
+
     commandQueue = commandQueue.then(async () => {
       let commandId = "unknown";
       try {
@@ -140,6 +152,24 @@ async function main(): Promise<void> {
             message: error instanceof Error ? error.message : String(error),
           },
         });
+      } finally {
+        if (commandId !== "unknown") {
+          const taskId = value && typeof value === "object" &&
+            (value as { params?: { taskId?: unknown } }).params &&
+            typeof (value as { params: { taskId?: unknown } }).params.taskId === "string"
+            ? (value as { params: { taskId: string } }).params.taskId
+            : null;
+          if (taskId && ["task.plan", "task.execute"].includes(
+            (value as { method?: string }).method ?? "",
+          )) {
+            writeResponse({
+              id: "runtime-finished-" + taskId,
+              ok: true,
+              result: { kind: "runtime.task.finished", taskId },
+            });
+            process.stdout.write(JSON.stringify({ kind: "runtime.task.finished", taskId }) + "\n");
+          }
+        }
       }
     }).catch((error) => {
       stderr(error);

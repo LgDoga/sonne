@@ -139,16 +139,26 @@ impl AgentRuntimeService {
                         }
                     };
 
-                    if value.get("kind").and_then(Value::as_str) == Some("host.request") {
-                        let request_id = value
-                            .get("requestId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let result = Self::dispatch_host_request(&app, &shared, &value);
-                        Self::write_host_response(&shared, &request_id, result);
-                    } else {
-                        Self::route_runtime_response(&shared, value);
+                    match value.get("kind").and_then(Value::as_str) {
+                        Some("host.request") => {
+                            let request_id = value
+                                .get("requestId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let result = Self::dispatch_host_request(&app, &shared, &value);
+                            Self::write_host_response(&shared, &request_id, result);
+                        }
+                        Some("runtime.task.finished") => {
+                            if let Some(task_id) = value.get("taskId").and_then(Value::as_str) {
+                                if let Ok(mut active) = shared.active_task_id.lock() {
+                                    if active.as_deref() == Some(task_id) {
+                                        *active = None;
+                                    }
+                                }
+                            }
+                        }
+                        _ => Self::route_runtime_response(&shared, value),
                     }
                 }
 
@@ -365,6 +375,26 @@ impl AgentRuntimeService {
                 if let Ok(mut pending) = self.shared.pending.lock() {
                     pending.remove(&id);
                 }
+                if matches!(method, "task.plan" | "task.execute") {
+                    if let Some(task_id) = request
+                        .get("params")
+                        .and_then(|value| value.get("taskId"))
+                        .and_then(Value::as_str)
+                    {
+                        let cancellation = json!({
+                            "kind": "runtime.cancel",
+                            "taskId": task_id,
+                            "reason": "tauri_request_timeout"
+                        });
+                        if let Ok(mut stdin) = self.shared.stdin.lock() {
+                            if let Err(error) = writeln!(stdin, "{cancellation}")
+                                .and_then(|_| stdin.flush())
+                            {
+                                eprintln!("[sonne-agent-runtime] cannot send timeout cancellation: {error}");
+                            }
+                        }
+                    }
+                }
                 Err(format!("Agent Runtime request timed out: {method}"))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -399,9 +429,11 @@ impl AgentRuntimeService {
             Some(json!({"taskId": task_id})),
             Duration::from_secs(130),
         );
-        if let Ok(mut active) = self.shared.active_task_id.lock() {
-            if active.as_deref() == Some(task_id) {
-                *active = None;
+        if !matches!(&result, Err(error) if error.contains("request timed out")) {
+            if let Ok(mut active) = self.shared.active_task_id.lock() {
+                if active.as_deref() == Some(task_id) {
+                    *active = None;
+                }
             }
         }
         result
@@ -425,9 +457,11 @@ impl AgentRuntimeService {
             Some(json!({"taskId": task_id})),
             Duration::from_secs(120),
         );
-        if let Ok(mut active) = self.shared.active_task_id.lock() {
-            if active.as_deref() == Some(task_id) {
-                *active = None;
+        if !matches!(&result, Err(error) if error.contains("request timed out")) {
+            if let Ok(mut active) = self.shared.active_task_id.lock() {
+                if active.as_deref() == Some(task_id) {
+                    *active = None;
+                }
             }
         }
         result
