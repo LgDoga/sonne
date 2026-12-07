@@ -1290,18 +1290,34 @@ CSS підключено
     };
 
     activeGenerationRef.current = activeGeneration;
+    let lastPersistedChars = 0;
+    let lastCheckpointAt = Date.now();
+    let persistenceQueue: Promise<void> = Promise.resolve();
+
     async function persistAssistantMessage(content: string) {
-      try {
-        await invoke("update_message", {
-          messageId: savedAssistant.id,
-          content,
-          promptContent: null,
-          modelUsed: modelToUse,
-          modeUsed: resolvedMode,
-        });
-      } catch (error) {
-        console.error("[Sonne] Не вдалося зберегти відповідь у SQLite:", error);
-      }
+      const snapshot = content;
+      persistenceQueue = persistenceQueue.then(async () => {
+        try {
+          await invoke("update_message", {
+            messageId: savedAssistant.id,
+            content: snapshot,
+            promptContent: null,
+            modelUsed: modelToUse,
+            modeUsed: resolvedMode,
+          });
+          lastPersistedChars = Math.max(lastPersistedChars, snapshot.length);
+          updateAssistant({ visionProgress: "" });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          console.error("[Sonne] Не вдалося зберегти відповідь у SQLite:", error);
+          updateAssistant({
+            visionProgress:
+              "⚠️ Відповідь ще не збережена в історії чату. Sonne повторить спробу під час наступної контрольної точки. " +
+              detail.slice(0, 240),
+          });
+        }
+      });
+      await persistenceQueue;
     }
 
 
@@ -2756,6 +2772,21 @@ ${batch.analysis.trim()}`,
         // The private thinking channel is intentionally ignored.
         // Only normal response content is displayed.
         queueContent(chunk.message?.content || "");
+
+        // Persist a durable checkpoint periodically without writing every token.
+        // Flush only when the byte-independent character threshold or time
+        // threshold is reached; SQLite writes are serialized by persistenceQueue.
+        if (
+          pendingContent.length >= 2048 ||
+          Date.now() - lastCheckpointAt >= 3000
+        ) {
+          flushPendingContent();
+          const checkpointContent = extractAnswer(rawFull);
+          if (checkpointContent.length > lastPersistedChars) {
+            lastCheckpointAt = Date.now();
+            void persistAssistantMessage(checkpointContent);
+          }
+        }
       }
 
       if (activeGeneration.cancelled) {
