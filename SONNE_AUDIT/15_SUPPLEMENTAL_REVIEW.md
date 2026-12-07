@@ -104,3 +104,20 @@ Reviewed code-fence parsing, inline formatting, headings, blockquotes, tables, l
 ## 7. Updated audit status
 
 The canonical finding inventory now has two supplemental findings beyond the historical 28: F-032 and F-033. The full repository audit remains OPEN. Remaining path-level review and runtime validation gaps must be closed before the final report and remediation roadmap are declared authoritative.
+
+
+## 8. Primary frontend Vision path — cross-layer revalidation of F-032
+
+The initial F-032 review identified the Agent Runtime Vision worker. Reviewing the actual user-facing full-document-analysis path in `src/App.tsx` and its shared Ollama client found a second, directly invoked Vision path that is more immediately relevant to the observed long wait:
+
+- `src/App.tsx:1980–2300` enumerates embedded image assets for the exact current/historical attachment versions, then processes `visionAssets` in a sequential `for...of` loop.
+- `src/ollamaClient.ts:249–318` gives every `createVisionDescription` call an independent 120,000 ms timeout and uses the frontend Ollama interactive lease.
+- `src/App.tsx:2140–2200` reads one image, invokes Vision, persists the description immediately, then advances to the next asset. The progress update for the asset occurs after its processing attempt.
+- `src/App.tsx:2185–2195` explicitly rethrows a 120-second Vision timeout, aborting the enclosing full-document analysis rather than recording it as an ordinary per-asset failure and continuing.
+- The frontend path therefore has no batch-wide deadline or per-asset parallelism. Five sequential requests each reaching the 120-second limit can account for approximately 600 seconds before the overall operation fails. This is a direct source-level explanation compatible with the user's reported duration, but the exact failing import/run logs have not been provided, so causal attribution remains unproven.
+- The same App.tsx path records detailed `perAssetTimings` and logs a `[Sonne Vision] Batch performance` object only after the loop reaches its end. A thrown timeout bypasses that final batch log, leaving incomplete diagnostics for the failed batch.
+- This frontend path differs from the Agent Runtime Vision path: Agent Runtime also has sequential per-image 120-second requests, but its outer task-step retry loop classifies timeout errors as retryable and can rerun the whole Vision step up to the persisted attempt limit. The frontend direct path does not use that worker retry loop.
+
+**Updated F-032 mechanism:** Two independent production paths serialize per-image Vision calls with 120-second per-call deadlines. The frontend full-document-analysis path can accumulate those deadlines and then fail the whole operation on a timeout. The Agent Runtime path adds an outer retry mechanism that can repeat earlier work after a later asset fails. Both paths persist successful asset descriptions individually, but their retry/cache behavior differs and must be tested separately.
+
+**Required verification to attribute the user's exact 600-second failure:** obtain the failed task's timestamps/status events and the console entries around `[Sonne Vision]`, `[Sonne Agent]`, and the final Ollama/IPC error. Until those logs are available, F-032 is a confirmed architectural timing/retry defect, not a confirmed explanation of a specific recorded run.
