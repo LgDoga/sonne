@@ -192,7 +192,7 @@ Reviewed `.github/workflows/agent-runtime.yml`, `.github/workflows/macos-check.y
 
 ## 11. Audit status update
 
-The supplemental register now includes F-032 through F-036. All 77 tracked application source/test/configuration paths in the current inventory are either referenced in the prior stage reports or have now been individually opened during this supplemental pass. This is path-level traceability, not a claim that every test scenario or runtime branch has been executed. External dependency internals, generated bundles, binary resources, full packaged-app behavior, and real-document import remain separate validation items.
+The supplemental register now includes F-032 through F-037. All 77 tracked application source/test/configuration paths in the current inventory are either referenced in the prior stage reports or have now been individually opened during this supplemental pass. This is path-level traceability, not a claim that every test scenario or runtime branch has been executed. External dependency internals, generated bundles, binary resources, full packaged-app behavior, and real-document import remain separate validation items.
 
 
 ## 12. Full-document Map-Reduce duration path — 600-second symptom correlation
