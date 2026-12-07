@@ -14,11 +14,14 @@ export function createMastraRuntime(dataDirectory: string, hostBridge: HostBridg
       url: getMastraDatabaseUrl(dataDirectory),
     }),
     gateways: { localOllamaGateway: getLocalGateway() },
+    // SQLite agent_tasks is the canonical execution ledger. Mastra's
+    // generic boot recovery must not restart workflow runs before Rust has
+    // reconciled their task status, cancellation flag, and task scope.
+    // App startup explicitly resumes only tasks returned by
+    // list_recoverable_agent_tasks.
     recovery: {
-      workflows: "auto",
+      workflows: "off",
       workflowConcurrency: 1,
-      workflowScanIntervalMs: 15_000,
-      workflowGraceMs: 2_000,
     },
     agents: { supervisorAgent },
     workflows: {

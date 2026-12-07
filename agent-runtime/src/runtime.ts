@@ -569,7 +569,8 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
   const activeTaskCancellations = new Map<string, (reason: string) => Promise<void>>();
   const mastra = createMastraRuntime(dataDirectory, hostBridge);
   await mastra.startWorkers();
-  await mastra.restartAllActiveWorkflowRuns();
+  // Recovery is deliberately driven by canonical SQLite task records from
+  // the Tauri host, never by Mastra's independent workflow snapshot scan.
   let workersStopped = false;
   const stopMastraWorkers = async () => {
     if (workersStopped) return;
