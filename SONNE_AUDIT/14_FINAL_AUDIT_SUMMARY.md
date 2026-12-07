@@ -27,14 +27,14 @@ This is a source-based audit, not a release-readiness claim. No full application
 
 ## 2. Finding inventory and severity
 
-After duplicate consolidation and Stage 15 supplements, the register contains **33 canonical active findings**:
+After duplicate consolidation and Stage 15 supplements, the register contains **34 canonical active findings**:
 - **P1 — High:** 4
-- **P2 — Medium:** 27
+- **P2 — Medium:** 28
 - **P3 — Low:** 2
 - **P0 — Critical:** 0 identified
 
 Status among canonical active findings:
-- **CONFIRMED:** 30
+- **CONFIRMED:** 31
 - **PROVISIONAL:** 3 (F-006, F-010, F-031)
 
 Three historical aliases are retained as `MERGED`, not counted separately:
@@ -54,6 +54,7 @@ This table is ordered by severity P3 → P2 → P1 and approximately by implemen
 | F-033 | P2 / CONFIRMED source race | Concurrent archive previews can mismatch displayed content and selected source path | Bind preview state to request and entry identity; cancel stale requests |
 | F-035 | P2 / CONFIRMED | CI does not run complete validation matrix on active source branches | Require full root + Agent Runtime + Rust matrix on supported branches |
 | F-036 | P2 / CONFIRMED | Agent Runtime CI automatically commits and pushes Rust formatting changes | Make formatting CI read-only and remove unnecessary write permission |
+| F-037 | P2 / CONFIRMED source behavior | Full-document Map-Reduce has per-request timeouts but no total deadline or fine-grained progress | Add overall/document budgets, Map/Reduce progress and resumable partial-result reporting |
 
 | F-006 | P2 / PROVISIONAL | Native file picker does not activate frontend import guard | Verify native dialog concurrency; add a shared busy/guard lifecycle if needed |
 | F-007 | P2 / CONFIRMED | Preview document search is not cancelled when pane closes | Propagate AbortSignal/cancel request and test close/unmount cleanup |
@@ -160,16 +161,17 @@ The sequence below is the recommended order for fixing the project safely. It de
 
 ### Phase F — Complete core navigation, preview lifecycle and performance work
 
-**Findings:** F-007, F-023, F-024, F-025, F-026, F-001, F-006, F-033.
+**Findings:** F-007, F-023, F-024, F-025, F-026, F-001, F-006, F-033, F-037.
 
 1. Cancel preview retrieval on close/unmount and test that no stale UI update occurs.
 2. Bind archive preview content to the exact selected entry/request so stale asynchronous completions cannot be attributed to another archive entry.
-3. Add persisted-chat selection/reopen navigation.
-4. Batch attachment hydration during startup.
-5. Reduce streaming transcript rescans and isolate incremental message rendering.
-6. Reduce aggregate binary asset copies and benchmark peak memory.
-7. Verify native picker concurrency and only then finalize F-006.
-8. Refactor App.tsx into bounded services/hooks after behavioral contracts are covered by tests.
+3. Add fine-grained Map/Reduce progress, total analysis budgets and resumable partial-result reporting for multi-document summaries.
+4. Add persisted-chat selection/reopen navigation.
+5. Batch attachment hydration during startup.
+6. Reduce streaming transcript rescans and isolate incremental message rendering.
+7. Reduce aggregate binary asset copies and benchmark peak memory.
+8. Verify native picker concurrency and only then finalize F-006.
+9. Refactor App.tsx into bounded services/hooks after behavioral contracts are covered by tests.
 
 **Exit criteria:** Older chats reopen reliably; preview work cancels cleanly; startup IPC count and memory scale with batches rather than message count; streaming cost is incremental; native picker behavior is deterministic; refactoring does not change workflow semantics.
 
@@ -251,11 +253,11 @@ No source code, dependency manifest, lockfile, Tauri configuration, database sch
 
 ## 8. Stage 15 supplemental findings and audit limitations
 
-The supplemental review added F-032–F-036 and opened additional source files that were not path-enumerated in the original stage reports. The active inventory is now 33 findings: 4 P1, 27 P2, 2 P3; 30 source-confirmed and 3 provisional. The three historical merged aliases remain unchanged.
+The supplemental review added F-032–F-037 and opened additional source files that were not path-enumerated in the original stage reports. The active inventory is now 34 findings: 4 P1, 28 P2, 2 P3; 31 source-confirmed and 3 provisional. The three historical merged aliases remain unchanged.
 
-The 600-second symptom has a plausible source-level mechanism: the user-facing full-document-analysis path in `src/App.tsx` processes embedded images sequentially, while each `createVisionDescription` call in `src/ollamaClient.ts` has a 120-second timeout. Five consecutive image calls reaching that timeout can accumulate approximately 600 seconds before the enclosing operation fails. The separate Agent Runtime Vision path has the same per-image timeout and an outer retry loop that can repeat already completed work. This is a confirmed architectural risk, but the exact user's failed run has not been reproduced from logs; do not present this as proven causation for a particular import.
+The 600-second symptom has two independently confirmed source-level timing paths. First, explicit Vision analysis processes embedded images sequentially with a 120-second timeout per image (F-032); five timed-out images can accumulate approximately 600 seconds. Second, full-document Map-Reduce processes attached documents and model groups sequentially, also with a 120-second timeout per model call and no total analysis deadline (F-037); five timed-out model calls can likewise accumulate approximately 600 seconds. The exact user's failed run has not been reproduced from logs. F-037 applies to full-document summary/analysis requests, not background extraction alone. Do not present either mechanism as proven causation for a particular import.
 
-Stage 15 also confirmed an archive preview stale-result race (F-033), stale architecture/model documents (F-034), incomplete CI branch/matrix coverage (F-035), and CI branch mutation through automatic formatting commits (F-036).
+Stage 15 also confirmed an archive preview stale-result race (F-033), stale architecture/model documents (F-034), incomplete CI branch/matrix coverage (F-035), CI branch mutation through automatic formatting commits (F-036), and missing overall progress/deadline for Map-Reduce (F-037).
 
 ### Remaining validation required before implementation sign-off
 
