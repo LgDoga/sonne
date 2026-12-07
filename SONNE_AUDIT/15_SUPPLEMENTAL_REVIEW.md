@@ -193,3 +193,30 @@ Reviewed `.github/workflows/agent-runtime.yml`, `.github/workflows/macos-check.y
 ## 11. Audit status update
 
 The supplemental register now includes F-032 through F-036. All 77 tracked application source/test/configuration paths in the current inventory are either referenced in the prior stage reports or have now been individually opened during this supplemental pass. This is path-level traceability, not a claim that every test scenario or runtime branch has been executed. External dependency internals, generated bundles, binary resources, full packaged-app behavior, and real-document import remain separate validation items.
+
+
+## 12. Full-document Map-Reduce duration path — 600-second symptom correlation
+
+Reviewing the actual caller in `src/App.tsx` together with `src/documentSummaries.ts` identified another independent long-duration path. This path is especially relevant when the user asks for a full analysis of all newly attached documents.
+
+### F-037 — Full-document Map-Reduce has per-request timeouts but no total deadline or fine-grained progress
+
+- **Category:** AI orchestration / Performance / UX observability
+- **Component:** Full-document analysis and Map-Reduce summary engine
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED source behavior; exact user run not runtime-reproduced.
+- **Evidence:**
+  - `src/App.tsx:1590–1685`: when `fullDocumentSummaryRequest` is true, the frontend iterates `processableAttachments` sequentially and awaits `generateDocumentSummary` for each file. The UI progress is updated before and after each whole document summary, not for each Map/Reduce model request.
+  - `src/documentSummaries.ts:198–245`: each individual model generation has its own 120,000 ms timeout.
+  - `src/documentSummaries.ts:430–495`: Map-stage groups are generated sequentially; each call may take up to 120 seconds.
+  - `src/documentSummaries.ts:506–604`: Reduce stages and groups are also generated sequentially, with a per-request timeout but no overall document deadline.
+  - `src/documentSummaries.ts:164–231`: output-limit recovery recursively bisects groups and may create multiple additional sequential model calls, up to configured depth/part bounds.
+  - `src/App.tsx:1660–1680`: if any document summary fails, the full-document analysis is rejected after collecting the per-file failures; previously persisted summary parts remain in storage for possible reuse.
+- **Mechanism:** A single full-document request can require several sequential Map calls plus Reduce calls per document, and the frontend processes multiple attached documents sequentially. Each individual call can consume up to 120 seconds. Five calls reaching their timeout can therefore produce approximately 600 seconds of apparent AI activity; a large 12-document batch can take longer. Because progress is emitted only at the document boundary, the UI can continue showing the same file-level “forming evidence summary” message throughout multiple model calls.
+- **Impact:** Very long apparent stalls and eventual all-or-nothing failure of the full analysis even though some Map/Reduce parts may already be durably saved. Users cannot distinguish active model generation, a slow stage, repeated adaptive splitting or an impending timeout from the current coarse progress message.
+- **Important distinction:** This is separate from the 120-second per-image Vision path in F-032. File extraction/import and full-document AI analysis are different phases. F-037 applies when the user request is classified as a full-document summary/analysis; it does not prove that background attachment extraction alone runs for 600 seconds.
+- **Recommended direction (audit only):** Add per-document and whole-request time budgets with clear policy; report Map/Reduce stage, group index, elapsed time and last successful checkpoint; preserve resumable partial summaries and surface exactly which documents/stages failed; consider a bounded global queue and explicit continuation rather than silently implying the whole batch is one model request.
+- **Acceptance criteria:** A multi-document request reports progress within each Map/Reduce stage; overall duration and per-call timeouts are bounded/configurable; timeout returns a structured partial result with completed document summaries and durable stage checkpoints; retry resumes only missing/invalid parts; cancellation stops the active Ollama stream and does not discard saved summaries.
+- **Related findings:** F-016, F-020, F-032, F-029.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
