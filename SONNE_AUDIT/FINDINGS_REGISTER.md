@@ -236,6 +236,50 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Last revalidated at source commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
 
+
+| F-011 | Legacy binary Office formats are selectable as document types but have no extraction dispatch | Format support / File Intelligence | Import and extraction dispatch | P2 | CONFIRMED | 04 — File Intelligence | [04_FILE_INTELLIGENCE_AUDIT.md](04_FILE_INTELLIGENCE_AUDIT.md#4-format-support-matrix) |
+| F-012 | OfficeParser chunk-to-section mapper silently caps provenance sections at 900 despite 9,000-section pipeline budget | Data fidelity / Indexing | OfficeParser section mapping | P2 | CONFIRMED | 04 — File Intelligence | [04_FILE_INTELLIGENCE_AUDIT.md](04_FILE_INTELLIGENCE_AUDIT.md#8-findings) |
+
+### F-011 — Legacy binary Office formats are selectable as document types but have no extraction dispatch
+
+- **Category:** Format support / File Intelligence
+- **Component:** Attachment resolution, file-type detection and archive extraction dispatch
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed dispatch mismatch; no runtime fixture execution
+- **Affected files and lines:** `src/attachmentResolver.ts:62–66`; `src/fileReader.ts:84–103`, `112–120`, `132–136`, `1324–1330`.
+- **Technical evidence:** The attachment resolver treats `.doc` as a Word document, `.xls` as a spreadsheet and `.ppt` as a presentation when matching a user request. The actual `FILE_TYPES` dispatch map includes `docx/docm/odt/rtf`, `xlsx/xlsm/ods/csv/tsv`, and `pptx/pptm/odp`, but omits the legacy binary `doc`, `xls`, and `ppt` extensions. `getFileType` therefore rejects these extensions before the OfficeParser path is called. Archive extraction also tests `FILE_TYPES` before it passes an entry to the file extractor, so the same formats are skipped inside ZIP/TAR/GZIP archives.
+- **Trigger / reproduction conditions:** Import a `.doc`, `.xls` or `.ppt` attachment and request extraction/indexing; or place one of those files in a supported archive and index the archive.
+- **Mechanism:** The resolver may select a legacy Office attachment based on requested type, but extraction dispatch has no corresponding type mapping and throws an unsupported-format error. Archive traversal records the entry as unsupported rather than attempting OfficeParser.
+- **Root cause:** Format matching and actual parser dispatch use separate extension inventories that are not aligned.
+- **System impact:** Legacy binary Office files are not supported by the current file extraction pipeline, despite being recognized by the conversational attachment type matcher. These formats are not silently parsed as modern OOXML.
+- **Potential consequences:** User requests targeting previous `.doc/.xls/.ppt` attachments can fail extraction; archive contents in those formats are omitted from indexed document content.
+- **Recommended fix direction (not implementation):** Decide whether legacy binary Office formats are in the product support contract. If yes, verify a local/offline parser path and fixtures for each format, then make resolver, import, archive and extractor support matrices agree. If not, remove misleading type matching and surface explicit unsupported-format diagnostics.
+- **Dependencies / related findings:** Stage 12 dependency compatibility; Stage 11 real-format fixtures; Stage 13 import-to-AI integration.
+- **Acceptance criteria:** Each declared supported extension has a passing real fixture through direct import and archive extraction; unsupported legacy formats fail explicitly and are not presented as supported.
+- **Discovered during:** Stage 4 — File Intelligence System.
+- **Last revalidated at source commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-012 — OfficeParser chunk-to-section mapper silently caps provenance sections at 900 despite 9,000-section pipeline budget
+
+- **Category:** Data fidelity / Indexing
+- **Component:** OfficeParser chunk mapping and document section provenance
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed boundary mismatch; large-document behavior not runtime-reproduced
+- **Affected files and lines:** `src/documentChunking.ts:5`, `20–31`, `43–67`; `src/fileReader.ts:277`, `1540–1644`; backend accepts up to `src-tauri/src/storage/processing.rs:19–20`.
+- **Technical evidence:** The file extraction pipeline declares `INDEX_MAX_SECTIONS = 9_000` and the Rust persistence validator accepts up to 10,000 sections. However, `mapOfficeChunksToIndex` has an independent `MAX_SECTIONS = 900`. When the mapper reaches that limit, `ensure()` returns the current parent key instead of creating the requested page/sheet/slide/heading section, and it emits no warning or truncation diagnostic. The chunk itself is still appended, so text can remain indexed while its intended section relationship is silently flattened to an ancestor (often root).
+- **Trigger / reproduction conditions:** A document whose OfficeParser chunks require more than 900 distinct parent-scoped page/sheet/slide/heading sections, such as a sufficiently large PDF or multi-sheet workbook.
+- **Mechanism:** Section creation stops at 900 while chunk mapping continues. Later chunks are retained but point to a pre-existing parent section; the database persists this supplied section key as-is.
+- **Root cause:** The helper's local section cap was not aligned with the 9,000-section extractor budget and 10,000-section backend validation limit, and the cap path does not report degraded provenance.
+- **System impact:** Text retrieval can still return content, but section titles and page/sheet/slide/heading associations may be missing or incorrect for later document regions. This weakens source navigation and evidence attribution for large documents.
+- **Potential consequences:** AI answers can cite a retrieved chunk's filename and ordinal but lack the expected human-readable section provenance; UI consumers of section relationships cannot reconstruct the original structure from the section foreign key alone.
+- **Recommended fix direction (not implementation):** Align section budgets across mapping, extraction and persistence, or make the mapper return an explicit truncation diagnostic and preserve provenance in a fallback representation. Add a generated test with more than 900 distinct section identities.
+- **Dependencies / related findings:** Stage 5 schema/index persistence; Stage 8 context assembly; Stage 11 large-document regression fixtures; Stage 13 citation/source mapping.
+- **Acceptance criteria:** A fixture producing more than 900 distinct section identities either retains every expected section relationship within the documented cap or returns an explicit, persisted partial-provenance warning; no silent flattening occurs.
+- **Discovered during:** Stage 4 — File Intelligence System.
+- **Last revalidated at source commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
 ## Historical leads awaiting revalidation
 
 The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
