@@ -6,13 +6,13 @@
 - Audited source branch: `fix/agent-coverage-integrity-20261202`
 - Pinned source HEAD: `01672a87985bb4b9a932060cfa4ce68e39a19f9e`
 - Source tree SHA: `dfd1ca8405b68bc4ab4e090f143a12c995e69bc5`
-- Audit coverage: Stages 0–13, baseline through cross-system integration
+- Audit coverage: Stages 0–15, including supplemental source-path, Vision timeout, archive preview, documentation and CI reviews
 - Canonical finding source: `SONNE_AUDIT/FINDINGS_REGISTER.md`
 - Source modifications: none
 
 ## 1. Executive summary
 
-The 13-stage read-only audit is complete. It reviewed the pinned repository source across architecture, frontend, Rust/Tauri backend, document intelligence, database/blob storage, Ollama, Agent Runtime, memory/context, performance, security/reliability, tests/CI, dependencies and end-to-end integration.
+The original 13-stage read-only audit has been supplemented by Stage 15 source-path and cross-layer reviews. The report is updated to include the additional confirmed findings; runtime and packaged-app validation limitations remain explicit. It reviewed the pinned repository source across architecture, frontend, Rust/Tauri backend, document intelligence, database/blob storage, Ollama, Agent Runtime, memory/context, performance, security/reliability, tests/CI, dependencies and end-to-end integration.
 
 Sonne has a substantial local-first implementation: the inspected source includes a Tauri/React desktop shell, Rust-owned SQLite and content-addressed blob storage, local OfficeParser/Tesseract resources, Ollama integration, hybrid FTS5/vector retrieval and a separate Node/Mastra Agent Runtime. Important identity and durability boundaries are deliberately implemented, including immutable attachment versions, transactional turn creation/attachment promotion, scoped document reads, local processing resources and persisted agent task/evidence state.
 
@@ -27,14 +27,14 @@ This is a source-based audit, not a release-readiness claim. No full application
 
 ## 2. Finding inventory and severity
 
-After duplicate consolidation, the register contains **28 canonical active findings**:
+After duplicate consolidation and Stage 15 supplements, the register contains **33 canonical active findings**:
 - **P1 — High:** 4
-- **P2 — Medium:** 23
-- **P3 — Low:** 1
+- **P2 — Medium:** 27
+- **P3 — Low:** 2
 - **P0 — Critical:** 0 identified
 
 Status among canonical active findings:
-- **CONFIRMED:** 25
+- **CONFIRMED:** 30
 - **PROVISIONAL:** 3 (F-006, F-010, F-031)
 
 Three historical aliases are retained as `MERGED`, not counted separately:
@@ -49,6 +49,12 @@ This table is ordered by severity P3 → P2 → P1 and approximately by implemen
 | ID | Severity / status | Finding | Recommended work |
 |---|---|---|---|
 | F-030 | P3 / CONFIRMED | Mammoth is declared but unused | Remove direct dependency after repository-wide reference check; regenerate lockfile and verify DOCX path |
+| F-034 | P3 / CONFIRMED | Product architecture and model specification documents are materially stale | Label historical snapshots; reconcile current architecture/model identifiers |
+| F-032 | P2 / CONFIRMED source behavior | Vision worker serializes per-image 120-second requests and can retry stale batches | Add per-asset durable retry, batch deadline, in-flight progress and cancellation |
+| F-033 | P2 / CONFIRMED source race | Concurrent archive previews can mismatch displayed content and selected source path | Bind preview state to request and entry identity; cancel stale requests |
+| F-035 | P2 / CONFIRMED | CI does not run complete validation matrix on active source branches | Require full root + Agent Runtime + Rust matrix on supported branches |
+| F-036 | P2 / CONFIRMED | Agent Runtime CI automatically commits and pushes Rust formatting changes | Make formatting CI read-only and remove unnecessary write permission |
+
 | F-006 | P2 / PROVISIONAL | Native file picker does not activate frontend import guard | Verify native dialog concurrency; add a shared busy/guard lifecycle if needed |
 | F-007 | P2 / CONFIRMED | Preview document search is not cancelled when pane closes | Propagate AbortSignal/cancel request and test close/unmount cleanup |
 | F-011 | P2 / CONFIRMED | Legacy binary Office types are selectable but have no extraction dispatch | Implement a supported local parser path or disable unsupported types with explicit UI messaging |
@@ -89,10 +95,10 @@ The sequence below is the recommended order for fixing the project safely. It de
 
 ### Phase A — Establish a trustworthy validation baseline
 
-**Findings:** F-005, F-029; supporting coverage for all later phases.
+**Findings:** F-005, F-029, F-035, F-036; supporting coverage for all later phases.
 
 1. Define deterministic offline test commands separately from optional Ollama/model-dependent smoke tests.
-2. Make the root validation gate include Agent Runtime typecheck/build/unit tests and appropriate integration checks.
+2. Make the root validation gate include Agent Runtime typecheck/build/unit tests and appropriate integration checks. Ensure CI runs the full matrix on active branches and cannot silently skip them.
 3. Add frontend integration tests around Tauri IPC contracts and state transitions.
 4. Add shared fixtures/mocks for Rust host bridge, Node JSONL protocol, Ollama and storage boundaries.
 5. Record baseline test/build results on the exact implementation branch before changing lifecycle code.
@@ -101,7 +107,7 @@ The sequence below is the recommended order for fixing the project safely. It de
 
 ### Phase B — Repair Agent Runtime task lifecycle and recovery
 
-**Findings:** F-008, F-009, F-018, F-019, F-016; validation via F-005/F-029.
+**Findings:** F-008, F-009, F-018, F-019, F-016, F-032; validation via F-005/F-029.
 
 1. Define a canonical task state machine and ownership contract between Rust SQLite, Node/Mastra and React.
 2. Replace caller-only timeout behavior with explicit cancel/terminate/acknowledge semantics. Do not clear task scope while the Node operation can still issue host RPCs.
@@ -109,7 +115,8 @@ The sequence below is the recommended order for fixing the project safely. It de
 4. Implement startup reconciliation: match active Mastra runs to canonical Rust task rows, establish an authorized task scope before resume, and restart planning when no recoverable workflow exists.
 5. Restore persisted outputs for completed worker steps into the resumed result contract.
 6. Coordinate Ollama/model scheduling across frontend and Agent Runtime processes.
-7. Add crash injection at planning creation, plan persistence, step claim, worker output persistence, verification, cancellation and timeout boundaries.
+7. Repair Vision batch deadlines/retries: persist per-asset completion, retry only unresolved assets, and expose in-flight progress. Test both the frontend direct Vision path and Agent Runtime Vision path separately.
+8. Add crash injection at planning creation, plan persistence, step claim, worker output persistence, verification, cancellation and timeout boundaries.
 
 **Exit criteria:** Every task after restart either resumes exactly once with valid host scope and original durable outputs, or enters an explicit retryable/terminal state. No orphaned execution continues after cancellation/timeout; the UI receives accurate progress and final results.
 
@@ -153,15 +160,16 @@ The sequence below is the recommended order for fixing the project safely. It de
 
 ### Phase F — Complete core navigation, preview lifecycle and performance work
 
-**Findings:** F-007, F-023, F-024, F-025, F-026, F-001, F-006.
+**Findings:** F-007, F-023, F-024, F-025, F-026, F-001, F-006, F-033.
 
 1. Cancel preview retrieval on close/unmount and test that no stale UI update occurs.
-2. Add persisted-chat selection/reopen navigation.
-3. Batch attachment hydration during startup.
-4. Reduce streaming transcript rescans and isolate incremental message rendering.
-5. Reduce aggregate binary asset copies and benchmark peak memory.
-6. Verify native picker concurrency and only then finalize F-006.
-7. Refactor App.tsx into bounded services/hooks after behavioral contracts are covered by tests.
+2. Bind archive preview content to the exact selected entry/request so stale asynchronous completions cannot be attributed to another archive entry.
+3. Add persisted-chat selection/reopen navigation.
+4. Batch attachment hydration during startup.
+5. Reduce streaming transcript rescans and isolate incremental message rendering.
+6. Reduce aggregate binary asset copies and benchmark peak memory.
+7. Verify native picker concurrency and only then finalize F-006.
+8. Refactor App.tsx into bounded services/hooks after behavioral contracts are covered by tests.
 
 **Exit criteria:** Older chats reopen reliably; preview work cancels cleanly; startup IPC count and memory scale with batches rather than message count; streaming cost is incremental; native picker behavior is deterministic; refactoring does not change workflow semantics.
 
@@ -170,6 +178,7 @@ The sequence below is the recommended order for fixing the project safely. It de
 **Findings:** F-030 plus all remaining open acceptance criteria.
 
 1. Remove unused Mammoth dependency only after repository-wide reference checks; regenerate lockfile and verify DOCX fixtures.
+2. Reconcile stale current-state and model configuration documentation while preserving historical design records (F-034).
 2. Reassess PDF.js asset provenance/version alignment and dependency inventory from Stage 12.
 3. Complete clean-clone install/build and offline packaging verification.
 4. Run macOS Apple Silicon, macOS Intel if supported, Windows and Linux build/runtime matrix.
@@ -238,3 +247,22 @@ No source code, dependency manifest, lockfile, Tauri configuration, database sch
 - Canonical findings and merge map: `FINDINGS_REGISTER.md`
 - Stage checkpoints: `CHECKPOINTS/CHECKPOINT_00_BASELINE.md` through `CHECKPOINT_13_INTEGRATION.md`
 - Final continuation checkpoint: `CHECKPOINTS/CHECKPOINT_14_FINAL_SYNTHESIS.md`
+
+
+## 8. Stage 15 supplemental findings and audit limitations
+
+The supplemental review added F-032–F-036 and opened additional source files that were not path-enumerated in the original stage reports. The active inventory is now 33 findings: 4 P1, 27 P2, 2 P3; 30 source-confirmed and 3 provisional. The three historical merged aliases remain unchanged.
+
+The 600-second symptom has a plausible source-level mechanism: the user-facing full-document-analysis path in `src/App.tsx` processes embedded images sequentially, while each `createVisionDescription` call in `src/ollamaClient.ts` has a 120-second timeout. Five consecutive image calls reaching that timeout can accumulate approximately 600 seconds before the enclosing operation fails. The separate Agent Runtime Vision path has the same per-image timeout and an outer retry loop that can repeat already completed work. This is a confirmed architectural risk, but the exact user's failed run has not been reproduced from logs; do not present this as proven causation for a particular import.
+
+Stage 15 also confirmed an archive preview stale-result race (F-033), stale architecture/model documents (F-034), incomplete CI branch/matrix coverage (F-035), and CI branch mutation through automatic formatting commits (F-036).
+
+### Remaining validation required before implementation sign-off
+
+- The actual 12-file corpus has not been imported through the running app in this audit; it is reserved as a regression suite after the architecture fixes.
+- No live Ollama timing/failure campaign has measured the 120-second Vision timeout or reproduced the exact 600-second failure.
+- No real Rust HostBridge + Node Agent Runtime + SQLite document-analysis end-to-end run has been executed; the existing local smoke uses synthetic in-memory host fixtures.
+- Crash injection, concurrent multi-window/process behavior, hostile archive and JSONL frame fuzzing, packaged macOS Apple Silicon run, Windows validation, and offline network-denial checks remain outstanding.
+- The source baseline is pinned to `01672a87985bb4b9a932060cfa4ce68e39a19f9e`; re-pin and compare the live source HEAD before implementation.
+
+This report is the current source-based audit and dependency-aware remediation roadmap. The implementation roadmap can now be planned against the 33-finding inventory, while the listed runtime/release checks remain explicit acceptance gates rather than silently assumed passes.
