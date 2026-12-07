@@ -251,6 +251,23 @@ mod tests {
         scheduler.release("frontend", &token).unwrap();
     }
 
+
+    #[test]
+    fn expired_lease_is_reclaimed_and_renewal_requires_the_exact_owner() {
+        let scheduler = OllamaScheduler::default();
+        let token = scheduler.acquire("renderer".into(), "old".into(), Priority::Interactive, Duration::from_secs(1)).unwrap();
+        assert!(scheduler.renew("other-renderer", &token).is_err());
+        {
+            let (lock, _) = &*scheduler.inner;
+            let mut state = lock.lock().unwrap();
+            state.active.as_mut().unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        let next = scheduler.acquire("agent-runtime".into(), "new".into(), Priority::Agent, Duration::from_secs(1)).unwrap();
+        assert!(scheduler.release("renderer", &token).is_err());
+        scheduler.renew("agent-runtime", &next).unwrap();
+        scheduler.release("agent-runtime", &next).unwrap();
+    }
+
     #[test]
     fn queued_request_can_be_cancelled_without_acquiring_the_lease() {
         let scheduler = OllamaScheduler::default();
