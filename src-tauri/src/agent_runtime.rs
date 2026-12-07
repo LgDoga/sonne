@@ -29,9 +29,15 @@ struct RuntimeShared {
     next_id: AtomicU64,
 }
 
+struct RuntimeProcess {
+    child: Mutex<Child>,
+    shared: Arc<RuntimeShared>,
+}
+
+#[derive(Clone)]
 pub struct AgentRuntimeService {
     shared: Arc<RuntimeShared>,
-    child: Mutex<Child>,
+    process: Arc<RuntimeProcess>,
 }
 
 impl AgentRuntimeService {
@@ -94,10 +100,12 @@ impl AgentRuntimeService {
         Self::spawn_stdout_reader(app.clone(), Arc::clone(&shared), stdout);
         Self::spawn_stderr_reader(stderr);
 
-        Ok(Self {
-            shared,
+        let process = Arc::new(RuntimeProcess {
             child: Mutex::new(child),
-        })
+            shared: Arc::clone(&shared),
+        });
+
+        Ok(Self { shared, process })
     }
 
     fn spawn_stdout_reader(
@@ -299,6 +307,7 @@ impl AgentRuntimeService {
     ) -> Result<Value, String> {
         {
             let mut child = self
+                .process
                 .child
                 .lock()
                 .map_err(|_| "Agent Runtime process lock is poisoned".to_string())?;
@@ -501,34 +510,48 @@ fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> 
 }
 
 #[tauri::command]
-pub fn agent_runtime_health(service: State<'_, AgentRuntimeService>) -> Result<Value, String> {
-    service.health()
-}
-
-#[tauri::command]
-pub fn agent_runtime_probe_tool_calling(
+pub async fn agent_runtime_health(
     service: State<'_, AgentRuntimeService>,
 ) -> Result<Value, String> {
-    service.probe_tool_calling()
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.health())
+        .await
+        .map_err(|error| format!("Agent Runtime health worker failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn agent_runtime_start_task_planning(
+pub async fn agent_runtime_probe_tool_calling(
+    service: State<'_, AgentRuntimeService>,
+) -> Result<Value, String> {
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.probe_tool_calling())
+        .await
+        .map_err(|error| format!("Agent Runtime probe worker failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn agent_runtime_start_task_planning(
     service: State<'_, AgentRuntimeService>,
     task_id: String,
 ) -> Result<Value, String> {
-    service.start_task_planning(&task_id)
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.start_task_planning(&task_id))
+        .await
+        .map_err(|error| format!("Agent Runtime planning worker failed: {error}"))?
 }
 
 #[tauri::command]
-pub fn agent_runtime_execute_task(
+pub async fn agent_runtime_execute_task(
     service: State<'_, AgentRuntimeService>,
     task_id: String,
 ) -> Result<Value, String> {
-    service.execute_task(&task_id)
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.execute_task(&task_id))
+        .await
+        .map_err(|error| format!("Agent Runtime execution worker failed: {error}"))?
 }
 
-impl Drop for AgentRuntimeService {
+impl Drop for RuntimeProcess {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
             match child.try_wait() {
@@ -540,7 +563,7 @@ impl Drop for AgentRuntimeService {
                 Err(_) => {}
             }
         }
-        Self::fail_pending(
+        AgentRuntimeService::fail_pending(
             &self.shared,
             "Agent Runtime service is shutting down.".into(),
         );
