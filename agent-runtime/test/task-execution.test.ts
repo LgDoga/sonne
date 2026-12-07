@@ -17,7 +17,21 @@ function makePlan(kinds: Array<"document" | "vision" | "data" | "archive" | "ver
   };
 }
 
-function fakeHost(options: { images?: number; described?: number; visionDescribed?: number; failed?: number } = {}) {
+function fakeHost(options: {
+  images?: number;
+  described?: number;
+  visionDescribed?: number;
+  failed?: number;
+  steps?: Array<{
+    stepId: string;
+    stepKey: string;
+    workerKind: string;
+    status: string;
+    output: unknown;
+    attemptCount: number;
+    maxAttempts: number;
+  }>;
+} = {}) {
   const calls: Array<{ method: HostMethod; params: Record<string, unknown> }> = [];
   let nextStep = 0;
   const coverage = {
@@ -41,7 +55,7 @@ function fakeHost(options: { images?: number; described?: number; visionDescribe
             imageAssets: [],
             archiveEntryCount: 0, archiveIncompleteCount: 0,
           }],
-          steps: [],
+          steps: options.steps ?? [],
           coverage,
         };
       } else if (method === "inventory_task_document_coverage") {
@@ -113,6 +127,97 @@ test("executes the persisted plan with real worker dispatch and completes verifi
   const finalStatus = calls.filter((call) => call.method === "set_agent_task_status")
     .at(-1)?.params.status;
   assert.equal(finalStatus, "completed");
+});
+
+
+test("restores exact persisted document and data outputs without rerunning completed workers", async () => {
+  const documentOutput = {
+    chunksAnalyzed: 2,
+    batches: [
+      { documentId: "doc-1", firstOrdinal: 0, lastOrdinal: 0, chunkCount: 1, analysis: "Persisted document analysis [chunk:chunk-1]." },
+      { documentId: "doc-1", firstOrdinal: 1, lastOrdinal: 1, chunkCount: 1, analysis: "Persisted second batch [chunk:chunk-2]." },
+    ],
+  };
+  const dataOutput = {
+    chunksAnalyzed: 1,
+    batches: [
+      { documentId: "doc-1", firstOrdinal: 2, lastOrdinal: 2, chunkCount: 1, analysis: "Persisted table analysis [chunk:chunk-table]." },
+    ],
+  };
+  const { bridge, calls } = fakeHost({
+    steps: [
+      {
+        stepId: "persisted-document-step",
+        stepKey: "step-document",
+        workerKind: "document",
+        status: "completed",
+        output: documentOutput,
+        attemptCount: 1,
+        maxAttempts: 3,
+      },
+      {
+        stepId: "persisted-data-step",
+        stepKey: "step-data",
+        workerKind: "data",
+        status: "completed",
+        output: dataOutput,
+        attemptCount: 1,
+        maxAttempts: 3,
+      },
+    ],
+  });
+  const executedWorkers: string[] = [];
+  const result = await executePlannedTask(
+    "task-1",
+    makePlan(["document", "vision", "data", "archive", "verification"]),
+    bridge,
+    {
+      workerRunner: async (kind) => {
+        executedWorkers.push(kind);
+        return testWorkerRunner(kind);
+      },
+    },
+  );
+
+  assert.deepEqual(
+    result.outputs.find((output) => output.stepKey === "step-document")?.output,
+    documentOutput,
+  );
+  assert.deepEqual(
+    result.outputs.find((output) => output.stepKey === "step-data")?.output,
+    dataOutput,
+  );
+  assert.ok(!executedWorkers.includes("document"));
+  assert.ok(!executedWorkers.includes("data"));
+  assert.ok(!JSON.stringify(result.outputs).includes('"reused":true'));
+  assert.equal(
+    calls.filter((call) => call.method === "claim_agent_task_step" &&
+      ["persisted-document-step", "persisted-data-step"].includes(String(call.params.stepId))).length,
+    0,
+  );
+});
+
+test("fails closed when a recovered completed step has no persisted output", async () => {
+  const { bridge } = fakeHost({
+    steps: [{
+      stepId: "persisted-document-step",
+      stepKey: "step-document",
+      workerKind: "document",
+      status: "completed",
+      output: null,
+      attemptCount: 1,
+      maxAttempts: 3,
+    }],
+  });
+  await assert.rejects(
+    executePlannedTask(
+      "task-1",
+      makePlan(["document", "vision", "data", "archive", "verification"]),
+      bridge,
+      { workerRunner: testWorkerRunner },
+    ),
+    /Persisted output is missing or invalid for recovered task step step-document/,
+  );
 });
 
 test("retries transient worker failures and persists attempt transitions", async () => {

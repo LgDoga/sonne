@@ -301,7 +301,7 @@ export async function executePlannedTask(
     task: { status: string; cancelRequested: boolean; request: unknown; modelName: string | null };
     steps: Array<{
       stepId: string; stepKey: string; workerKind: string; status: string;
-      attemptCount: number; maxAttempts: number;
+      output: unknown; attemptCount: number; maxAttempts: number;
     }>;
   }>("get_task_execution_manifest", {});
   if (manifestBefore.task.cancelRequested || options.signal?.aborted) throw new Error("Task cancellation requested.");
@@ -327,7 +327,7 @@ export async function executePlannedTask(
     documents: WorkerContext["documents"];
     steps: Array<{
       stepId: string; stepKey: string; workerKind: string; status: string;
-      attemptCount: number; maxAttempts: number;
+      output: unknown; attemptCount: number; maxAttempts: number;
     }>;
     coverage: { expected: number; verified: number; failed: number; unsupported: number; pending: number };
     task: { cancelRequested: boolean };
@@ -395,8 +395,23 @@ export async function executePlannedTask(
     }
     const prior = priorSteps.get(step.key);
     if (prior?.status === "completed" || prior?.status === "skipped") {
+      const restoredOutput = prior.output;
+      if (
+        restoredOutput === null ||
+        typeof restoredOutput !== "object" ||
+        Array.isArray(restoredOutput)
+      ) {
+        throw new Error(
+          "Persisted output is missing or invalid for recovered task step " + step.key,
+        );
+      }
       completedKeys.add(step.key);
-      outputs.push({ worker: step.workerKind, stepKey: step.key, status: prior.status, output: { reused: true } });
+      outputs.push({
+        worker: step.workerKind,
+        stepKey: step.key,
+        status: prior.status,
+        output: restoredOutput,
+      });
       continue;
     }
 
