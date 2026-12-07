@@ -147,3 +147,49 @@ Reviewed current-source documentation and root model instruction files:
 - **Related findings:** F-001, F-029, F-030 and audit coverage traceability.
 - **Discovered during:** Stage 15 — Supplemental Review.
 
+
+
+## 10. CI, integration harness and repository automation review
+
+Reviewed `.github/workflows/agent-runtime.yml`, `.github/workflows/macos-check.yml`, root and Agent Runtime package scripts, Tauri build configuration, capabilities, and all 414 lines of `agent-runtime/scripts/local-smoke.mjs`.
+
+### F-035 — CI workflows do not run the complete validation matrix on the active source branch
+
+- **Category:** CI/CD / Validation coverage
+- **Component:** GitHub Actions branch/path filters and validation scripts
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence:**
+  - `.github/workflows/agent-runtime.yml:4–30` limits push and pull-request branch filters to a fixed set of historical branch names; the audited active source branch `fix/agent-coverage-integrity-20261202` is not included.
+  - `.github/workflows/macos-check.yml:4–14` also limits push/PR branches to a fixed set and omits the active source branch from push and PR target filters.
+  - `package.json:11–15` root `npm run check` runs root tests, frontend build, Rust fmt, Rust tests and cargo check, but not Agent Runtime tests/build/local integration.
+  - `agent-runtime/package.json:14–15` defines Agent Runtime tests/build separately. The Agent Runtime workflow runs those checks but does not run the root `npm test` or root frontend `npm run build` as explicit gates.
+  - The macOS workflow runs root `npm run check` and prepares the Agent Runtime bundle, but does not explicitly run Agent Runtime tests or the local integration smoke.
+- **Impact:** No single required CI workflow guarantees all frontend, Rust, Agent Runtime and cross-boundary tests for every active branch. Regressions can merge or be pushed without the complete matrix being automatically exercised.
+- **Recommended direction (audit only):** Define a single required validation matrix for all supported branches/PRs, or compose explicit reusable workflows so every PR gets root tests/build, Agent Runtime tests/build, Rust fmt/tests/check, and appropriate integration gates. Keep macOS packaging/runtime validation as a separate platform job.
+- **Acceptance criteria:** A pull request against every supported development/release branch runs the agreed complete matrix; branch filters cannot silently exclude active work; CI status checks are required before merge.
+- **Related findings:** F-029 and Stage 11/13 validation gaps.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
+### F-036 — Agent Runtime CI automatically commits and pushes Rust formatting changes
+
+- **Category:** CI/CD / Repository mutation
+- **Component:** `.github/workflows/agent-runtime.yml`
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence:**
+  - `.github/workflows/agent-runtime.yml:37–38` grants `contents: write`.
+  - `.github/workflows/agent-runtime.yml:78–94` runs `cargo fmt` (mutating), and after successful checks automatically stages `src-tauri`, commits any diff and pushes directly to the triggering branch.
+- **Impact:** CI can create and push commits without a human reviewing the exact formatting diff. It can race with concurrent developer pushes or alter a branch after the original commit was reviewed. The workflow's write permission also increases the impact of workflow compromise.
+- **Recommended direction (audit only):** Make formatting verification read-only (`cargo fmt -- --check`) and fail CI on differences; have formatting corrections occur in a reviewed developer/automation PR. Remove `contents: write` unless another narrowly scoped job demonstrably requires it.
+- **Acceptance criteria:** CI does not mutate or push to user branches; formatting drift fails with a clear diagnostic; workflow permissions are read-only by default.
+- **Related findings:** F-029, release integrity and branch protection.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
+### Local integration smoke test scope
+
+`agent-runtime/scripts/local-smoke.mjs` is a real child-process/Ollama/Mastra workflow smoke test, but its task HostBridge is a synthetic in-memory fixture. The smoke test verifies Ollama reachability/model presence, synthetic tool calling, synthetic plan persistence, deterministic execution against mocked coverage, and workflow suspend/restart/resume. It explicitly logs that planning/execution are not real-document tests. It does not import an actual attachment, call the production Rust HostBridge/storage, or exercise OfficeParser/OCR/asset persistence/embedding. This is an important integration coverage boundary, not a defect in the smoke test itself.
+
+## 11. Audit status update
+
+The supplemental register now includes F-032 through F-036. All 77 tracked application source/test/configuration paths in the current inventory are either referenced in the prior stage reports or have now been individually opened during this supplemental pass. This is path-level traceability, not a claim that every test scenario or runtime branch has been executed. External dependency internals, generated bundles, binary resources, full packaged-app behavior, and real-document import remain separate validation items.
