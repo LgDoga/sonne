@@ -170,6 +170,72 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Last revalidated at source commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
 
+| F-008 | Agent Runtime Tauri commands synchronously block the main thread while waiting for the sidecar | Threading / Reliability | Agent Runtime IPC | P1 | CONFIRMED | 03 — Backend | [03_BACKEND_AUDIT.md](03_BACKEND_AUDIT.md#8-findings) |
+| F-009 | Agent execution timeout clears task host scope without cancelling the runtime execution | Agent lifecycle / Reliability | Agent Runtime task execution | P1 | CONFIRMED | 03 — Backend | [03_BACKEND_AUDIT.md](03_BACKEND_AUDIT.md#8-findings) |
+| F-010 | Agent Runtime stdout frame limit is checked after unbounded line allocation | Resource exhaustion / IPC | Agent Runtime JSONL reader | P2 | PROVISIONAL | 03 — Backend | [03_BACKEND_AUDIT.md](03_BACKEND_AUDIT.md#8-findings) |
+
+### F-008 — Agent Runtime Tauri commands synchronously block the main thread while waiting for the sidecar
+
+- **Category:** Threading / Reliability
+- **Component:** Agent Runtime IPC / Tauri command boundary
+- **Severity:** P1 — High
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed call chain plus official Tauri v2 command execution semantics
+- **Affected files and lines:** `src-tauri/src/agent_runtime.rs:353–365`, `401–425`, `503–531`.
+- **Technical evidence:** The four registered Agent Runtime commands (`agent_runtime_health`, `agent_runtime_probe_tool_calling`, `agent_runtime_start_task_planning`, `agent_runtime_execute_task`) are synchronous `pub fn` handlers annotated only with `#[tauri::command]`. They call synchronous service methods. `AgentRuntimeService::request` blocks on `std::sync::mpsc::Receiver::recv_timeout`; configured waits are 10 seconds for health, 130 seconds for tool probe and planning, and 120 seconds for execution. Tauri v2 documentation states that synchronous commands run on the main thread unless explicitly marked `#[tauri::command(async)]`; async commands run on a separate async task.
+- **Trigger / reproduction conditions:** Invoke any Agent Runtime command while the sidecar/model takes time to respond, stalls, or does not respond.
+- **Mechanism:** Tauri enters the synchronous command handler and waits in `recv_timeout` on the main thread for the child process response. During this wait, the main thread cannot service normal WebView/UI work.
+- **Root cause:** Long-lived sidecar IPC was exposed through synchronous Tauri command handlers rather than an asynchronous command boundary.
+- **System impact:** UI can become unresponsive for up to 120–130 seconds on planning/probe/execution paths, or 10 seconds on health checks.
+- **Potential consequences:** Frozen interface, delayed repaint/input, apparent application hang and degraded cancellation/feedback during long agent operations.
+- **Recommended fix direction:** Make the command boundary genuinely asynchronous and ensure blocking channel waits/process I/O are isolated from the UI/main thread (e.g. async command plus a blocking worker boundary). Preserve request correlation, host-bridge task scoping and deterministic shutdown.
+- **Dependencies / related findings:** Frontend progress/cancellation behavior (Stage 2), Agent Runtime orchestration (Stage 7), performance (Stage 9), integration tests (Stages 11 and 13).
+- **Acceptance criteria:** A deliberately delayed sidecar response does not prevent WebView repaint/input or unrelated Tauri commands; all four command paths return bounded, typed results; timeout and cancellation remain observable.
+- **Discovered during:** Stage 3 — Backend, Rust and Tauri.
+- **External reference:** Tauri v2 command documentation — https://v2.tauri.app/develop/calling-rust/ (synchronous commands execute on main thread unless `#[tauri::command(async)]` is used).
+- **Last revalidated at source commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-009 — Agent execution timeout clears task host scope without cancelling the runtime execution
+
+- **Category:** Agent lifecycle / Reliability
+- **Component:** Agent Runtime task execution and Rust host bridge
+- **Severity:** P1 — High
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed cross-process control flow; long-running runtime reproduction not executed
+- **Affected files and lines:** `src-tauri/src/agent_runtime.rs:401–425`; `agent-runtime/src/runtime.ts:288–384`, `739–797`; `agent-runtime/src/index.ts:47–50`, `83–150`.
+- **Technical evidence:** Rust `execute_task` assigns `active_task_id`, waits for `task.execute` with a fixed 120-second `recv_timeout`, and clears `active_task_id` as soon as that request returns, including timeout. The timeout path in `request` removes the pending response and returns an error but sends no cancellation command or signal to the Node runtime. The Node `executeTask` path runs `executePlannedTask` without an overall execution timeout; it iterates the plan's steps and continues to issue task-scoped host requests. The JSONL command queue awaits the active task command before processing the next runtime command.
+- **Trigger / reproduction conditions:** A valid multi-step task takes longer than 120 seconds end-to-end.
+- **Mechanism:** Rust stops waiting and clears the task ID while Node continues the active execution. Subsequent Node host requests are rejected because the Rust host bridge no longer has an assigned active task. The Node error handler also attempts to persist step/task failure through the same now-unscoped bridge, so those updates can be rejected as well. The runtime command queue remains occupied until the task promise settles.
+- **Root cause:** Rust request timeout is treated as completion of the task scope, but is not coupled to cancellation or confirmed termination of the remote operation.
+- **System impact:** Long-running tasks can be interrupted at the host-bridge boundary after the caller has already timed out; task/step state may remain stale (for example, running) until later recovery logic reconciles it.
+- **Potential consequences:** Lost task progress, misleading timeout state, failed checkpoint persistence and delayed ability to start another Agent Runtime command.
+- **Recommended fix direction:** Use an explicit cancellation protocol and task lifecycle acknowledgement. Do not clear the active host scope until the runtime confirms cancellation/completion or the process is terminated/restarted; distinguish caller timeout from operation termination and persist terminal state through a still-valid host context.
+- **Dependencies / related findings:** Agent task leases and recovery (Stage 7), frontend task state (Stage 2), storage persistence (Stage 5), integration and timeout fault-injection tests (Stages 11 and 13).
+- **Acceptance criteria:** A task deliberately exceeding the caller wait budget is either safely cancelled and marked terminal, or continues with its task scope valid and can later complete; no host request is rejected solely because the Rust caller timed out; task/step state is never stranded as running after confirmed termination.
+- **Discovered during:** Stage 3 — Backend, Rust and Tauri.
+- **Last revalidated at source commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-010 — Agent Runtime stdout frame limit is checked after unbounded line allocation
+
+- **Category:** Resource exhaustion / IPC
+- **Component:** Agent Runtime JSONL stdout reader
+- **Severity:** P2 — Medium
+- **Status:** PROVISIONAL
+- **Evidence level:** source-confirmed validation order; exploitability and practical memory impact not measured
+- **Affected files and lines:** `src-tauri/src/agent_runtime.rs:108–125`; `agent-runtime/src/index.ts:25–38`.
+- **Technical evidence:** Rust reads stdout with `BufRead::lines()`, which constructs the complete line before the loop body can inspect `line.len()`. The 8 MiB `MAX_IPC_FRAME_BYTES` rejection occurs only after that allocation. The Node side writes serialized runtime responses and host requests to stdout without a corresponding outbound frame-size check at the write boundary.
+- **Trigger / reproduction conditions:** The sidecar emits a single extremely large JSONL line, whether due to a malformed response, oversized generated result, or runtime defect.
+- **Mechanism:** The reader allocates the entire line before rejecting it, so the nominal 8 MiB frame cap does not bound peak allocation for an incoming line.
+- **Root cause:** Frame-size validation is performed after a line-oriented API has already materialized the full frame.
+- **System impact:** The transport limit does not provide a strict memory bound against oversized sidecar output.
+- **Potential consequences:** Excessive memory allocation or process termination under malformed/oversized IPC output. No successful exploit or observed crash is claimed.
+- **Recommended fix direction:** Use a bounded byte-oriented frame reader that stops once the limit is exceeded, drains/rejects safely, and enforce the same maximum before Node writes frames.
+- **Dependencies / related findings:** Security/reliability (Stage 10), performance (Stage 9), IPC protocol tests (Stage 11).
+- **Acceptance criteria:** Oversized frames are rejected without allocating memory proportional to the entire frame; normal JSONL messages remain correctly correlated; malformed/oversized-frame tests pass.
+- **Discovered during:** Stage 3 — Backend, Rust and Tauri.
+- **Last revalidated at source commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+
 ## Historical leads awaiting revalidation
 
 The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
