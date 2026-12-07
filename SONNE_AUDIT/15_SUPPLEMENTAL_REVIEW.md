@@ -121,3 +121,29 @@ The initial F-032 review identified the Agent Runtime Vision worker. Reviewing t
 **Updated F-032 mechanism:** Two independent production paths serialize per-image Vision calls with 120-second per-call deadlines. The frontend full-document-analysis path can accumulate those deadlines and then fail the whole operation on a timeout. The Agent Runtime path adds an outer retry mechanism that can repeat earlier work after a later asset fails. Both paths persist successful asset descriptions individually, but their retry/cache behavior differs and must be tested separately.
 
 **Required verification to attribute the user's exact 600-second failure:** obtain the failed task's timestamps/status events and the console entries around `[Sonne Vision]`, `[Sonne Agent]`, and the final Ollama/IPC error. Until those logs are available, F-032 is a confirmed architectural timing/retry defect, not a confirmed explanation of a specific recorded run.
+
+
+## 9. Product documentation and model-policy review
+
+Reviewed current-source documentation and root model instruction files:
+- `README.md`, `Core_System_Rules.md`, `Instruction_Hierarchy.md`, `Model_Configuration_Architecture.md`, `Model_Parameters_Specification.md`, `Gemma_Intelligence.md`, `Gemma_Final_Instructions.md`, `Pro_AI_Intelligence.md`, `Pro_AI_Final_Instructions.md`, `Sonne_Voice.md`, `PATCH_NOTES.md`.
+- `docs/MASTER_SPECIFICATION.md`, `docs/AI_WORKING_RULES.md`, `docs/DEVELOPMENT_ROADMAP.md`, `docs/LOCAL_AGENT_FILE_ENGINE_REWRITE.md`, `docs/ARCHITECTURE.md`.
+- `agent-runtime/README.md`, `agent-runtime/THIRD_PARTY_NOTICES.md`.
+
+### F-034 — Product architecture and model specification documents are materially stale against the audited source
+
+- **Category:** Documentation / Configuration governance
+- **Component:** Root specifications and `docs/`
+- **Severity:** P3 — Low
+- **Status:** CONFIRMED
+- **Evidence:**
+  - `docs/MASTER_SPECIFICATION.md` describes durable chats/history as missing and messages as React in-memory only, while the audited source includes Rust/SQLite chat, message, attachment and history storage.
+  - `docs/ARCHITECTURE.md` describes the older architecture: `App.tsx` owns transport and state, messages are lost on restart, no test script exists, and only opener is registered. These statements conflict with the current Rust storage, Ollama client, test scripts, Agent Runtime and current Tauri plugins.
+  - `Model_Configuration_Architecture.md`, `Model_Parameters_Specification.md` and `docs/MASTER_SPECIFICATION.md` identify the base models as `qwen3:30b-a3b` and `gemma3:12b`; current `src/modelRouting.ts` routes through `sonne-pro-ai:latest`, the Qwen3 Instruct model and `sonne-gemma:latest`.
+  - `README.md` documents root test/build commands but does not document the separate Agent Runtime test/typecheck/build/integration checks; the prior Stage 11 report already identifies the root validation-gate omission as F-029.
+- **Impact:** Developers and future agents can make incorrect architectural assumptions, duplicate already implemented features, use stale model identifiers or choose unsafe implementation order. Historical docs can also make the product appear less complete than it is.
+- **Recommended direction (audit only):** Mark historical snapshots with their source commit/date; designate one current architecture/spec source; update current-state claims and model IDs only after the implementation roadmap is approved; link each feature claim to current code/tests. Do not delete historical design decisions.
+- **Acceptance criteria:** No current document describes already implemented persistence/runtime features as absent; current model IDs/roles/parameters match the actual router and Modelfiles; historical documents are clearly labeled; README lists all required deterministic validation commands.
+- **Related findings:** F-001, F-029, F-030 and audit coverage traceability.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
