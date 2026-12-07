@@ -346,6 +346,38 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Discovered during:** Stage 5 — Database and Storage.
 - **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
+
+| F-016 | Agent Runtime Ollama calls bypass the frontend's process-local inference scheduler and model lifecycle tracking | AI integration / Resource scheduling | Cross-process Ollama coordination | P2 | CONFIRMED | 06 — AI & Ollama | [06_AI_OLLAMA_AUDIT.md](06_AI_OLLAMA_AUDIT.md#6-agent-runtime-ollama-path) |
+
+### F-016 — Agent Runtime Ollama calls bypass the frontend's process-local inference scheduler and model lifecycle tracking
+
+- **Category:** AI integration / Resource scheduling
+- **Component:** React Ollama client, Node Agent Runtime, Mastra local gateway and Vision worker
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed architectural boundary; concurrent resource impact not runtime-measured
+- **Scope:** The frontend's FIFO lease, interactive priority reservations, background-yield mechanism and last-model tracking coordinate only calls made through the React process. Agent Runtime is a separate Node child process and makes model requests through its own gateway and direct Vision fetch.
+- **Affected files and lines:**
+  - `src/ollamaClient.ts:47–130, 169–231, 256–430`
+  - `src/App.tsx:1308–1312, 2684–2700`
+  - `src-tauri/src/agent_runtime.rs:20–100`
+  - `agent-runtime/src/config.ts:3–19`
+  - `agent-runtime/src/local-gateway.ts:1–60`
+  - `agent-runtime/src/mastra.ts:1–32`
+  - `agent-runtime/src/runtime.ts:59–80, 122–127, 682–706`
+  - `agent-runtime/src/workers/vision.ts:27–28, 90–125`
+- **Technical evidence:** The frontend module owns an in-memory FIFO promise tail, interactive waiters/active operation counters, interactive session reservations, background operation guard and `lastOllamaModel`. The main chat turn reserves this scheduler for its lifecycle. The Tauri backend starts Agent Runtime as a distinct Node child process. Agent Runtime creates an OpenAI-compatible local Ollama gateway at `127.0.0.1:11434/v1`, used by planning, supervisor, document/data workers and tool-calling probe. Its Vision worker makes a separate raw `fetch` to `127.0.0.1:11434/api/chat`. None of these paths imports or calls the frontend scheduler, and no shared IPC lease with that scheduler is present in the inspected host bridge.
+- **Trigger / reproduction conditions:** A frontend chat/embedding/Vision operation and an Agent Runtime planning, document/data, probe or Vision model request execute concurrently; or another process/client uses Ollama while the frontend believes its local scheduler owns the model.
+- **Mechanism:** The frontend FIFO lease serializes only its own JavaScript calls. The Node child and any other Ollama client are outside that in-memory queue. Each process may request/load a different model, while the frontend's `lastOllamaModel` cannot observe the Agent Runtime model. The frontend's interactive reservation therefore does not reserve the Ollama server globally.
+- **Root cause:** Inference resource coordination and model lifecycle state are implemented as process-local frontend state, while AI inference is also performed by a separate Agent Runtime process and by direct HTTP paths.
+- **System impact:** The application cannot guarantee its stated one-model-at-a-time scheduling invariant across all Sonne inference paths. Concurrent model residency or inference may increase unified-memory pressure and resource contention.
+- **Potential consequences:** Model eviction/reload churn, slower responses, increased RAM/CPU/GPU pressure or resource exhaustion on constrained devices. These consequences are plausible but were not measured in this static audit.
+- **Recommended fix direction (not implementation):** Establish one authoritative cross-process Ollama scheduling/model-lifecycle coordinator, or explicitly redesign the resource policy around server-side model residency and bounded concurrency. Route Agent Runtime and Vision inference through a host-owned request/lease service or a shared IPC protocol; ensure cancellation, lease expiry and process crash release are covered. Avoid assuming a frontend-only mutex can coordinate independent processes.
+- **Dependencies / related findings:** Stage 7 Agent Runtime orchestration; Stage 9 performance/scalability; Stage 11 concurrency and integration tests. Related to F-015 only as a separate model-workflow concern; no shared root cause.
+- **Acceptance criteria:** Tests demonstrate that frontend chat, foreground query embeddings, background embeddings, Agent Runtime planning/document/data inference and Agent Runtime Vision cannot exceed the explicitly chosen global concurrency/residency policy; cancellation and child-process termination release leases; no process maintains stale model-residency state after another process unloads/loads a model.
+- **Discovered during:** Stage 6 — AI and Ollama Integration.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
 ## Historical leads awaiting revalidation
 
 The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
