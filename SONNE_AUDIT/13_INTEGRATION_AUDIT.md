@@ -1,11 +1,11 @@
 # SONNE — Cross-System Integration Audit
 
 - Audit date: 2026-12-07
-- Repository: \`LgDoga/sonne\`
-- Audit branch: \`audit/sonne-full-project-audit\`
-- Audited source branch: \`fix/agent-coverage-integrity-20261202\`
-- Pinned source HEAD: \`01672a87985bb4b9a932060cfa4ce68e39a19f9e\`
-- Source tree SHA: \`dfd1ca8405b68bc4ab4e090f143a12c995e69bc5\`
+- Repository: `LgDoga/sonne`
+- Audit branch: `audit/sonne-full-project-audit`
+- Audited source branch: `fix/agent-coverage-integrity-20261202`
+- Pinned source HEAD: `01672a87985bb4b9a932060cfa4ce68e39a19f9e`
+- Source tree SHA: `dfd1ca8405b68bc4ab4e090f143a12c995e69bc5`
 - Scope: end-to-end chat, attachment, document intelligence, retrieval, Vision, Ollama generation, Agent Runtime, persistence, cancellation, restart/recovery and deletion flows.
 - Method: static cross-reference of frontend, Tauri command registration, Rust storage/runtime host, Node IPC, Mastra workflow and persistence code at the pinned source SHA. Existing findings F-001–F-031 were correlated to avoid duplicates.
 - Execution: no application launch, test, build, model call, database operation, migration, fixture processing or crash injection was performed. All runtime-dependent behavior remains unverified.
@@ -15,7 +15,7 @@
 Sonne's major subsystems are connected through real application paths; this is not merely a set of isolated modules. The normal chat path crosses React state, Tauri IPC, transactional SQLite message/attachment promotion, immutable attachment-version reads, OfficeParser/Tesseract extraction, document chunks/assets, FTS5/sqlite-vec retrieval, Ollama streaming and assistant-message persistence. Comprehensive document requests add Map-Reduce summaries, image Vision and a separate durable Agent Runtime task workflow.
 
 The strongest integration properties are:
-- \`start_turn\` transactionally creates the user message and assistant placeholder while promoting the exact composer attachment references to the new message.
+- `start_turn` transactionally creates the user message and assistant placeholder while promoting the exact composer attachment references to the new message.
 - Extraction and retrieval use immutable attachment identity (chat/reference/version), and backend reads remain scoped to the originating message.
 - The file pipeline persists extracted document records, chunks and asset blobs in Rust-owned SQLite/blob storage; retrieval and Vision consume those persisted records rather than trusting transient UI file names.
 - Embedding failure can degrade to lexical retrieval; search failure has additional exact-version document-read fallbacks.
@@ -34,16 +34,16 @@ No additional finding ID was created: the new cross-system evidence strengthens 
 
 | Concern | Runtime owner / source of truth | Cross-system interface |
 |---|---|---|
-| Chat/message records | Rust \`Storage\` + SQLite | React \`invoke()\` → Tauri commands |
+| Chat/message records | Rust `Storage` + SQLite | React `invoke()` → Tauri commands |
 | Attachment identity | SQLite attachment references and immutable versions | React attachment records; Rust-scoped read commands |
 | Original bytes | Content-addressed blob store | Chunked Tauri reads; archive reads |
-| Extracted document/chunks/assets | Rust SQLite + blob store | \`fileReader.ts\` processing commands; document search/context commands |
+| Extracted document/chunks/assets | Rust SQLite + blob store | `fileReader.ts` processing commands; document search/context commands |
 | OCR and parser execution | Frontend File Engine using local OfficeParser/Tesseract assets | Binary document-asset IPC and extraction persistence |
-| Embeddings and semantic retrieval | Local Ollama + Rust vector index | \`ollamaClient.ts\` and SQLite embedding commands |
-| Conversation context | React context assembly + \`contextManager.ts\` | Bounded prompt sent to Ollama |
+| Embeddings and semantic retrieval | Local Ollama + Rust vector index | `ollamaClient.ts` and SQLite embedding commands |
+| Conversation context | React context assembly + `contextManager.ts` | Bounded prompt sent to Ollama |
 | Agent task/steps/evidence | Rust SQLite task tables | JSONL sidecar host bridge |
 | Agent workflow orchestration | Node/Mastra runtime | Rust↔Node JSON-lines IPC |
-| Final assistant response | SQLite message row; React is transient presentation state | \`update_message\` |
+| Final assistant response | SQLite message row; React is transient presentation state | `update_message` |
 | Local model inference | Ollama loopback endpoint | Browser client / Agent Runtime local gateway |
 
 The separation is generally coherent: SQLite is canonical for chat, attachment, document and agent-task state; Mastra's file-backed store is workflow-runtime state; Ollama is the local inference provider. The main integration risks arise where one subsystem assumes another subsystem has restored state or completed a write.
@@ -52,14 +52,14 @@ The separation is generally coherent: SQLite is canonical for chat, attachment, 
 
 ### 3.1 Application startup and chat restoration
 
-1. Tauri setup resolves the app-data directory and initializes Rust \`Storage\`; database schema and interrupted blob/document-processing recovery run before the service is managed.
+1. Tauri setup resolves the app-data directory and initializes Rust `Storage`; database schema and interrupted blob/document-processing recovery run before the service is managed.
 2. Tauri setup then spawns the Node Agent Runtime sidecar. A missing Node executable or runtime entrypoint is returned as a setup error, so Agent Runtime packaging/startup is currently a dependency of the whole Tauri startup path.
-3. Node initializes the local Mastra store/workers and calls \`restartAllActiveWorkflowRuns()\`.
-4. React independently calls \`list_chats\`, creates a chat if none exists, otherwise restores the first (newest) chat, its messages and composer attachments. It fetches message attachments for each restored message.
+3. Node initializes the local Mastra store/workers and calls `restartAllActiveWorkflowRuns()`.
+4. React independently calls `list_chats`, creates a chat if none exists, otherwise restores the first (newest) chat, its messages and composer attachments. It fetches message attachments for each restored message.
 5. A separate React effect requests up to 25 recoverable agent tasks and attempts to resume them.
 
 **Integration observations**
-- Chat ordering is consistent: Rust \`list_chats\` sorts by \`updated_at DESC\`; React selects \`chats[0]\`.
+- Chat ordering is consistent: Rust `list_chats` sorts by `updated_at DESC`; React selects `chats[0]`.
 - Session-generation guards prevent some stale restore completions from replacing a later chat session.
 - Startup restore failures are caught only to the console; there is no visible retry/recovery state (F-004).
 - Existing chats are stored but the frontend has no switch-to-existing-chat path (F-023).
@@ -71,19 +71,19 @@ The separation is generally coherent: SQLite is canonical for chat, attachment, 
 1. The file attachment UI starts a native picker or drag/drop import.
 2. Rust import commands validate file and batch limits, store source bytes as content-addressed blobs, journal the operation and create attachment-version/reference records.
 3. Import completion is reported asynchronously through Tauri events; the frontend listens for completion/error events.
-4. On send, React calls \`start_turn\`. The Rust transaction validates the chat, optionally rewinds the edited turn, inserts the user message, promotes composer references to that message, creates the assistant placeholder and returns the promoted attachment records.
+4. On send, React calls `start_turn`. The Rust transaction validates the chat, optionally rewinds the edited turn, inserts the user message, promotes composer references to that message, creates the assistant placeholder and returns the promoted attachment records.
 5. Subsequent processing uses the returned immutable attachment identity rather than resolving a same-named file.
 
 **Integration observations**
 - The import event model is correctly distinct from the picker command's immediate return. The UI must rely on the completion event, not treat command acceptance as import completion.
-- The \`start_turn\` transaction prevents a message from being committed without its promoted attachment references (or vice versa).
-- The frontend's two pre-generation \`start_turn\` call sites are outside the main generation error boundary. A rejected Tauri call can escape the event handler without a user-visible failure (F-003).
+- The `start_turn` transaction prevents a message from being committed without its promoted attachment references (or vice versa).
+- The frontend's two pre-generation `start_turn` call sites are outside the main generation error boundary. A rejected Tauri call can escape the event handler without a user-visible failure (F-003).
 - The attachment picker busy-state gap remains provisional as documented in the earlier audit; this stage did not reproduce duplicate native dialogs.
 - Editing a user message reuses the original message's attachments by restoring them to composer purpose before deleting the old turn. The exact references are promoted into the replacement turn.
 
 ### 3.3 Extraction → durable document records → retrieval
 
-1. React waits for \`processStoredAttachment\` on each exact promoted attachment. The shared-operation layer avoids launching a duplicate extraction when the attachment component already started the same work.
+1. React waits for `processStoredAttachment` on each exact promoted attachment. The shared-operation layer avoids launching a duplicate extraction when the attachment component already started the same work.
 2. Stored bytes are read through bounded Tauri chunks. The File Engine dispatches text/code, Office/PDF/EPUB, image OCR and archive paths to the configured local processors.
 3. Extracted document metadata, sections, chunks, spreadsheet inventory, assets and warnings are sent to Rust. Large asset bytes use the framed binary IPC path.
 4. Rust validates document/asset data and persists the document, chunk/index data and asset blobs. Processing and embedding jobs use durable claims/leases and recovery.
@@ -94,7 +94,7 @@ The separation is generally coherent: SQLite is canonical for chat, attachment, 
 - The exact immutable version and message association are propagated across import, extraction, search and fallback reads. This is a strong authorization/provenance invariant.
 - A retrieval hit for one attachment does not suppress fallback for another; the frontend calculates fallback per attachment.
 - Search and direct-read fallbacks improve availability but do not make the result comprehensive. Targeted retrieval can return only selected chunks; full-document requests use a separate all-chunk summary path and reject incomplete summary/context coverage.
-- Existing File Intelligence findings remain relevant at this boundary: legacy \`.doc/.xls/.ppt\` resolution/dispatch mismatch and section provenance truncation (Stage 4); vector numerical risk remains provisional (F-031).
+- Existing File Intelligence findings remain relevant at this boundary: legacy `.doc/.xls/.ppt` resolution/dispatch mismatch and section provenance truncation (Stage 4); vector numerical risk remains provisional (F-031).
 - Document re-extraction versus cached summary invalidation remains a confirmed cross-store consistency problem (F-020).
 - Actual parser fidelity, OCR quality, retrieval ranking and index completeness were not runtime-tested.
 
@@ -124,14 +124,14 @@ For comprehensive analysis of promoted attachments, the observed frontend path i
 1. React resolves model/profile/backend and builds a bounded system/user/history prompt.
 2. The Ollama client serializes local chat requests and exposes abortable streaming; a shared scheduler prioritizes interactive work over background embedding operations.
 3. React appends streamed content to transient UI state, coalescing updates through animation frames.
-4. On normal completion, cancellation or handled generation failure, React calls \`persistAssistantMessage\`, which invokes Rust \`update_message\`.
+4. On normal completion, cancellation or handled generation failure, React calls `persistAssistantMessage`, which invokes Rust `update_message`.
 5. Rust updates the canonical assistant message row transactionally and returns the persisted record.
 
 **Integration observations**
 - The model stream is local and the frontend retains the full displayed conversation separately from reduced model history.
 - Streaming output is not durably checkpointed as it arrives; abrupt exit can lose visible partial output (F-021).
 - Final persistence errors are swallowed by the frontend helper, so UI completion does not prove SQLite durability (F-022).
-- Pre-generation \`start_turn\` failures occur before the main generation try/catch (F-003).
+- Pre-generation `start_turn` failures occur before the main generation try/catch (F-003).
 - The final response is therefore not protected by a single end-to-end state machine with explicit states such as generating, interrupted, saved and unsaved.
 
 ### 3.6 Cancellation, restart, deletion and shutdown
@@ -153,7 +153,7 @@ For comprehensive analysis of promoted attachments, the observed frontend path i
 
 | Boundary | Expected contract | Static result | Existing finding / status |
 |---|---|---|---|
-| React → \`start_turn\` | User turn, assistant placeholder and attachment promotion commit atomically | Implemented in one Rust transaction | Positive |
+| React → `start_turn` | User turn, assistant placeholder and attachment promotion commit atomically | Implemented in one Rust transaction | Positive |
 | Import event → React | UI waits for completion/error event | Listener-based completion path present | Picker guard remains provisional |
 | Attachment → extraction | Exact immutable version is processed once per shared operation | Identity and single-flight coordination present | Positive |
 | Extraction → SQLite | Document/chunks/assets are validated and persisted | Rust validation and persistence path present | Stage 4/5 findings |
@@ -176,12 +176,12 @@ For comprehensive analysis of promoted attachments, the observed frontend path i
 **Updated status: CONFIRMED (source-level cross-system control-flow defect).** The full revalidation and replacement finding text are in the findings register.
 
 Evidence chain:
-- \`src-tauri/src/storage/tasks.rs:2377–2407\` filters recoverable tasks to queued/planning/running/verifying, but adds \`status = 'queued' OR plan_json IS NOT NULL\`. A task in \`planning\` with no persisted plan is therefore excluded from the canonical Rust recovery list.
-- \`src/App.tsx:700–742\` calls that list with limit 25. The frontend explicitly starts planning only for \`queued && !plan\`. For a returned task with status \`planning\` and no plan, it reads the task, sees no plan and breaks; it does not restart planning.
-- \`agent-runtime/src/mastra.ts:14–20\` enables automatic workflow recovery and configures the task-planning workflow.
-- \`agent-runtime/src/runtime.ts\` calls \`mastra.startWorkers()\` and \`mastra.restartAllActiveWorkflowRuns()\` during runtime creation, before any Tauri task-planning command assigns an active task scope.
-- \`src-tauri/src/agent_runtime.rs:174–190\` rejects every Node host request unless \`RuntimeShared.active_task_id\` is set and matches the request's taskId. That field starts as \`None\` and is assigned only around explicit \`start_task_planning\` / \`execute_task\` calls.
-- \`agent-runtime/src/workflows/task-planning.ts:100–128\` begins a planning workflow by calling Rust host methods to read the task and persist runtime/status state. A Mastra workflow automatically resumed during sidecar startup therefore has no valid Rust task scope for these calls.
+- `src-tauri/src/storage/tasks.rs:2377–2407` filters recoverable tasks to queued/planning/running/verifying, but adds `status = 'queued' OR plan_json IS NOT NULL`. A task in `planning` with no persisted plan is therefore excluded from the canonical Rust recovery list.
+- `src/App.tsx:700–742` calls that list with limit 25. The frontend explicitly starts planning only for `queued && !plan`. For a returned task with status `planning` and no plan, it reads the task, sees no plan and breaks; it does not restart planning.
+- `agent-runtime/src/mastra.ts:14–20` enables automatic workflow recovery and configures the task-planning workflow.
+- `agent-runtime/src/runtime.ts` calls `mastra.startWorkers()` and `mastra.restartAllActiveWorkflowRuns()` during runtime creation, before any Tauri task-planning command assigns an active task scope.
+- `src-tauri/src/agent_runtime.rs:174–190` rejects every Node host request unless `RuntimeShared.active_task_id` is set and matches the request's taskId. That field starts as `None` and is assigned only around explicit `start_task_planning` / `execute_task` calls.
+- `agent-runtime/src/workflows/task-planning.ts:100–128` begins a planning workflow by calling Rust host methods to read the task and persist runtime/status state. A Mastra workflow automatically resumed during sidecar startup therefore has no valid Rust task scope for these calls.
 
 Result: the React/Rust recovery route omits planning-without-plan tasks; the Mastra route, if it resumes the run automatically, cannot use the Rust host bridge because no task scope has been restored. The exact timing and Mastra restart result were not reproduced, but neither configured recovery route supplies the required end-to-end task context.
 
@@ -190,7 +190,7 @@ Recommended direction: add a startup reconciliation handshake that enumerates ac
 ### 5.2 Existing high-impact integration findings
 
 - **F-017 (P1, CONFIRMED):** Rust's 120-second execution wait can expire while Node continues. Rust clears the active task scope when the call returns, so later host RPCs from the still-running worker are rejected. This is a timeout/cancellation/scope-lifetime contract failure.
-- **F-019 (P1, CONFIRMED):** Rust returns persisted step outputs in the manifest, but Node's completed-step reuse branch emits only \`{ reused: true }\`. React requires \`batches[].analysis\`; a resumed task can finish verification but fail final answer assembly.
+- **F-019 (P1, CONFIRMED):** Rust returns persisted step outputs in the manifest, but Node's completed-step reuse branch emits only `{ reused: true }`. React requires `batches[].analysis`; a resumed task can finish verification but fail final answer assembly.
 - **F-021 (P2, CONFIRMED):** streamed assistant text is transient until terminal persistence; abrupt exit loses partial output.
 - **F-022 (P2, CONFIRMED):** assistant persistence errors are swallowed, so visible completion can diverge from SQLite.
 - **F-003/F-004 (frontend error boundary):** pre-generation turn creation and startup restore failures are not surfaced through a reliable UI recovery path.
@@ -223,7 +223,7 @@ The principal integration architecture is coherent, but its strongest reliabilit
 4. Assistant streaming and final persistence do not provide an end-to-end durable completion contract (F-021/F-022).
 5. Startup, pre-generation and chat-navigation failures lack complete user-facing recovery paths (F-003/F-004/F-023).
 
-No source, configuration, dependency, database, asset or user-data file was changed. Only audit documentation is being added/updated on \`audit/sonne-full-project-audit\`.
+No source, configuration, dependency, database, asset or user-data file was changed. Only audit documentation is being added/updated on `audit/sonne-full-project-audit`.
 
 ## 8. Recommended implementation order after audit
 
