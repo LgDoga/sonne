@@ -847,3 +847,21 @@ The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDI
 - **Related findings:** F-029 and release integrity.
 - **Discovered during:** Stage 15 — Supplemental Review.
 
+
+| F-037 | Full-document Map-Reduce has per-request timeouts but no total deadline or fine-grained progress | AI orchestration / Performance / UX observability | Full-document analysis pipeline | P2 | CONFIRMED source behavior; exact run not reproduced | 15 — Supplemental Review | [15_SUPPLEMENTAL_REVIEW.md](15_SUPPLEMENTAL_REVIEW.md#12-full-document-map-reduce-duration-path--600-second-symptom-correlation) |
+
+### F-037 — Full-document Map-Reduce has per-request timeouts but no total deadline or fine-grained progress
+
+- **Category:** AI orchestration / Performance / UX observability
+- **Component:** Full-document analysis and Map-Reduce summary engine
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED source behavior; exact user run not runtime-reproduced.
+- **Affected files:** `src/App.tsx:1590–1685`; `src/documentSummaries.ts:164–245, 430–604`.
+- **Technical evidence:** Full-document analysis loops over attached documents sequentially. Each document summary performs sequential Map and Reduce model calls. Each individual call has a 120-second timeout, but the complete document or multi-document operation has no total deadline. Adaptive output-limit splitting can add further model calls. Frontend progress updates occur at document boundaries, not at each Map/Reduce group.
+- **Mechanism:** Five model calls each reaching their 120-second timeout can account for approximately 600 seconds; multi-document analysis can take longer. The user sees the same coarse document-level progress while several sequential model requests execute. If a document fails, the full request returns an error even though prior summary parts may already be durable.
+- **Impact:** Long apparent stalls and eventual full-analysis failure with partially completed summary work.
+- **Recommended fix direction:** Add total request/document budgets, stage/group progress, resumable partial-result reporting and continuation from durable Map/Reduce checkpoints.
+- **Acceptance criteria:** Progress identifies document, stage and group; global/per-document deadlines are bounded; failures return structured partial results; retries reuse valid saved parts and only regenerate missing stages; cancellation terminates the active stream.
+- **Related findings:** F-016, F-020, F-032, F-029.
+- **Discovered during:** Stage 15 — Supplemental Review.
+
