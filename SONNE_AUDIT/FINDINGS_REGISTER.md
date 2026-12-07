@@ -730,3 +730,42 @@ The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDI
 - **Related findings:** F-008, F-009, F-016–F-019, F-027.
 - **Discovered during:** Stage 11 — Testing, CI/CD & Release.
 
+| F-030 | Mammoth is a declared but unused DOCX dependency | Dependencies / Unused dependency | Root npm dependencies | P3 | CONFIRMED | 12 — Dependencies & Libraries | [12_DEPENDENCIES_AUDIT.md](12_DEPENDENCIES_AUDIT.md#13-registered-findings) |
+| F-031 | sqlite-vec 0.1.9 cosine distance has an upstream small-norm numerical risk | Dependency correctness / Vector retrieval | sqlite-vec + embedding boundary | P2 | PROVISIONAL | 12 — Dependencies & Libraries | [12_DEPENDENCIES_AUDIT.md](12_DEPENDENCIES_AUDIT.md#13-registered-findings) |
+
+### F-030 — Mammoth is a declared but unused DOCX dependency
+
+- **Category:** Dependencies / Unused dependency
+- **Component:** Root npm dependencies
+- **Severity:** P3 — Low
+- **Status:** CONFIRMED
+- **Evidence level:** Root manifest/lockfile and application runtime source inspection.
+- **Affected files:** `package.json`, `package-lock.json`, active parser `src/fileReader.ts`.
+- **Technical evidence:** Root manifest declares Mammoth 1.13.0. No Mammoth import or call was found in the inspected frontend/Agent Runtime application source. DOCX processing uses OfficeParser.
+- **Mechanism:** A package is installed and locked without an observed runtime role.
+- **Root cause:** An alternative DOCX parser remains after OfficeParser became the unified parser.
+- **System impact:** Unnecessary dependency graph, installation surface and maintenance/license inventory.
+- **Recommended fix direction:** Remove the direct dependency in a later implementation stage after a final repository-wide reference check; regenerate the lockfile and run clean install/build/tests. Do not add Mammoth as a fallback without a reproduced OfficeParser gap.
+- **Acceptance criteria:** No Mammoth import/call remains or is required; manifest/lockfile no longer include it; DOCX fixtures still pass through OfficeParser; offline build remains successful.
+- **Related findings:** Stage 4 File Intelligence; Stage 11 clean install/build validation.
+- **Discovered during:** Stage 12 — Dependencies & Libraries.
+
+### F-031 — sqlite-vec 0.1.9 cosine distance has an upstream small-norm numerical risk
+
+- **Category:** Dependency correctness / Vector retrieval
+- **Component:** sqlite-vec cosine KNN and Sonne embedding boundary
+- **Severity:** P2 — Medium
+- **Status:** PROVISIONAL
+- **Evidence level:** Upstream issue/reproducer reported; Sonne runtime embedding distribution not measured.
+- **Affected files:** `src-tauri/Cargo.toml`; `src-tauri/src/storage/schema.rs` (cosine vec0 table); `src-tauri/src/storage/processing.rs:2270–2285, 2960–2995`; `src/ollamaClient.ts:330–379`.
+- **Technical evidence:** Upstream issue #324 reports non-finite cosine distances for very small but finite float32 vectors in sqlite-vec 0.1.9. The issue remains open in the inspected upstream state; PR #338 proposing double-precision accumulation was open. Sonne rejects non-finite values and wrong dimensions but does not enforce a minimum vector norm.
+- **Mechanism:** Float32 squared-magnitude accumulation may underflow, producing non-finite cosine distances and incorrect KNN ordering.
+- **Root cause:** Numerical limitation in the pinned vector extension combined with an application boundary that validates finite components but not vector norm.
+- **System impact:** Potentially incorrect semantic retrieval if the configured Ollama embedding model returns vectors in the affected range.
+- **Trigger:** A stored/query vector has finite components but a sufficiently small nonzero L2 norm.
+- **Recommended fix direction:** Measure actual local Ollama embedding norms; add deterministic tiny-vector regression tests; verify finite distances and ordering; consider rejecting near-zero vectors or adopting a stable upstream fix after compatibility testing. Do not switch to an alpha build solely to address this.
+- **Acceptance criteria:** Real model norm distribution is documented; stored/query vectors pass dimension, finite and safe-norm validation; tiny finite vectors cannot silently corrupt KNN ordering; FTS5 fallback remains usable; tests run against exact bundled SQLite/sqlite-vec.
+- **Related findings:** File retrieval, FTS5 fallback, AI context retrieval, Stage 13 integration.
+- **External evidence:** https://github.com/asg017/sqlite-vec/issues/324 ; https://github.com/asg017/sqlite-vec/pull/338
+- **Discovered during:** Stage 12 — Dependencies & Libraries.
+
