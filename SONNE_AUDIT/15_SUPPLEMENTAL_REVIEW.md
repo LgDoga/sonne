@@ -1,0 +1,69 @@
+# SONNE — Supplemental Audit Review (Stage 15)
+
+- Review date: 2026-12-07
+- Documentation branch: `audit/sonne-full-project-audit`
+- Audited source branch: `fix/agent-coverage-integrity-20261202`
+- Pinned source HEAD: `01672a87985bb4b9a932060cfa4ce68e39a19f9e`
+- Review mode: read-only source and test inspection; no product source changes
+- Status: supplemental audit in progress; this document does not declare the whole repository audit complete
+
+## 1. Why this supplement exists
+
+The previous final synthesis marked Stages 0–13 complete, but its own stage reports contain substantial NOT VERIFIED items. A recursive Git tree review also found that the audit documents do not provide explicit path-level review evidence for every tracked text/code/config file. This supplement records additional review and must be extended until all production source/configuration areas have an explicit disposition.
+
+The pinned source branch still points to the audited commit `01672a87985bb4b9a932060cfa4ce68e39a19f9e`; the audit branch points to `4ca9e96655e94ede9b007501fe8264978b7bedb6`. The two branch heads are separate: audit documentation is not product source.
+
+## 2. Repository coverage reconciliation
+
+Recursive Git tree at the pinned source commit:
+- 445 tree entries, 405 tracked files; tree response was not truncated.
+- 149 tracked text/code/config/documentation files matched the supplemental inventory filters (excluding binary assets and vendored resource payloads).
+- 78 of those paths appear explicitly in the existing 14 stage reports; 71 do not appear as exact paths in those reports.
+- This is a documentation traceability measure, not proof that every unmentioned path was never read. The earlier reports often describe components without enumerating every file. The audit is therefore not yet demonstrably file-complete.
+
+High-level areas requiring explicit disposition include root prompt/model policy documents, project documentation, benchmark harnesses, remaining Agent Runtime modules/tests, remaining UI components (functional behavior only; visual polish remains out of scope), and Rust storage/attachment modules.
+
+## 3. New confirmed source finding
+
+### F-032 — Vision worker serializes per-image 120-second requests and retries the entire stale batch
+
+- **Category:** AI orchestration / Performance / Recovery
+- **Component:** Agent Runtime Vision worker and task step retry loop
+- **Severity:** P2 — Medium (confirmed source behavior; user-visible timing not yet runtime-reproduced)
+- **Status:** CONFIRMED (source-level control flow)
+- **Evidence:**
+  - `agent-runtime/src/workers/vision.ts:88–129`: each Ollama Vision request has an independent 120,000 ms timeout.
+  - `agent-runtime/src/workers/vision.ts:132–158`: assets are traversed in a sequential `for...of` loop; each image is fully read and analyzed before the next begins.
+  - `agent-runtime/src/workers/vision.ts:159–175`: evidence is persisted per image, and progress is reported only after the successful image result has been saved.
+  - `agent-runtime/src/runtime.ts:264–267`: timeout/network failures are classified as retryable.
+  - `agent-runtime/src/runtime.ts:403–404`: each task step defaults to three attempts.
+  - `agent-runtime/src/runtime.ts:440–485`: on retryable failure, the worker step is reset and the worker runner is called again.
+  - `agent-runtime/src/runtime.ts:348–359`: the document manifest is loaded once into the worker context before the step loop. A retry receives the same in-memory document/asset metadata snapshot.
+  - `agent-runtime/test/vision-worker.test.ts:7–94`: tests cover one successful image, hash mismatch and empty inventory only; no multi-image timeout, partial-batch retry, persisted-result reuse or progress-latency test.
+  - `agent-runtime/test/task-execution.test.ts:118–142`: retry behavior is tested using an injected generic worker, not the real Vision worker.
+- **Mechanism:** Five sequential images that each reach the per-image timeout can consume approximately 600 seconds in one Vision attempt, excluding image reads and retry delays. A later-image failure causes the outer task-step retry to invoke the whole Vision worker again. Because the retry uses the previously loaded manifest snapshot, evidence saved earlier in the failed attempt is not necessarily reflected in the in-memory `metadata.visionDescription` cache check; completed images can be analyzed again. Progress is emitted only after successful persistence, so the UI may not receive a new Vision progress event during a long-running image request.
+- **Impact:** Long, apparently stalled AI processing; repeated local inference for images whose evidence may already be durable; delayed or failed completion for documents with several embedded images.
+- **Important limitation:** This proves the timeout/retry structure in source. It does not prove that this exact path caused the user's observed 600-second failure. The Rust↔Node 120-second IPC timeout (F-009) is a separate boundary and must be traced together with the actual UI invocation and task logs before attributing a particular run.
+- **Recommended direction (audit only):** Define a bounded batch-level deadline and per-image budget; persist/reload per-asset completion state between attempts; retry only failed assets; emit started/heartbeat/progress events while a model call is in flight; make retry policy aware of model load/unavailability versus transient transport failures; add deterministic tests with multiple assets, a timeout on a later asset, durable earlier evidence, cancellation and retry.
+- **Acceptance criteria:** A multi-image task never silently restarts completed Vision work; each asset has explicit queued/processing/processed/failed/unsupported state; total task duration is bounded and visible; timeout/cancellation stops the corresponding local request; retry resumes only unresolved assets; tests prove this behavior without requiring a live Ollama model.
+- **Related findings:** F-009 (Rust/Node timeout and host-scope lifetime), F-016 (Agent Runtime bypasses frontend Ollama scheduler), F-019 (recovered worker output restoration).
+
+## 4. Additional file reviewed
+
+### `src-tauri/src/storage/attachments.rs`
+
+Reviewed all 699 lines at the pinned source commit:
+- Attachment version creation validates blob existence and uses a transaction.
+- Reference creation validates purpose/message pairing, chat existence, version existence and message/chat ownership.
+- Removal deletes the reference/version/attachment transactionally, then prunes an unreferenced blob.
+- Preview reads bind reference, chat and immutable version identity; file reads occur in `spawn_blocking`.
+- Composer-to-message promotion validates the target message and updates all composer references for the chat in one transaction.
+
+No new confirmed defect is registered from this source review alone. Runtime concurrency, crash-between-DB-commit-and-blob-prune, and multi-process behavior remain covered by the existing Stage 5 NOT VERIFIED limitations.
+
+## 5. Audit status after this supplement
+
+- The previous 28-finding register remains the historical baseline; F-032 is an additional canonical finding.
+- No product code, dependencies, configuration, migrations, user data or generated build artifacts were changed.
+- No document corpus was imported during this review.
+- The complete audit remains OPEN until the remaining production files and all relevant NOT VERIFIED items receive explicit review/disposition, the findings register and final synthesis are reconciled, and the resulting reports are committed to this audit branch.
