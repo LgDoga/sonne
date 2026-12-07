@@ -84,6 +84,7 @@ async function readImage(
 async function describeImage(
   model: string,
   bytes: Uint8Array,
+  hostBridge: HostBridgeClient,
   signal?: AbortSignal,
 ): Promise<string> {
   abortIfNeeded(signal);

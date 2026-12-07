@@ -33,6 +33,7 @@ async function main(): Promise<void> {
   ]);
 
   const hostBridge = createHostBridge({
+    timeoutMs: 180_000,
     send: (event) => {
       process.stdout.write(JSON.stringify(event) + "\n");
     },

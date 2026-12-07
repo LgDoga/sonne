@@ -55,7 +55,13 @@ pub struct OllamaScheduler {
 }
 
 impl OllamaScheduler {
-    fn acquire(
+    pub(crate) fn acquire_request(
+        &self, owner: String, request_id: String, priority: &str, timeout: Duration,
+    ) -> Result<String, String> {
+        self.acquire(owner, request_id, Priority::try_from(priority)?, timeout)
+    }
+
+    pub(crate) fn acquire(
         &self,
         owner: String,
         request_id: String,
@@ -111,7 +117,7 @@ impl OllamaScheduler {
         }
     }
 
-    fn release(&self, owner: &str, token: &str) -> Result<(), String> {
+    pub(crate) fn release(&self, owner: &str, token: &str) -> Result<(), String> {
         let (lock, changed) = &*self.inner;
         let mut state = lock.lock().map_err(|_| "Ollama scheduler lock poisoned")?;
         match state.active.as_ref() {
@@ -125,7 +131,7 @@ impl OllamaScheduler {
         }
     }
 
-    fn cancel_waiting(&self, owner: &str, request_id: &str) -> bool {
+    pub(crate) fn cancel_waiting(&self, owner: &str, request_id: &str) -> bool {
         let (lock, changed) = &*self.inner;
         let Ok(mut state) = lock.lock() else { return false; };
         let before = state.waiters.len();
@@ -135,7 +141,7 @@ impl OllamaScheduler {
         removed
     }
 
-    fn release_owner(&self, owner: &str) {
+    pub(crate) fn release_owner(&self, owner: &str) {
         let (lock, changed) = &*self.inner;
         if let Ok(mut state) = lock.lock() {
             state.waiters.retain(|waiter| waiter.owner != owner);
@@ -149,7 +155,7 @@ impl OllamaScheduler {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AcquireArgs {
+pub struct AcquireArgs {
     owner: String,
     request_id: String,
     priority: String,
@@ -239,4 +245,13 @@ mod tests {
         assert!(scheduler.cancel_waiting("node", "cancel-me"));
         assert!(!scheduler.cancel_waiting("node", "cancel-me"));
     }
+}
+
+#[tauri::command]
+pub fn ollama_scheduler_cancel(
+    scheduler: State<'_, OllamaScheduler>,
+    owner: String,
+    request_id: String,
+) -> bool {
+    scheduler.cancel_waiting(&owner, &request_id)
 }

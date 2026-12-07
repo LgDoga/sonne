@@ -76,7 +76,7 @@ async function runLocalAnalysisWorker(
       "If the provided source batch does not support a conclusion, say so.",
       "Return concise, structured Markdown that can be combined with other batches.",
     ].join("\n"),
-    model: createLocalLanguageModel(context.modelName),
+    model: createLocalLanguageModel(context.modelName, context.hostBridge),
   });
 
   const analyses: Array<{ documentId: string; firstOrdinal: number; lastOrdinal: number; chunkCount: number; analysis: string }> = [];

@@ -13,7 +13,7 @@ export function createMastraRuntime(dataDirectory: string, hostBridge: HostBridg
       id: "sonne-local-agent-runtime",
       url: getMastraDatabaseUrl(dataDirectory),
     }),
-    gateways: { localOllamaGateway: getLocalGateway() },
+    gateways: { localOllamaGateway: getLocalGateway(hostBridge) },
     // SQLite agent_tasks is the canonical execution ledger. Mastra's
     // generic boot recovery must not restart workflow runs before Rust has
     // reconciled their task status, cancellation flag, and task scope.

@@ -64,7 +64,8 @@ pub fn run() {
             app.manage(Mutex::new(storage));
             app.manage(ollama_scheduler::OllamaScheduler::default());
 
-            let runtime = agent_runtime::AgentRuntimeService::spawn(app.handle(), &app_data_dir)
+            let scheduler = app.state::<ollama_scheduler::OllamaScheduler>().inner().clone();
+            let runtime = agent_runtime::AgentRuntimeService::spawn(app.handle(), &app_data_dir, scheduler)
                 .map_err(std::io::Error::other)?;
             app.manage(runtime);
 
@@ -75,6 +76,7 @@ pub fn run() {
             get_runtime_instructions,
             ollama_scheduler::ollama_scheduler_acquire,
             ollama_scheduler::ollama_scheduler_release,
+            ollama_scheduler::ollama_scheduler_cancel,
             agent_runtime::agent_runtime_health,
             agent_runtime::agent_runtime_probe_tool_calling,
             agent_runtime::agent_runtime_start_task_planning,

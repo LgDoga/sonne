@@ -5,6 +5,7 @@ import {
   type ChatResponse,
   type Fetch,
 } from "ollama/browser";
+import { invoke } from "@tauri-apps/api/core";
 import { getOllamaModelsToUnload } from "./ollamaLifecycle";
 
 export type OllamaChatStream = AbortableAsyncIterator<ChatResponse>;
@@ -42,6 +43,51 @@ export function createOperationTimeout(
       parentSignal?.removeEventListener("abort", forwardAbort);
     },
   };
+}
+
+type OllamaPriority = "interactive" | "agent" | "background";
+const OLLAMA_SCHEDULER_OWNER = "frontend-" + crypto.randomUUID();
+
+async function acquireSharedOllamaLease(
+  priority: OllamaPriority,
+  signal?: AbortSignal,
+  timeoutMs = 180_000,
+): Promise<() => void> {
+  if (signal?.aborted) throw new DOMException("Ollama operation cancelled", "AbortError");
+  const requestId = crypto.randomUUID();
+  let abortListener: (() => void) | undefined;
+  const acquire = invoke<string>("ollama_scheduler_acquire", {
+    args: { owner: OLLAMA_SCHEDULER_OWNER, requestId, priority, timeoutMs },
+  });
+  try {
+    const token = signal
+      ? await Promise.race([
+          acquire,
+          new Promise<never>((_, reject) => {
+            abortListener = () => {
+              void invoke("ollama_scheduler_cancel", { owner: OLLAMA_SCHEDULER_OWNER, requestId })
+                .catch(() => undefined);
+              reject(new DOMException("Ollama operation cancelled", "AbortError"));
+            };
+            signal.addEventListener("abort", abortListener, { once: true });
+          }),
+        ])
+      : await acquire;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      void invoke("ollama_scheduler_release", { owner: OLLAMA_SCHEDULER_OWNER, token })
+        .catch((error) => console.error("[Sonne Ollama] Scheduler lease release failed:", error));
+    };
+  } catch (error) {
+    void acquire.then((token) => invoke("ollama_scheduler_release", {
+      owner: OLLAMA_SCHEDULER_OWNER, token,
+    })).catch(() => undefined);
+    throw error;
+  } finally {
+    if (abortListener) signal?.removeEventListener("abort", abortListener);
+  }
 }
 
 // All local Ollama calls share one FIFO lease. This prevents Vision, embeddings,
@@ -196,7 +242,10 @@ export async function createChatStream(
   signal: AbortSignal,
   unloadModelsBefore: string[] = [],
 ): Promise<ActiveOllamaChatStream> {
-  const releaseLease = await acquireInteractiveOllamaLease(signal);
+  const releaseSharedLease = await acquireSharedOllamaLease("interactive", signal);
+  let releaseLease: (() => void) | undefined;
+  try { releaseLease = await acquireInteractiveOllamaLease(signal); }
+  catch (error) { releaseSharedLease(); throw error; }
   const cleanups: Array<() => void> = [];
   let disposed = false;
   const dispose = () => {
@@ -274,7 +323,7 @@ export async function createVisionDescription(
   };
 
   try {
-    releaseLease = await acquireInteractiveOllamaLease(operationTimeout.signal);
+    releaseLease = await acquireSharedOllamaLease("interactive", operationTimeout.signal);
     const client = new Ollama({
       host,
       fetch: createAbortableFetch(operationTimeout.signal, (cleanup) => cleanups.push(cleanup)),
@@ -316,7 +365,7 @@ export async function unloadOllamaModel(
   host: string,
   model: string,
 ): Promise<void> {
-  const releaseLease = await acquireInteractiveOllamaLease();
+  const releaseLease = await acquireSharedOllamaLease("interactive");
   try {
     await requestOllamaModelUnload(host, model);
     if (lastOllamaModel === model) lastOllamaModel = null;
@@ -399,7 +448,7 @@ export async function createBackgroundEmbeddings(
 
   try {
     if (hasInteractiveOllamaWork()) return null;
-    releaseLease = await acquireOllamaLease(operationTimeout.signal);
+    releaseLease = await acquireSharedOllamaLease("background", operationTimeout.signal);
     if (hasInteractiveOllamaWork()) return null;
 
     const client = new Ollama({
