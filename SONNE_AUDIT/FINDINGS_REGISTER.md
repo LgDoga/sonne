@@ -557,6 +557,112 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Discovered during:** Stage 8 — Memory, Context and Conversation History.
 - **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
+
+| F-024 | Streaming flush rescans the full accumulated response and updates the full transcript on every frame | Performance / Frontend | React streaming and transcript rendering | P2 | CONFIRMED | 09 — Performance & Scalability | [09_PERFORMANCE_AUDIT.md](09_PERFORMANCE_AUDIT.md#31-streaming-response-update-path) |
+| F-025 | Chat startup restores attachments through one IPC request per message, fanning out over full history | Performance / Startup | Chat restoration and attachment hydration | P2 | CONFIRMED | 09 — Performance & Scalability | [09_PERFORMANCE_AUDIT.md](09_PERFORMANCE_AUDIT.md#33-startup-history-restoration) |
+| F-026 | Binary asset upload and Rust decode create simultaneous copies of aggregate asset bytes | Performance / Memory | Document binary IPC bridge | P2 | CONFIRMED | 09 — Performance & Scalability | [09_PERFORMANCE_AUDIT.md](09_PERFORMANCE_AUDIT.md#43-binary-asset-upload-and-decode) |
+| F-027 | Agent Runtime incoming line is fully allocated before its 8 MiB frame-size check | Performance / Resource exhaustion | Agent Runtime stdout framing | P2 | PROVISIONAL | 09 — Performance & Scalability | [09_PERFORMANCE_AUDIT.md](09_PERFORMANCE_AUDIT.md#8-agent-runtime-resource-observations) |
+
+### F-024 — Streaming UI repeatedly scans the full accumulated response and re-renders the transcript
+
+- **Category:** Performance / Frontend
+- **Component:** React streaming response update and transcript rendering
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed repeated-work pattern; runtime performance impact not measured
+- **Scope:** Long assistant responses, especially in long chats or with Markdown/code-heavy output.
+- **Affected files and lines:**
+  - `src/App.tsx:1224–1227`
+  - `src/App.tsx:1229–1247`
+  - `src/App.tsx:1250–1281`
+  - `src/App.tsx:177–193`
+  - `src/App.tsx:2724–2759`
+  - `src/App.tsx:2911–2927`
+  - `src/components/ChatMessage.tsx:34–43, 102–109`
+- **Technical evidence:** Stream chunks are coalesced until requestAnimationFrame, which avoids one state update per transport chunk. Each flush appends pending text to rawFull, calls extractAnswer(rawFull), and calls updateAssistant. updateAssistant maps the complete messages array. The component tree maps all messages; ChatMessageItem is not memoized in the inspected source and parses assistant content on render.
+- **Trigger / reproduction conditions:** Long-running generation that produces many visible flushes, especially with a large existing transcript and a growing assistant message.
+- **Mechanism:** Each flush rescans an increasingly large accumulated string and traverses/copies the message array. The parent renders all transcript entries and assistant content parsing can repeat for unchanged messages. Repeated work grows with both response length and transcript size.
+- **Root cause:** Streaming rendering is driven by whole-message state updates and full-transcript rendering rather than delta-local updates and stable unchanged message rendering.
+- **System impact:** Potential increased CPU use, allocation/GC pressure and dropped UI frames for long responses/history. Actual frame drops or user-visible latency have not been measured.
+- **Potential consequences:** Sluggish streaming, delayed input/UI response and degraded usability on resource-constrained devices.
+- **Recommended fix direction (not implementation):** Make response extraction incremental where safe, isolate active-message updates, preserve stable message identities and avoid reparsing unchanged transcript entries. Consider virtualization only after large-history measurements.
+- **Dependencies / related findings:** F-021/F-022 conversation durability; Stage 2 frontend rendering; Stage 13 streaming end-to-end integration.
+- **Acceptance criteria:** Benchmark 1k/10k/50k-character streamed outputs in 10/100/1,000-message histories; record render counts, frame times, CPU and allocations; verify thinking-tag handling, cancellation, final flush, Markdown/code output and chat-session guards; unchanged historical messages should not reparse on every stream flush.
+- **Discovered during:** Stage 9 — Performance & Scalability.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-025 — Chat restore issues one attachment IPC request per stored message
+
+- **Category:** Performance / Startup
+- **Component:** Startup chat restoration and attachment hydration
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed N+1 IPC pattern; runtime latency not measured
+- **Scope:** Restoring chats with many stored messages and/or message attachments.
+- **Affected files and lines:**
+  - `src/App.tsx:617–655`
+  - `src/App.tsx:659–684`
+  - `src-tauri/src/storage/commands.rs:6–11, 133–139`
+- **Technical evidence:** After list_messages returns the stored history, the frontend maps every non-system message and calls list_message_attachments separately for each message through Promise.all. The Rust command locks the shared Mutex<Storage> before querying the attachment rows.
+- **Trigger / reproduction conditions:** Startup restores a chat with M non-system messages.
+- **Mechanism:** The frontend creates M IPC calls and launches them concurrently. Each command competes for the same storage mutex, creating a burst of IPC requests around a serialized storage connection.
+- **Root cause:** Attachment hydration is modeled as a per-message command instead of a batched history read.
+- **System impact:** Startup hydration work and IPC/lock contention grow with message count. No specific latency threshold is claimed.
+- **Potential consequences:** Slow startup/restore for long conversations and increased transient work while the UI waits to display the full restored history.
+- **Recommended fix direction (not implementation):** Provide a bounded batched attachment hydration query keyed by chat/message IDs, or stage loading so the UI can display messages before resolving all attachment metadata. Preserve exact attachment version, ordering and purpose semantics.
+- **Dependencies / related findings:** F-023 inaccessible older chats; Stage 5 storage/query behavior; Stage 13 chat restore and switching.
+- **Acceptance criteria:** Measure 50/250/1,000/5,000-message restore with zero, sparse and dense attachments; compare IPC count, wall time, query count and lock wait; ensure exact attachment/message/version associations and graceful handling of deleted/missing references.
+- **Discovered during:** Stage 9 — Performance & Scalability.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-026 — Binary document asset upload and decode create simultaneous asset-byte copies
+
+- **Category:** Performance / Memory
+- **Component:** Frontend binary IPC encoder and Rust binary document decoder
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed byte-copy operations; peak RSS not measured
+- **Scope:** Extracted documents with embedded image/assets, especially near the 64 MiB aggregate asset limit.
+- **Affected files and lines:**
+  - `src/fileReader.ts:2319–2341`
+  - `src/documentBinaryIpc.ts:11–33`
+  - `src-tauri/src/storage/processing.rs:911–986`
+  - `src-tauri/src/storage/processing.rs:989–1013`
+- **Technical evidence:** The frontend encoder allocates one contiguous payload sized as prefix + JSON header + aggregate asset bytes, then copies each asset into it with payload.set. The Rust decoder deserializes the header and copies each corresponding payload slice into a new Vec using to_vec. The request body is decoded before it is dropped and before the storage worker is spawned. Limits permit up to 64 MiB aggregate assets.
+- **Trigger / reproduction conditions:** A document with one or more embedded assets is uploaded for extracted-document persistence; impact is greatest near the aggregate asset-byte ceiling.
+- **Mechanism:** The frontend payload contains a contiguous copy of all asset bytes. During Rust decoding, individual Vec copies are created while the raw IPC request body is still in scope. The source code therefore allows two representations of the aggregate asset bytes to coexist during decode, in addition to parser-owned buffers and metadata structures.
+- **Root cause:** Binary IPC framing requires a contiguous frontend payload and the decoder materializes owned asset Vecs rather than retaining or streaming slices through the persistence operation.
+- **System impact:** Peak transient memory can be materially higher than the source asset size during the transfer/decode boundary. Exact peak memory depends on WebView/Tauri transport and allocator behavior and has not been measured; do not interpret this as a measured 128 MiB RSS figure.
+- **Potential consequences:** Memory pressure or allocation failure when processing asset-heavy documents on devices with constrained unified memory.
+- **Recommended fix direction (not implementation):** Evaluate streaming/staged asset transfer or ownership/zero-copy alternatives where supported; keep per-asset and aggregate validation, attachment authorization, cancellation and atomic document persistence.
+- **Dependencies / related findings:** Stage 4 asset extraction; Stage 5 blob storage; Stage 10 untrusted binary input; Stage 13 file pipeline integration.
+- **Acceptance criteria:** Measure peak RSS on 16/32/64 MiB aggregate payloads; demonstrate reduced duplicate-byte residency; malformed lengths, count/size limits, cancellation, interrupted transfer and atomic rollback remain safe; no asset bytes are silently omitted.
+- **Discovered during:** Stage 9 — Performance & Scalability.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-027 — Agent Runtime line reader allocates incoming frame before applying the 8 MiB limit
+
+- **Category:** Performance / Resource exhaustion
+- **Component:** Rust Agent Runtime stdout framing
+- **Severity:** P2 — Medium
+- **Status:** PROVISIONAL
+- **Evidence level:** source-confirmed ordering; practical exploitability/runtime impact not verified
+- **Scope:** Incoming newline-delimited frames emitted by the locally spawned Agent Runtime sidecar.
+- **Affected files and lines:**
+  - `src-tauri/src/agent_runtime.rs:22`
+  - `src-tauri/src/agent_runtime.rs:103–153`
+- **Technical evidence:** The stdout reader iterates BufReader.lines(). Each successful item is already an allocated String before the code checks line.len() against MAX_IPC_FRAME_BYTES. The configured limit is 8 MiB. Outgoing requests are separately serialized and checked before writing.
+- **Trigger / reproduction conditions:** Sidecar stdout emits a newline-delimited line substantially larger than 8 MiB, or emits a very long line before the newline.
+- **Mechanism:** The line iterator must read and construct the line String before the application-level length check can reject it. Thus the 8 MiB check limits accepted frames, not the maximum memory allocated while reading an incoming frame.
+- **Root cause:** Frame-size validation occurs after unbounded line materialization instead of during bounded byte reading.
+- **System impact:** A malformed or runaway sidecar response may cause transient memory allocation beyond the intended frame limit. The sidecar is locally spawned, and no reproduction was run.
+- **Potential consequences:** Memory pressure or process termination if an unexpectedly large line is produced.
+- **Recommended fix direction (not implementation):** Use bounded incremental frame reading that stops and drains/rejects once the configured maximum is exceeded; define behavior for missing newline, invalid UTF-8 and oversized frame recovery.
+- **Dependencies / related findings:** Stage 7 Agent Runtime reliability; Stage 10 security/resource-exhaustion review; Stage 13 sidecar host bridge integration.
+- **Acceptance criteria:** Feed a frame exactly at the limit, one byte over, a very large no-newline stream, invalid JSON and invalid UTF-8; verify bounded memory behavior, deterministic rejection, pending-request failure behavior and reader recovery.
+- **Discovered during:** Stage 9 — Performance & Scalability.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
 ## Historical leads awaiting revalidation
 
 The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
