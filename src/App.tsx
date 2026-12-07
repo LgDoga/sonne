@@ -609,6 +609,9 @@ export function App() {
   const [selectedAttachmentId, setSelectedAttachmentId] = useState<string | null>(null);
   const [archiveContextFiles, setArchiveContextFiles] = useState<ArchiveContextItem[]>([]);
   const [chatId, setChatId] = useState<string>("");
+  const [chatRestoreError, setChatRestoreError] = useState<string | null>(null);
+  const [chatRestoreAttempt, setChatRestoreAttempt] = useState(0);
+  const [sendError, setSendError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -636,7 +639,6 @@ export function App() {
 
         const latestChat = chats[0];
         if (!active || startupSession !== chatSessionRef.current) return;
-        setChatId(latestChat.id);
 
         const [storedMessages, composerAttachments] = await Promise.all([
           invoke<Array<{
@@ -686,8 +688,14 @@ export function App() {
         if (!active || startupSession !== chatSessionRef.current) return;
         setMessages(restoredMessages);
         setAttachments(composerAttachments);
+        setChatId(latestChat.id);
+        setChatRestoreError(null);
       } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
         console.error("Не вдалося відновити історію чату:", error);
+        if (active && startupSession === chatSessionRef.current) {
+          setChatRestoreError(detail.slice(0, 500));
+        }
       }
     }
 
@@ -696,7 +704,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [chatRestoreAttempt]);
   useEffect(() => {
     let active = true;
     async function resumeInterruptedAgentTasks() {
@@ -924,8 +932,13 @@ CSS підключено
 
     sendLockRef.current = true;
 
+    setSendError(null);
     try {
       await handleSendInternal();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error("[Sonne] Не вдалося розпочати або завершити хід чату:", error);
+      setSendError(detail.slice(0, 500));
     } finally {
       sendLockRef.current = false;
     }
@@ -2961,6 +2974,22 @@ ${batch.analysis.trim()}`,
             <div ref={bottomRef} />
           </main>
 
+          {chatRestoreError && (
+            <div className="chat-error" role="alert">
+              <span>Не вдалося відновити історію чату: {chatRestoreError}</span>
+              <button
+                type="button"
+                onClick={() => setChatRestoreAttempt((attempt) => attempt + 1)}
+              >
+                Повторити
+              </button>
+            </div>
+          )}
+          {sendError && (
+            <div className="chat-error" role="alert">
+              Не вдалося зберегти або розпочати повідомлення: {sendError}
+            </div>
+          )}
           <ChatInput
             input={input}
             onInputChange={setInput}
