@@ -26,7 +26,7 @@ The following historical IDs remain for traceability but are not separate active
 | F-022 | F-002 | Same swallowed `update_message` failure in the assistant persistence helper; canonical severity remains P1 |
 | F-027 | F-010 | Same incoming JSONL line allocation before size validation; practical impact remains provisional |
 
-**Canonical inventory:** 28 active findings; 25 CONFIRMED, 3 PROVISIONAL; 3 MERGED historical aliases. Severity among active findings: 4 P1, 23 P2, 1 P3, 0 P0. Merged aliases are excluded.
+**Canonical inventory (reconciled 2026-12-07):** 34 active findings; 31 CONFIRMED (including source-confirmed findings whose exact user-visible runtime impact has not been reproduced), 3 PROVISIONAL (F-006, F-010, F-031), and 3 MERGED historical aliases (F-017, F-022, F-027; excluded from active totals). Severity among active findings: 0 P0, 4 P1, 28 P2, 2 P3. The active register rows below contain F-001–F-037 excluding the three merged aliases.
 
 
 | ID | Title | Category | Component | Severity | Status | Audit stage | Detail |
