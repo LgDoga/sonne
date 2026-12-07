@@ -1,28 +1,28 @@
 # CHECKPOINT 13 — Cross-System Integration Audit
 
 - Date: 2026-12-07
-- Repository: \`LgDoga/sonne\`
-- Audit branch: \`audit/sonne-full-project-audit\`
-- Audited source branch: \`fix/agent-coverage-integrity-20261202\`
-- Pinned source HEAD: \`01672a87985bb4b9a932060cfa4ce68e39a19f9e\`
-- Source tree SHA: \`dfd1ca8405b68bc4ab4e090f143a12c995e69bc5\`
-- Report: \`SONNE_AUDIT/13_INTEGRATION_AUDIT.md\`
-- Register: \`SONNE_AUDIT/FINDINGS_REGISTER.md\`
+- Repository: `LgDoga/sonne`
+- Audit branch: `audit/sonne-full-project-audit`
+- Audited source branch: `fix/agent-coverage-integrity-20261202`
+- Pinned source HEAD: `01672a87985bb4b9a932060cfa4ce68e39a19f9e`
+- Source tree SHA: `dfd1ca8405b68bc4ab4e090f143a12c995e69bc5`
+- Report: `SONNE_AUDIT/13_INTEGRATION_AUDIT.md`
+- Register: `SONNE_AUDIT/FINDINGS_REGISTER.md`
 - Method: read-only cross-system source inspection of React, Tauri command registration, Rust storage and Agent Runtime host, Node JSONL protocol, Mastra workflows, document processing and relevant prior audit reports.
 
 ## Components and files checked
 
-- React/application: \`src/App.tsx\`, \`src/fileReader.ts\`, \`src/ollamaClient.ts\`, \`src/contextManager.ts\`, \`src/documentChunking.ts\`, \`src/documentSummaries.ts\`, attachment resolver and UI attachment/preview components.
-- Tauri/bootstrap: \`src-tauri/src/lib.rs\`, \`src-tauri/src/agent_runtime.rs\`.
-- Rust storage: \`src-tauri/src/storage/mod.rs\`, \`records.rs\`, \`commands.rs\`, \`processing.rs\`, \`archive.rs\`, \`tasks.rs\`, schema/reconciliation and blob-related modules.
-- Node runtime: \`agent-runtime/src/index.ts\`, \`protocol.ts\`, \`host-bridge.ts\`, \`runtime.ts\`, \`mastra.ts\`, \`workflows/task-planning.ts\`, workers and tests.
+- React/application: `src/App.tsx`, `src/fileReader.ts`, `src/ollamaClient.ts`, `src/contextManager.ts`, `src/documentChunking.ts`, `src/documentSummaries.ts`, attachment resolver and UI attachment/preview components.
+- Tauri/bootstrap: `src-tauri/src/lib.rs`, `src-tauri/src/agent_runtime.rs`.
+- Rust storage: `src-tauri/src/storage/mod.rs`, `records.rs`, `commands.rs`, `processing.rs`, `archive.rs`, `tasks.rs`, schema/reconciliation and blob-related modules.
+- Node runtime: `agent-runtime/src/index.ts`, `protocol.ts`, `host-bridge.ts`, `runtime.ts`, `mastra.ts`, `workflows/task-planning.ts`, workers and tests.
 - Prior reports correlated: Stages 2–12, especially file intelligence, storage, Ollama, Agent Runtime, memory/context and CI/dependency findings.
 - Canonical source was pinned to the source SHA above; no source branch updates were silently incorporated.
 
 ## End-to-end flows traced
 
 1. App startup → Rust storage initialization/recovery → Node sidecar/Mastra startup → React chat restoration and agent-task recovery.
-2. File picker/drag-drop → import events → content-addressed blob/version/reference persistence → transactional \`start_turn\` promotion.
+2. File picker/drag-drop → import events → content-addressed blob/version/reference persistence → transactional `start_turn` promotion.
 3. Exact immutable attachment read → OfficeParser/Tesseract/archive extraction → document/chunk/asset persistence → embeddings/FTS5/sqlite-vec.
 4. Current/historical attachment resolution → scoped hybrid search → exact-version indexed/direct-read fallback → bounded provenance-labelled model context.
 5. Comprehensive analysis → Map-Reduce summaries → persisted image assets → local Gemma Vision → durable Rust agent task → Mastra planning → leased worker execution → evidence verification → React analysis assembly.
@@ -34,7 +34,7 @@
 
 - GitHub source reads at the pinned SHA and audit-branch report/register reads.
 - No local shell commands or repository modifications.
-- No \`npm test\`, Agent Runtime test/build, \`cargo test\`, \`cargo check\`, frontend build, benchmark or CI workflow was run.
+- No `npm test`, Agent Runtime test/build, `cargo test`, `cargo check`, frontend build, benchmark or CI workflow was run.
 - No application launch, Ollama request, OCR/Vision call, file fixture, database operation, migration, cancellation experiment or crash injection was run.
 
 ## Confirmed findings / changes
@@ -68,4 +68,4 @@ Stage 13 completes the 13-stage technical audit. The next step is a **final audi
 
 ## Exact continuation instruction
 
-Continue from this checkpoint. Read all 13 stage reports, all checkpoints and the complete findings register on \`audit/sonne-full-project-audit\`. Verify that every finding has one canonical ID, consistent severity/status, exact evidence and acceptance criteria; resolve duplicates and contradictions without deleting valid history. Produce the final master audit summary and prioritized remediation plan under \`SONNE_AUDIT/\`, with a table ordered from low-severity/small fixes to critical/large work and a separate recommended dependency-aware implementation order. Keep the source branch read-only and write only audit documentation to the audit branch.
+Continue from this checkpoint. Read all 13 stage reports, all checkpoints and the complete findings register on `audit/sonne-full-project-audit`. Verify that every finding has one canonical ID, consistent severity/status, exact evidence and acceptance criteria; resolve duplicates and contradictions without deleting valid history. Produce the final master audit summary and prioritized remediation plan under `SONNE_AUDIT/`, with a table ordered from low-severity/small fixes to critical/large work and a separate recommended dependency-aware implementation order. Keep the source branch read-only and write only audit documentation to the audit branch.
