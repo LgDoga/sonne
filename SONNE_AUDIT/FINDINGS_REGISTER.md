@@ -280,6 +280,72 @@ Severity: P0 Critical, P1 High, P2 Medium, P3 Low.
 - **Discovered during:** Stage 4 — File Intelligence System.
 - **Last revalidated at source commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
 
+
+| F-013 | Re-indexing or deleting a parent archive leaves nested extracted-document trees orphaned | Storage lifecycle / Archive indexing | Nested archive document lifecycle | P2 | CONFIRMED | 05 — Database & Storage | [05_DATABASE_STORAGE_AUDIT.md](05_DATABASE_STORAGE_AUDIT.md#7-confirmed-findings) |
+| F-014 | Archive nesting limit in code (32) exceeds SQLite nested_depth constraint (2) | Schema / Cross-layer consistency | Archive entry persistence | P2 | CONFIRMED | 05 — Database & Storage | [05_DATABASE_STORAGE_AUDIT.md](05_DATABASE_STORAGE_AUDIT.md#7-confirmed-findings) |
+| F-015 | Missing sqlite-vec rows are detected but embedding batch retrieval skips their existing canonical embeddings | Index consistency / Recovery | Embedding self-repair | P2 | CONFIRMED | 05 — Database & Storage | [05_DATABASE_STORAGE_AUDIT.md](05_DATABASE_STORAGE_AUDIT.md#7-confirmed-findings) |
+
+### F-013 — Re-indexing or deleting a parent archive leaves nested extracted-document trees orphaned
+
+- **Category:** Storage lifecycle / Archive indexing
+- **Component:** Archive document graph, extracted document cache and blob retention
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed lifecycle mismatch; accumulation not runtime-measured
+- **Scope:** Nested archive documents are separate rows in `extracted_documents`; their ownership is represented by `archive_entries.nested_document_id`.
+- **Affected files and lines:** `src-tauri/src/storage/schema.rs:263–284`; `src-tauri/src/storage/archive.rs:157–219`, `417–462`.
+- **Technical evidence:** `archive_entries.document_id` cascades when its parent extracted document is deleted, and `archive_entries.parent_id` cascades for entry trees. However, `archive_entries.nested_document_id` points to `extracted_documents(id)` with `ON DELETE SET NULL`, not ownership cascade. During re-indexing, `create_document` executes `DELETE FROM archive_entries WHERE document_id = ?1` (archive.rs:211–217) before rebuilding the entry graph. This deletes the only parent-entry links to prior nested archive documents but leaves those nested `extracted_documents` rows and their child sections/chunks/assets/embeddings/summary rows intact. Nested archive identity is keyed with an extractor version containing the parent entry ID (`1:<parent-id>`), so rebuilt parent entries use new IDs and create new nested document identities rather than reusing the now-orphaned records.
+- **Trigger / reproduction conditions:** Index an archive containing a nested archive, then re-index the same root archive; or delete a root archive document while nested archive documents exist.
+- **Mechanism:** Deleting parent archive-entry rows does not delete the nested extracted documents they referenced. The nested documents continue referencing their blobs, preventing blob cleanup; their document data is no longer reachable through the rebuilt parent archive tree.
+- **Root cause:** The schema models the nested-document link as nullable reference cleanup (`SET NULL`) while the runtime treats nested archive documents as owned children of archive entries. No explicit orphan-pruning path was found in the inspected storage modules.
+- **System impact:** Repeated re-indexing can accumulate unreachable nested extracted documents, chunks, sections, embeddings, summaries and retained blobs. Parent archive browsing no longer reaches old trees, but storage remains allocated.
+- **Potential consequences:** Unbounded growth proportional to repeated nested-archive re-indexing; stale extraction records remain in the global content cache.
+- **Recommended fix direction (not implementation):** Define explicit ownership and reuse semantics for nested archive documents. Before removing parent entry rows, collect nested document IDs and delete only those no longer referenced by any other archive entry or task/evidence relationship; perform graph cleanup transactionally and then run reference-aware blob cleanup. Alternatively use a stable nested-document identity independent of ephemeral entry IDs.
+- **Dependencies / related findings:** F-014; Stage 9 performance/storage growth; Stage 13 archive lifecycle integration.
+- **Acceptance criteria:** Re-indexing a nested archive repeatedly does not increase unreachable nested-document count; deleting a parent removes only nested documents with no remaining owners; all retained blobs have a live documented owner.
+- **Discovered during:** Stage 5 — Database and Storage.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-014 — Archive nesting limit in code (32) exceeds SQLite nested_depth constraint (2)
+
+- **Category:** Schema / Cross-layer consistency
+- **Component:** Archive entry persistence
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed constraint mismatch; third-level nested fixture not executed
+- **Affected files and lines:** `src-tauri/src/storage/schema.rs:263–284`; `src-tauri/src/storage/archive.rs:16–20`, `273–302`, `417–462`.
+- **Technical evidence:** Runtime declares `MAX_NESTED_ARCHIVE_DEPTH: u8 = 32` and passes `depth + 1` into nested archive processing. Every entry insert writes `i64::from(depth)` to `archive_entries.nested_depth`. The schema CHECK constraint accepts only values between 0 and 2. The third nested archive level attempts to persist an entry with `nested_depth = 3`, which SQLite rejects with a CHECK constraint failure even though the runtime depth guard allows it.
+- **Trigger / reproduction conditions:** A ZIP/TAR/GZIP archive chain deep enough to process an entry at depth 3 or greater.
+- **Mechanism:** Archive traversal reaches a level permitted by the Rust constant but its first persisted entry violates the database constraint; the nested document processing returns an error and the nested archive is marked failed.
+- **Root cause:** The archive depth policy was changed or widened in runtime code without aligning the persisted schema constraint.
+- **System impact:** Effective supported nested archive depth is lower than the advertised/runtime limit. A sufficiently nested archive is only partially indexed and the nested branch fails at the database write boundary.
+- **Potential consequences:** Users receive incomplete archive contents; diagnostics report archive indexing failure rather than a clear configured-depth limit.
+- **Recommended fix direction (not implementation):** Align the schema constraint and runtime limit in one documented policy, including migration for existing databases if the accepted limit changes; add nested fixtures at boundary depths 2, 3 and the configured maximum.
+- **Dependencies / related findings:** F-013; Stage 11 archive regression fixtures; Stage 13 archive-to-document integration.
+- **Acceptance criteria:** The highest accepted depth is identical in runtime and schema; boundary fixtures at limit and limit+1 produce deterministic, explicit outcomes with no unexpected SQLite CHECK failure.
+- **Discovered during:** Stage 5 — Database and Storage.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
+### F-015 — Missing sqlite-vec rows are detected but embedding batch retrieval skips their existing canonical embeddings
+
+- **Category:** Index consistency / Recovery
+- **Component:** Per-document embedding job recovery and sqlite-vec synchronization
+- **Severity:** P2 — Medium
+- **Status:** CONFIRMED
+- **Evidence level:** source-confirmed control-flow mismatch; no runtime database corruption injected
+- **Affected files and lines:** `src-tauri/src/storage/processing.rs:2687–2731`, `2908–2955`, `2958–3075`, `3117–3140`; regression test around `3655–3705`.
+- **Technical evidence:** `reopen_completed_embedding_job_if_incomplete` explicitly treats a missing `document_vectors_nomic` row as incomplete and reopens a completed embedding job (processing.rs:2692–2729). But `get_document_embedding_batch` returns only chunks for which no canonical `embeddings` row exists for the model (2929–2938); it does not select chunks whose canonical embedding exists but whose sqlite-vec row is missing. `save_document_embedding_batch` writes both canonical embedding and vec0 row together (3041–3067), and finalization requires counts for chunks, canonical embeddings and vector rows all to match (3117–3139). The existing test verifies only that a missing vector causes the job to be reopened/claimed; it does not verify that the missing vector can then be rebuilt.
+- **Trigger / reproduction conditions:** A document is marked embedding-complete, then a vector row is absent while the matching `embeddings` row remains (for example, after external/index-level loss or partial legacy state). Beginning indexing reopens the job.
+- **Mechanism:** The reopened worker asks for an embedding batch, but the chunk is excluded because its canonical embedding already exists. No vector is regenerated or reinserted; finalization continues to fail the vector-count check.
+- **Root cause:** Recovery completeness checks both canonical and vector tables, but work selection considers only canonical embedding absence. The self-healing state machine does not include a path to rebuild the secondary index from stored canonical vectors.
+- **System impact:** The semantic index cannot self-heal this inconsistent state through the exposed batch workflow. Affected chunks remain unavailable to vector retrieval; repeated retries can leave the job pending/processing and fail finalization. FTS5 remains available.
+- **Potential consequences:** Partial semantic retrieval and repeated background work without progress when a vec0 row is missing but the canonical embedding is intact.
+- **Recommended fix direction (not implementation):** Add an explicit vector-repair path that reads and validates the persisted float32 vector from `embeddings` and inserts the missing vec0 row, or change the batch contract to return canonical vectors needing only vector-index restoration. Preserve claim ownership and transactionally verify both representations.
+- **Dependencies / related findings:** Stage 6 AI/embedding flow; Stage 9 recovery/performance; Stage 11 index consistency tests; Stage 13 retrieval integration.
+- **Acceptance criteria:** With canonical embedding present and vec0 row absent, a retry restores the vec0 row without requiring a new Ollama embedding call; finalization succeeds only after every chunk has both records; a regression test covers this exact split-brain state.
+- **Discovered during:** Stage 5 — Database and Storage.
+- **Last revalidated at commit:** `01672a87985bb4b9a932060cfa4ce68e39a19f9e`.
+
 ## Historical leads awaiting revalidation
 
 The previous audit artifacts in `docs/TECHNICAL_AUDIT_2026-12-02.md`, `docs/AUDIT_FINDINGS_INDEX_2026-12-02.md` and `docs/AUDIT_CHECKPOINTS_2026-12-02.md` contain many `S*`, `R*`, `C*`, `D*` and `ST*` records. They are not copied into this register as confirmed findings. Each relevant item must be traced against the current source commit, checked for fixes/regressions/duplicates, then assigned a new `F-###` ID only if it remains valid.
