@@ -58,3 +58,7 @@ Do not start a new roadmap stage before this task is complete.
 **Out of scope without a new decision:** model changes, dependency changes, scheduler policy redesign, database/migration changes, unrelated refactors, and closure of other audit findings.
 
 **Done only when:** the F-016 acceptance matrix in `TESTING.md` passes on the implementation commit and the final report records exact results. Otherwise retain the status `partially implemented / open`.
+
+### F-016 working-tree checkpoint
+
+Heartbeat failure and timeout handling was implemented in commit `c2f9eb4`. On macOS, `agent-runtime/node_modules/.bin/tsx --test tests/ollamaSchedulerHeartbeat.test.ts` passed 3 tests; `npm run check --prefix agent-runtime` passed 36 tests and its build; `npm run check` passed 205 root tests, frontend build, Rust formatting, 90 Rust tests and Cargo check. Ollama was reachable, but a real competing frontend/Agent/Vision smoke test was not performed: no running Sonne application or scheduler test interface was available. F-016 remains open pending that cross-process verification.

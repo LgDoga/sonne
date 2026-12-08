@@ -55,6 +55,8 @@ Current source inspection at `f284e77` identified these defects:
 
 Required acceptance evidence is documented in `TESTING.md`. Until it exists, retain `F-016` as **partially implemented / open**.
 
+Implementation commit `c2f9eb4` adds rejected and hung-renewal handling and regression tests for frontend and Agent Runtime. Root and Agent Runtime gates passed locally after user-authorized Rust formatting. The real cross-process competing-request smoke test has not been performed, so this is not closure evidence. See `PROGRESS.md`.
+
 ## Audit update rule
 
 When resolving a finding, append the current commit SHA, exact test names and results, platform/environment, and remaining limitation to `PROGRESS.md`. Change the finding state in this file only after that evidence is available. Preserve the original audit branch and do not rewrite historical findings to make progress look cleaner.
