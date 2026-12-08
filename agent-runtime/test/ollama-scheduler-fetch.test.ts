@@ -80,3 +80,82 @@ test("cancelling a queued scheduler request removes it and releases a late grant
     globalThis.fetch = originalFetch;
   }
 });
+
+test("scheduler fetch forwards the signal from a Request input", async () => {
+  const calls: string[] = [];
+  const bridge = {
+    request: async (method: string) => {
+      calls.push(method);
+      if (method === "ollama_scheduler_acquire") return "lease-token";
+      return true;
+    },
+  } as unknown as HostBridge;
+
+  const caller = new AbortController();
+  let forwardedSignal: AbortSignal | null | undefined;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_input, init) => {
+    forwardedSignal = init?.signal;
+    return new Response("model output");
+  };
+
+  try {
+    const request = new Request(
+      "http://127.0.0.1:11434/v1/chat/completions",
+      { signal: caller.signal },
+    );
+    const response = await createSchedulerFetch(bridge)(request);
+
+    assert.ok(forwardedSignal);
+    assert.equal(forwardedSignal?.aborted, false);
+
+    caller.abort(new Error("caller cancelled"));
+
+    assert.equal(forwardedSignal?.aborted, true);
+    await response.text();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls.filter((method) => method === "ollama_scheduler_release").length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("scheduler fetch aborts and releases the request when heartbeat renewal fails", async () => {
+  const calls: string[] = [];
+  const bridge = {
+    request: async (method: string) => {
+      calls.push(method);
+      if (method === "ollama_scheduler_acquire") return "lease-token";
+      if (method === "ollama_scheduler_renew") {
+        throw new Error("lease lost");
+      }
+      return true;
+    },
+  } as unknown as HostBridge;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_input, init) => {
+    const signal = init?.signal;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        signal?.addEventListener("abort", () => {
+          controller.error(signal.reason ?? new Error("aborted"));
+        }, { once: true });
+      },
+    }));
+  };
+
+  try {
+    const response = await createSchedulerFetch(bridge, 10)(
+      "http://127.0.0.1:11434/v1/chat/completions",
+    );
+
+    await assert.rejects(response.text(), /lease lost/);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.ok(calls.includes("ollama_scheduler_renew"));
+    assert.equal(calls.filter((method) => method === "ollama_scheduler_release").length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

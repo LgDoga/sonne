@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createSchedulerFetch } from "../local-gateway.js";
 import type { HostBridgeClient } from "../host-bridge.js";
 
 type ImageAsset = {

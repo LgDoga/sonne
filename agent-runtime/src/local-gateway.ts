@@ -10,126 +10,214 @@ import {
 // Ollama's local OpenAI-compatible endpoint ignores this placeholder key.
 // A non-empty value is required by OpenAI-compatible SDK clients.
 const LOCAL_OLLAMA_API_KEY = "ollama";
-
 const SCHEDULER_OWNER = "agent-runtime";
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 
-async function acquireAgentLease(hostBridge: HostBridge, signal?: AbortSignal): Promise<() => void> {
-  if (signal?.aborted) throw signal.reason ?? new Error("Ollama request cancelled.");
+async function acquireAgentLease(
+  hostBridge: HostBridge,
+  signal: AbortSignal,
+  heartbeatIntervalMs: number,
+  onLeaseLost: (error: unknown) => void,
+): Promise<() => void> {
+  if (signal.aborted) {
+    throw signal.reason ?? new Error("Ollama request cancelled.");
+  }
+
   const requestId = crypto.randomUUID();
   const acquire = hostBridge.request<string>("ollama_scheduler_acquire", {
-    owner: SCHEDULER_OWNER, requestId, priority: "agent", timeoutMs: 170_000,
+    owner: SCHEDULER_OWNER,
+    requestId,
+    priority: "agent",
+    timeoutMs: 170_000,
   });
+
   let abortListener: (() => void) | undefined;
+
   try {
-    const token = signal ? await Promise.race([
+    const token = await Promise.race([
       acquire,
       new Promise<never>((_, reject) => {
         abortListener = () => {
           void hostBridge.request("ollama_scheduler_cancel", {
-            owner: SCHEDULER_OWNER, requestId,
+            owner: SCHEDULER_OWNER,
+            requestId,
           }).catch(() => undefined);
           reject(signal.reason ?? new Error("Ollama request cancelled."));
         };
+
         signal.addEventListener("abort", abortListener, { once: true });
         if (signal.aborted) abortListener();
       }),
-    ]) : await acquire;
+    ]);
+
     let released = false;
+    let renewing = false;
+
     const heartbeat = setInterval(() => {
+      if (released || renewing) return;
+      renewing = true;
+
       void hostBridge.request("ollama_scheduler_renew", {
-        owner: SCHEDULER_OWNER, token,
-      }).catch((error: unknown) => console.error("Ollama scheduler lease renewal failed:", error));
-    }, 30_000);
+        owner: SCHEDULER_OWNER,
+        token,
+      }).catch((error: unknown) => {
+        if (!released) {
+          onLeaseLost(error);
+        }
+      }).finally(() => {
+        renewing = false;
+      });
+    }, heartbeatIntervalMs);
+
     return () => {
       if (released) return;
       released = true;
       clearInterval(heartbeat);
+
       void hostBridge.request("ollama_scheduler_release", {
-        owner: SCHEDULER_OWNER, token,
-      }).catch((error: unknown) => console.error("Ollama scheduler release failed:", error));
+        owner: SCHEDULER_OWNER,
+        token,
+      }).catch((error: unknown) => {
+        console.error("Ollama scheduler release failed:", error);
+      });
     };
   } catch (error) {
     void acquire.then((token) => hostBridge.request("ollama_scheduler_release", {
-      owner: SCHEDULER_OWNER, token,
+      owner: SCHEDULER_OWNER,
+      token,
     })).catch(() => undefined);
     throw error;
   } finally {
-    if (abortListener) signal?.removeEventListener("abort", abortListener);
+    if (abortListener) {
+      signal.removeEventListener("abort", abortListener);
+    }
   }
 }
 
-export function createSchedulerFetch(hostBridge: HostBridge): typeof fetch {
+export function createSchedulerFetch(
+  hostBridge: HostBridge,
+  heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+): typeof fetch {
   return async (input, init) => {
-    const signal = init?.signal ?? undefined;
-    const release = await acquireAgentLease(hostBridge, signal);
+    const callerSignal = init?.signal
+      ?? (input instanceof Request ? input.signal : undefined);
+    const controller = new AbortController();
+
+    const forwardAbort = () => {
+      controller.abort(
+        callerSignal?.reason ?? new Error("Ollama request cancelled."),
+      );
+    };
+
+    if (callerSignal?.aborted) {
+      forwardAbort();
+    } else {
+      callerSignal?.addEventListener("abort", forwardAbort, { once: true });
+    }
+
+    let release: (() => void) | undefined;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let finishActiveStream: () => void = () => {};
+
+    const cleanupSignal = () => {
+      callerSignal?.removeEventListener("abort", forwardAbort);
+    };
+
     try {
-      const response = await fetch(input, init);
+      release = await acquireAgentLease(
+        hostBridge,
+        controller.signal,
+        heartbeatIntervalMs,
+        (error) => {
+          controller.abort(error);
+          if (activeReader) {
+            void activeReader.cancel(error).catch(() => undefined).finally(() => finishActiveStream());
+          }
+        },
+      );
+
+      const response = await fetch(input, {
+        ...init,
+        signal: controller.signal,
+      });
+
       if (!response.body) {
         release();
+        cleanupSignal();
         return response;
       }
-      const reader = response.body.getReader();
+
+      activeReader = response.body.getReader();
       let finished = false;
+
       const finish = () => {
         if (finished) return;
         finished = true;
-        release();
+        cleanupSignal();
+        release?.();
       };
+
+      finishActiveStream = finish;
+
       const body = new ReadableStream<Uint8Array>({
-        async pull(controller) {
+        async pull(streamController) {
           try {
-            const result = await reader.read();
+            const result = await activeReader!.read();
             if (result.done) {
-              controller.close();
+              streamController.close();
               finish();
             } else {
-              controller.enqueue(result.value);
+              streamController.enqueue(result.value);
             }
           } catch (error) {
-            controller.error(error);
+            streamController.error(error);
             finish();
           }
         },
         async cancel(reason) {
-          try { await reader.cancel(reason); } finally { finish(); }
+          try {
+            await activeReader!.cancel(reason);
+          } finally {
+            finish();
+          }
         },
       });
+
       return new Response(body, {
         status: response.status,
         statusText: response.statusText,
         headers: response.headers,
       });
     } catch (error) {
-      release();
+      cleanupSignal();
+      release?.();
       throw error;
     }
   };
 }
 
-
-
 function createLocalModelGateway(hostBridge: HostBridge): MastraModelGatewayInterface {
   return {
-  id: LOCAL_GATEWAY_ID,
-  name: "Sonne Local Ollama",
-  fetchProviders: async () => ({
-    ollama: {
-      name: "Local Ollama",
-      models: [getModelName()],
-      apiKeyEnvVar: [],
-      gateway: LOCAL_GATEWAY_ID,
-      url: OLLAMA_API_BASE_URL,
-    },
-  }),
-  buildUrl: () => OLLAMA_API_BASE_URL,
-  getApiKey: async () => LOCAL_OLLAMA_API_KEY,
-  resolveLanguageModel: ({ modelId, providerId, apiKey }) =>
-    createOpenAICompatible({
-      name: providerId,
-      apiKey: apiKey || LOCAL_OLLAMA_API_KEY,
-      baseURL: OLLAMA_API_BASE_URL,
-      fetch: createSchedulerFetch(hostBridge),
-    }).chatModel(modelId),
+    id: LOCAL_GATEWAY_ID,
+    name: "Sonne Local Ollama",
+    fetchProviders: async () => ({
+      ollama: {
+        name: "Local Ollama",
+        models: [getModelName()],
+        apiKeyEnvVar: [],
+        gateway: LOCAL_GATEWAY_ID,
+        url: OLLAMA_API_BASE_URL,
+      },
+    }),
+    buildUrl: () => OLLAMA_API_BASE_URL,
+    getApiKey: async () => LOCAL_OLLAMA_API_KEY,
+    resolveLanguageModel: ({ modelId, providerId, apiKey }) =>
+      createOpenAICompatible({
+        name: providerId,
+        apiKey: apiKey || LOCAL_OLLAMA_API_KEY,
+        baseURL: OLLAMA_API_BASE_URL,
+        fetch: createSchedulerFetch(hostBridge),
+      }).chatModel(modelId),
   };
 }
 

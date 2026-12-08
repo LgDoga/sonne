@@ -156,7 +156,7 @@ export function createTaskPlanningWorkflow(host: HostBridge) {
         // Use a concrete AI SDK model object. A dynamically-created Agent
         // must not resolve the custom gateway by string ID outside the parent
         // Mastra registry/context.
-        model: createLocalLanguageModel(modelName),
+        model: createLocalLanguageModel(modelName, host),
         tools: {persistTaskPlan: createPersistTaskPlanTool(host, taskId)},
       });
       try {

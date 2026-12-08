@@ -12,6 +12,12 @@ test("Vision worker reads an image in bounded chunks, verifies its hash and pers
   const bridge = {
     async request<T>(method: HostMethod, params: Record<string, unknown>): Promise<T> {
       calls.push({ method, params });
+      if (method === "ollama_scheduler_acquire") return "vision-lease" as T;
+      if (
+        method === "ollama_scheduler_renew" ||
+        method === "ollama_scheduler_release" ||
+        method === "ollama_scheduler_cancel"
+      ) return true as T;
       if (method === "read_task_document_asset_chunk") {
         const offset = Number(params.offset);
         offsets.push(offset);
@@ -52,6 +58,8 @@ test("Vision worker reads an image in bounded chunks, verifies its hash and pers
     assert.equal(result.analyzed, 1);
     assert.deepEqual(offsets, [0, 256 * 1024]);
     assert.equal(calls.filter((call) => call.method === "save_document_evidence").length, 1);
+    assert.equal(calls.filter((call) => call.method === "ollama_scheduler_acquire").length, 1);
+    assert.equal(calls.filter((call) => call.method === "ollama_scheduler_release").length, 1);
     assert.equal((calls.find((call) => call.method === "save_document_evidence")?.params).unitKey, "asset-asset-1");
     assert.equal(progress.length, 1);
     assert.equal((postedBody?.model), process.env.SONNE_VISION_MODEL ?? "sonne-gemma:latest");
