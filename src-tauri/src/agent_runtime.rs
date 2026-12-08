@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
-use crate::{ollama_scheduler::OllamaScheduler, storage::{Storage, tasks::dispatch_agent_host_request}};
+use crate::{
+    ollama_scheduler::OllamaScheduler,
+    storage::{Storage, tasks::dispatch_agent_host_request},
+};
 
 const MAX_IPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_AGENT_MODEL: &str = "sonne-pro-ai:latest";
@@ -43,7 +46,11 @@ pub struct AgentRuntimeService {
 }
 
 impl AgentRuntimeService {
-    pub fn spawn(app: &AppHandle, app_data_dir: &Path, scheduler: OllamaScheduler) -> Result<Self, String> {
+    pub fn spawn(
+        app: &AppHandle,
+        app_data_dir: &Path,
+        scheduler: OllamaScheduler,
+    ) -> Result<Self, String> {
         let (node_binary, entrypoint) = resolve_runtime_paths(app)?;
         let runtime_data_dir = app_data_dir.join("agent-runtime");
         fs::create_dir_all(&runtime_data_dir)
@@ -150,7 +157,9 @@ impl AgentRuntimeService {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_string();
-                            if value.get("method").and_then(Value::as_str) == Some("ollama_scheduler_acquire") {
+                            if value.get("method").and_then(Value::as_str)
+                                == Some("ollama_scheduler_acquire")
+                            {
                                 let app = app.clone();
                                 let shared = Arc::clone(&shared);
                                 thread::spawn(move || {
@@ -218,32 +227,81 @@ impl AgentRuntimeService {
             .ok_or_else(|| "Host request params must be an object".to_string())?;
 
         if method == "ollama_scheduler_acquire" {
-            let owner = params.get("owner").and_then(Value::as_str).ok_or("Scheduler owner missing")?;
-            if owner != shared.scheduler_owner { return Err("Scheduler owner mismatch".into()); }
-            let request_id = params.get("requestId").and_then(Value::as_str).ok_or("Scheduler request ID missing")?;
-            let priority = params.get("priority").and_then(Value::as_str).ok_or("Scheduler priority missing")?;
-            let timeout_ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(25_000).clamp(1_000, 180_000);
-            return shared.scheduler.acquire_request(owner.to_string(), request_id.to_string(), priority, Duration::from_millis(timeout_ms)).map(Value::String);
+            let owner = params
+                .get("owner")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler owner missing")?;
+            if owner != shared.scheduler_owner {
+                return Err("Scheduler owner mismatch".into());
+            }
+            let request_id = params
+                .get("requestId")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler request ID missing")?;
+            let priority = params
+                .get("priority")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler priority missing")?;
+            let timeout_ms = params
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(25_000)
+                .clamp(1_000, 180_000);
+            return shared
+                .scheduler
+                .acquire_request(
+                    owner.to_string(),
+                    request_id.to_string(),
+                    priority,
+                    Duration::from_millis(timeout_ms),
+                )
+                .map(Value::String);
         }
         if method == "ollama_scheduler_release" {
-            let owner = params.get("owner").and_then(Value::as_str).ok_or("Scheduler owner missing")?;
-            if owner != shared.scheduler_owner { return Err("Scheduler owner mismatch".into()); }
-            let token = params.get("token").and_then(Value::as_str).ok_or("Scheduler lease token missing")?;
+            let owner = params
+                .get("owner")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler owner missing")?;
+            if owner != shared.scheduler_owner {
+                return Err("Scheduler owner mismatch".into());
+            }
+            let token = params
+                .get("token")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler lease token missing")?;
             shared.scheduler.release(owner, token)?;
             return Ok(Value::Bool(true));
         }
         if method == "ollama_scheduler_renew" {
-            let owner = params.get("owner").and_then(Value::as_str).ok_or("Scheduler owner missing")?;
-            if owner != shared.scheduler_owner { return Err("Scheduler owner mismatch".into()); }
-            let token = params.get("token").and_then(Value::as_str).ok_or("Scheduler lease token missing")?;
+            let owner = params
+                .get("owner")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler owner missing")?;
+            if owner != shared.scheduler_owner {
+                return Err("Scheduler owner mismatch".into());
+            }
+            let token = params
+                .get("token")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler lease token missing")?;
             shared.scheduler.renew(owner, token)?;
             return Ok(Value::Bool(true));
         }
         if method == "ollama_scheduler_cancel" {
-            let owner = params.get("owner").and_then(Value::as_str).ok_or("Scheduler owner missing")?;
-            if owner != shared.scheduler_owner { return Err("Scheduler owner mismatch".into()); }
-            let request_id = params.get("requestId").and_then(Value::as_str).ok_or("Scheduler request ID missing")?;
-            return Ok(Value::Bool(shared.scheduler.cancel_waiting(owner, request_id)));
+            let owner = params
+                .get("owner")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler owner missing")?;
+            if owner != shared.scheduler_owner {
+                return Err("Scheduler owner mismatch".into());
+            }
+            let request_id = params
+                .get("requestId")
+                .and_then(Value::as_str)
+                .ok_or("Scheduler request ID missing")?;
+            return Ok(Value::Bool(
+                shared.scheduler.cancel_waiting(owner, request_id),
+            ));
         }
 
         let assigned_task_id = shared
@@ -429,10 +487,12 @@ impl AgentRuntimeService {
                             "reason": "tauri_request_timeout"
                         });
                         if let Ok(mut stdin) = self.shared.stdin.lock() {
-                            if let Err(error) = writeln!(stdin, "{cancellation}")
-                                .and_then(|_| stdin.flush())
+                            if let Err(error) =
+                                writeln!(stdin, "{cancellation}").and_then(|_| stdin.flush())
                             {
-                                eprintln!("[sonne-agent-runtime] cannot send timeout cancellation: {error}");
+                                eprintln!(
+                                    "[sonne-agent-runtime] cannot send timeout cancellation: {error}"
+                                );
                             }
                         }
                     }
@@ -639,7 +699,9 @@ impl Drop for RuntimeProcess {
                 Err(_) => {}
             }
         }
-        self.shared.scheduler.release_owner(&self.shared.scheduler_owner);
+        self.shared
+            .scheduler
+            .release_owner(&self.shared.scheduler_owner);
         AgentRuntimeService::fail_pending(
             &self.shared,
             "Agent Runtime service is shutting down.".into(),

@@ -459,13 +459,15 @@ mod tests {
         );
 
         assert!(result.unwrap_err().contains("cancelled"));
-        assert!(scheduler
-            .inner
-            .0
-            .lock()
-            .unwrap()
-            .cancelled_requests
-            .is_empty());
+        assert!(
+            scheduler
+                .inner
+                .0
+                .lock()
+                .unwrap()
+                .cancelled_requests
+                .is_empty()
+        );
     }
 
     #[test]

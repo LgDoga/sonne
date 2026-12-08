@@ -12,11 +12,14 @@ import {
 const LOCAL_OLLAMA_API_KEY = "ollama";
 const SCHEDULER_OWNER = "agent-runtime";
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+// Renewal must finish well before the scheduler's 120-second lease expires.
+const RENEW_TIMEOUT_MS = 30_000;
 
 async function acquireAgentLease(
   hostBridge: HostBridge,
   signal: AbortSignal,
   heartbeatIntervalMs: number,
+  renewTimeoutMs: number,
   onLeaseLost: (error: unknown) => void,
 ): Promise<() => void> {
   if (signal.aborted) {
@@ -52,28 +55,14 @@ async function acquireAgentLease(
 
     let released = false;
     let renewing = false;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
 
-    const heartbeat = setInterval(() => {
-      if (released || renewing) return;
-      renewing = true;
-
-      void hostBridge.request("ollama_scheduler_renew", {
-        owner: SCHEDULER_OWNER,
-        token,
-      }).catch((error: unknown) => {
-        if (!released) {
-          onLeaseLost(error);
-        }
-      }).finally(() => {
-        renewing = false;
-      });
-    }, heartbeatIntervalMs);
-
-    return () => {
+    const release = () => {
       if (released) return;
       released = true;
+      renewing = false;
       clearInterval(heartbeat);
-
+      if (watchdog) clearTimeout(watchdog);
       void hostBridge.request("ollama_scheduler_release", {
         owner: SCHEDULER_OWNER,
         token,
@@ -81,6 +70,31 @@ async function acquireAgentLease(
         console.error("Ollama scheduler release failed:", error);
       });
     };
+
+    const loseLease = (error: unknown) => {
+      if (released) return;
+      onLeaseLost(error);
+      release();
+    };
+
+    const heartbeat = setInterval(() => {
+      if (released || renewing) return;
+      renewing = true;
+      watchdog = setTimeout(() => loseLease(new Error("Ollama scheduler renewal timed out")), renewTimeoutMs);
+
+      void hostBridge.request("ollama_scheduler_renew", {
+        owner: SCHEDULER_OWNER,
+        token,
+      }).catch((error: unknown) => {
+        loseLease(error);
+      }).finally(() => {
+        if (watchdog) clearTimeout(watchdog);
+        watchdog = undefined;
+        renewing = false;
+      });
+    }, heartbeatIntervalMs);
+
+    return release;
   } catch (error) {
     void acquire.then((token) => hostBridge.request("ollama_scheduler_release", {
       owner: SCHEDULER_OWNER,
@@ -97,6 +111,7 @@ async function acquireAgentLease(
 export function createSchedulerFetch(
   hostBridge: HostBridge,
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+  renewTimeoutMs = RENEW_TIMEOUT_MS,
 ): typeof fetch {
   return async (input, init) => {
     const callerSignal = init?.signal
@@ -128,6 +143,7 @@ export function createSchedulerFetch(
         hostBridge,
         controller.signal,
         heartbeatIntervalMs,
+        renewTimeoutMs,
         (error) => {
           controller.abort(error);
           if (activeReader) {

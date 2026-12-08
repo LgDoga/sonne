@@ -159,3 +159,39 @@ test("scheduler fetch aborts and releases the request when heartbeat renewal fai
     globalThis.fetch = originalFetch;
   }
 });
+
+test("hung renewal aborts the stream and releases once even if renewal resolves late", async () => {
+  const calls: string[] = [];
+  let resolveRenew!: (value: boolean) => void;
+  let aborted = false;
+  const bridge = {
+    request: (method: string) => {
+      calls.push(method);
+      if (method === "ollama_scheduler_acquire") return Promise.resolve("lease-token");
+      if (method === "ollama_scheduler_renew") {
+        return new Promise<boolean>((resolve) => { resolveRenew = resolve; });
+      }
+      return Promise.resolve(true);
+    },
+  } as unknown as HostBridge;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_input, init) => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      init?.signal?.addEventListener("abort", () => {
+        aborted = true;
+        controller.error(init.signal?.reason);
+      }, { once: true });
+    },
+  }));
+  try {
+    const response = await createSchedulerFetch(bridge, 10, 20)("http://127.0.0.1:11434/v1/chat/completions");
+    await assert.rejects(response.text(), /renewal timed out/);
+    assert.equal(aborted, true);
+    resolveRenew(true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(calls.filter((method) => method === "ollama_scheduler_release").length, 1);
+    assert.equal(calls.filter((method) => method === "ollama_scheduler_renew").length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

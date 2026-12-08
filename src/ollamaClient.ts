@@ -47,12 +47,14 @@ export function createOperationTimeout(
 
 type OllamaPriority = "interactive" | "agent" | "background";
 const OLLAMA_SCHEDULER_OWNER = "frontend-" + crypto.randomUUID();
+// 30 seconds to renew after the 30-second heartbeat, below the 120-second TTL.
+const RENEW_TIMEOUT_MS = 30_000;
 
 async function acquireSharedOllamaLease(
   priority: OllamaPriority,
   signal?: AbortSignal,
   timeoutMs = 180_000,
-): Promise<() => void> {
+): Promise<{ signal: AbortSignal; release: () => void }> {
   if (signal?.aborted) throw new DOMException("Ollama operation cancelled", "AbortError");
   const requestId = crypto.randomUUID();
   let abortListener: (() => void) | undefined;
@@ -75,17 +77,39 @@ async function acquireSharedOllamaLease(
         ])
       : await acquire;
     let released = false;
-    const heartbeat = setInterval(() => {
-      void invoke("ollama_scheduler_renew", { owner: OLLAMA_SCHEDULER_OWNER, token })
-        .catch((error) => console.error("[Sonne Ollama] Scheduler lease renewal failed:", error));
-    }, 30_000);
-    return () => {
+    let renewing = false;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+    const forwardAbort = () => controller.abort(signal?.reason);
+    signal?.addEventListener("abort", forwardAbort, { once: true });
+    if (signal?.aborted) forwardAbort();
+    const release = () => {
       if (released) return;
       released = true;
       clearInterval(heartbeat);
+      if (watchdog) clearTimeout(watchdog);
+      signal?.removeEventListener("abort", forwardAbort);
       void invoke("ollama_scheduler_release", { owner: OLLAMA_SCHEDULER_OWNER, token })
         .catch((error) => console.error("[Sonne Ollama] Scheduler lease release failed:", error));
     };
+    const loseLease = (error: unknown) => {
+      if (released) return;
+      controller.abort(error);
+      release();
+    };
+    const heartbeat = setInterval(() => {
+      if (released || renewing) return;
+      renewing = true;
+      watchdog = setTimeout(() => loseLease(new Error("Ollama scheduler renewal timed out")), RENEW_TIMEOUT_MS);
+      void invoke("ollama_scheduler_renew", { owner: OLLAMA_SCHEDULER_OWNER, token })
+        .catch(loseLease)
+        .finally(() => {
+          if (watchdog) clearTimeout(watchdog);
+          watchdog = undefined;
+          renewing = false;
+        });
+    }, 30_000);
+    return { signal: controller.signal, release };
   } catch (error) {
     void acquire.then((token) => invoke("ollama_scheduler_release", {
       owner: OLLAMA_SCHEDULER_OWNER, token,
@@ -218,12 +242,12 @@ function createAbortableFetch(
   };
 }
 
-async function requestOllamaModelUnload(host: string, model: string): Promise<void> {
+async function requestOllamaModelUnload(host: string, model: string, signal?: AbortSignal): Promise<void> {
   const response = await fetch(`${host}/api/generate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ model, prompt: "", stream: false, keep_alive: 0 }),
-    signal: AbortSignal.timeout(10_000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
   });
   if (!response.ok) {
     throw new Error(`Не вдалося звільнити модель ${model}: HTTP ${response.status}`);
@@ -231,13 +255,14 @@ async function requestOllamaModelUnload(host: string, model: string): Promise<vo
   await response.json().catch(() => undefined);
 }
 
-async function unloadPreviousOllamaModel(host: string, nextModel: string): Promise<void> {
+async function unloadPreviousOllamaModel(host: string, nextModel: string, signal: AbortSignal): Promise<void> {
   if (!lastOllamaModel || lastOllamaModel === nextModel) return;
   const previousModel = lastOllamaModel;
   try {
-    await requestOllamaModelUnload(host, previousModel);
+    await requestOllamaModelUnload(host, previousModel, signal);
     lastOllamaModel = null;
   } catch (error) {
+    if (signal.aborted) throw error;
     console.warn(`[Sonne Ollama] Не вдалося звільнити попередню модель ${previousModel}:`, error);
   }
 }
@@ -250,8 +275,8 @@ export async function createChatStream(
 ): Promise<ActiveOllamaChatStream> {
   const releaseSharedLease = await acquireSharedOllamaLease("interactive", signal);
   let releaseLease: (() => void) | undefined;
-  try { releaseLease = await acquireInteractiveOllamaLease(signal); }
-  catch (error) { releaseSharedLease(); throw error; }
+  try { releaseLease = await acquireInteractiveOllamaLease(releaseSharedLease.signal); }
+  catch (error) { releaseSharedLease.release(); throw error; }
   const cleanups: Array<() => void> = [];
   let disposed = false;
   const dispose = () => {
@@ -261,11 +286,11 @@ export async function createChatStream(
       cleanups.pop()?.();
     }
     releaseLease?.();
-    releaseSharedLease();
+    releaseSharedLease.release();
   };
   const client = new Ollama({
     host,
-    fetch: createAbortableFetch(signal, (cleanup) => cleanups.push(cleanup)),
+    fetch: createAbortableFetch(releaseSharedLease.signal, (cleanup) => cleanups.push(cleanup)),
   });
 
   try {
@@ -277,9 +302,10 @@ export async function createChatStream(
     );
     for (const model of modelsToUnload) {
       try {
-        await requestOllamaModelUnload(host, model);
+        await requestOllamaModelUnload(host, model, releaseSharedLease.signal);
         if (lastOllamaModel === model) lastOllamaModel = null;
       } catch (error) {
+        if (releaseSharedLease.signal.aborted) throw error;
         console.warn(`[Sonne Ollama] Не вдалося звільнити ${model} перед запитом:`, error);
       }
     }
@@ -320,22 +346,22 @@ export async function createVisionDescription(
     "Vision model request timed out after 120 seconds.",
   );
   const cleanups: Array<() => void> = [];
-  let releaseLease: (() => void) | null = null;
+  let releaseLease: Awaited<ReturnType<typeof acquireSharedOllamaLease>> | null = null;
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     while (cleanups.length > 0) cleanups.pop()?.();
-    releaseLease?.();
+    releaseLease?.release();
   };
 
   try {
     releaseLease = await acquireSharedOllamaLease("interactive", operationTimeout.signal);
     const client = new Ollama({
       host,
-      fetch: createAbortableFetch(operationTimeout.signal, (cleanup) => cleanups.push(cleanup)),
+      fetch: createAbortableFetch(releaseLease.signal, (cleanup) => cleanups.push(cleanup)),
     });
-    await unloadPreviousOllamaModel(host, "sonne-gemma:latest");
+    await unloadPreviousOllamaModel(host, "sonne-gemma:latest", releaseLease.signal);
     lastOllamaModel = "sonne-gemma:latest";
     const response = await client.chat({
       model: "sonne-gemma:latest",
@@ -374,10 +400,10 @@ export async function unloadOllamaModel(
 ): Promise<void> {
   const releaseLease = await acquireSharedOllamaLease("interactive");
   try {
-    await requestOllamaModelUnload(host, model);
+    await requestOllamaModelUnload(host, model, releaseLease.signal);
     if (lastOllamaModel === model) lastOllamaModel = null;
   } finally {
-    releaseLease();
+    releaseLease.release();
   }
 }
 
@@ -396,22 +422,22 @@ export async function createEmbeddings(
     "Ollama embedding request timed out after 60 seconds.",
   );
   const cleanups: Array<() => void> = [];
-  let releaseLease: (() => void) | null = null;
+  let releaseLease: Awaited<ReturnType<typeof acquireSharedOllamaLease>> | null = null;
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     while (cleanups.length > 0) cleanups.pop()?.();
-    releaseLease?.();
+    releaseLease?.release();
   };
 
   try {
     releaseLease = await acquireSharedOllamaLease("interactive", operationTimeout.signal);
     const client = new Ollama({
       host,
-      fetch: createAbortableFetch(operationTimeout.signal, (cleanup) => cleanups.push(cleanup)),
+      fetch: createAbortableFetch(releaseLease.signal, (cleanup) => cleanups.push(cleanup)),
     });
-    await unloadPreviousOllamaModel(host, "nomic-embed-text:latest");
+    await unloadPreviousOllamaModel(host, "nomic-embed-text:latest", releaseLease.signal);
     lastOllamaModel = "nomic-embed-text:latest";
     const response = await client.embed({
       model: "nomic-embed-text:latest",
@@ -451,7 +477,7 @@ export async function createBackgroundEmbeddings(
     "Background embedding request timed out after 60 seconds.",
   );
   const cleanups: Array<() => void> = [];
-  let releaseLease: (() => void) | undefined;
+  let releaseLease: Awaited<ReturnType<typeof acquireSharedOllamaLease>> | undefined;
 
   try {
     if (hasInteractiveOllamaWork()) return null;
@@ -461,11 +487,11 @@ export async function createBackgroundEmbeddings(
     const client = new Ollama({
       host,
       fetch: createAbortableFetch(
-        operationTimeout.signal,
+        releaseLease.signal,
         (cleanup) => cleanups.push(cleanup),
       ),
     });
-    await unloadPreviousOllamaModel(host, "nomic-embed-text:latest");
+    await unloadPreviousOllamaModel(host, "nomic-embed-text:latest", releaseLease.signal);
     lastOllamaModel = "nomic-embed-text:latest";
     const response = await client.embed({
       model: "nomic-embed-text:latest",
@@ -481,7 +507,7 @@ export async function createBackgroundEmbeddings(
   } finally {
     while (cleanups.length > 0) cleanups.pop()?.();
     operationTimeout.dispose();
-    releaseLease?.();
+    releaseLease?.release();
     backgroundOllamaOperationPendingOrActive = false;
   }
 }
