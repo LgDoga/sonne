@@ -1,3 +1,9 @@
+# V2 branch instructions (2026-12-09)
+
+For approved Sonne V2 work on this branch, read docs/v2/README.md and all linked specifications first. V2 architecture and roadmap govern new implementation; root roadmap/audit/progress remain historical evidence. Update docs/v2/PROGRESS.md at checkpoints. Preserve the working contract below; its preference against broad rewrites does not prohibit explicitly approved cohesive V2 blocks. Do not treat this documentation commit as authorization to implement, install dependencies, migrate live data or change permissions. Resolve open decisions with evidence and user approval. Backup rewritten files, preserve dirty work, never force push. User performs manual desktop smoke where practical; Codex runs automated checks. No claim of verified behavior without evidence.
+
+---
+
 # Sonne Working Contract
 
 This file is the durable operating contract for a coding agent working in Sonne. It does not replace the source code, the product roadmap, or the audit evidence.
