@@ -1,0 +1,3 @@
+# V2 progress
+2026-12-09: architecture and stack proposal documented; no V2 implementation or benchmarks yet. Baseline 65a37d0a44d1560aa1a9ba0a2d6e8337fcc4fcda. Historical F-016 fix c2f9eb4; automated checks reported passing, real concurrent frontend/agent/vision smoke not performed. Photo embedding wait observed; exact cause unresolved. Research based on selected code and documentation, not exhaustive audit.
+Block 1–4: not started. Next: inspect exact current schema/runtime, resolve core ADRs, implement cohesive Block 1 with tests. Record each checkpoint: commit, files, commands/results, manual checks, blockers, next step. Do not claim completion from code presence.
