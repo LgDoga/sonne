@@ -1,0 +1,3 @@
+# Sonne V2 — specification
+Date: 2026-12-09. Baseline: 65a37d0a44d1560aa1a9ba0a2d6e8337fcc4fcda. Branch feat/sonne-v2.
+These documents define target behavior, not implemented behavior. Read [Architecture](ARCHITECTURE.md), [Stack](TECH_STACK.md), [Research](RESEARCH.md), [Contracts](CONTRACTS.md), [Database](DATABASE.md), [Security](SECURITY.md), [Decisions](DECISIONS.md), [Roadmap](ROADMAP.md), [Testing](TESTING.md), [Progress](PROGRESS.md). Root historical audit and roadmap remain evidence; report conflicts. UI redesign is separate. Local-first, free, macOS ARM64 and Windows; no audio/video/voice or paid cloud APIs.
