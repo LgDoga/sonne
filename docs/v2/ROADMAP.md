@@ -1,0 +1,6 @@
+# V2 roadmap
+Four cohesive implementation blocks, not equal measured effort. Preserve old branch and data. Before each block inspect HEAD/status, backup rewritten files, confirm dependency and migration scope. Run relevant checks, record exact results, commit/push only after gates; user handles manual desktop smoke where practical.
+1. Core: runtime supervisor, typed IPC/client SDK, storage adapter, task coordinator, model gateway, chat streaming/cancel/recovery/diagnostics. Gate ordinary chat works independently of files; actual cancellation and crash recovery; packaged sidecar feasibility.
+2. Files: import/dedup, adapters, preview, independent states, OCR/Vision, archives, large documents, source locations and coverage. Gate photo without embeddings, mixed large PDF, repeat import, malformed inputs, no UI blocking.
+3. Intelligence: FTS/vector retrieval, embedding benchmark, Mastra tools, Data Engine, Artifact Engine, projects. Gate evidence accuracy, full coverage, deterministic spreadsheet results, real artifacts, bounded workflows.
+4. Integration: resource benchmarks, offline packaging, platform tests, crash/cancel regression, UI integration when design ready. Gate actual end-to-end scenarios. Deferred features tracked explicitly (legacy formats, sandbox, web, image generation). Evening target is scheduling preference, not guarantee of full completion.
