@@ -61,6 +61,7 @@ pub fn run() {
             let storage =
                 storage::Storage::initialize(&app_data_dir).map_err(std::io::Error::other)?;
 
+            let runtime_storage = storage.open_worker().map_err(std::io::Error::other)?;
             app.manage(Mutex::new(storage));
             app.manage(ollama_scheduler::OllamaScheduler::default());
 
@@ -68,10 +69,18 @@ pub fn run() {
                 .state::<ollama_scheduler::OllamaScheduler>()
                 .inner()
                 .clone();
-            let runtime =
-                agent_runtime::AgentRuntimeService::spawn(app.handle(), &app_data_dir, scheduler)
-                    .map_err(std::io::Error::other)?;
-            app.manage(runtime);
+            app.manage(agent_runtime::RuntimeSupervisor::new(
+                app_data_dir,
+                scheduler,
+                runtime_storage,
+            ));
+
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(error) = agent_runtime::recover_document_tasks(&app_handle) {
+                    eprintln!("[sonne-agent-runtime] document recovery failed: {error}");
+                }
+            });
 
             Ok(())
         })
@@ -82,6 +91,10 @@ pub fn run() {
             ollama_scheduler::ollama_scheduler_release,
             ollama_scheduler::ollama_scheduler_renew,
             ollama_scheduler::ollama_scheduler_cancel,
+            agent_runtime::chat::chat_prepare,
+            agent_runtime::chat::chat_generate,
+            agent_runtime::chat::chat_cancel,
+            agent_runtime::chat::chat_finish_preparation,
             agent_runtime::agent_runtime_health,
             agent_runtime::agent_runtime_probe_tool_calling,
             agent_runtime::agent_runtime_start_task_planning,

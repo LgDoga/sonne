@@ -1,12 +1,13 @@
+pub mod chat;
 use std::{
     collections::HashMap,
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
     thread,
@@ -14,7 +15,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 use crate::{
@@ -26,7 +27,10 @@ const MAX_IPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_AGENT_MODEL: &str = "sonne-pro-ai:latest";
 
 struct RuntimeShared {
-    stdin: Mutex<ChildStdin>,
+    storage: Arc<Mutex<Storage>>,
+    stdin: SyncSender<Vec<u8>>,
+    closed: AtomicBool,
+    chats: Mutex<HashMap<String, chat::ChatScope>>,
     pending: Mutex<HashMap<String, SyncSender<Result<Value, String>>>>,
     active_task_id: Mutex<Option<String>>,
     next_id: AtomicU64,
@@ -47,11 +51,12 @@ pub struct AgentRuntimeService {
 
 impl AgentRuntimeService {
     pub fn spawn(
-        app: &AppHandle,
+        mut command: Command,
+        entrypoint: &Path,
         app_data_dir: &Path,
         scheduler: OllamaScheduler,
+        storage: Arc<Mutex<Storage>>,
     ) -> Result<Self, String> {
-        let (node_binary, entrypoint) = resolve_runtime_paths(app)?;
         let runtime_data_dir = app_data_dir.join("agent-runtime");
         fs::create_dir_all(&runtime_data_dir)
             .map_err(|error| format!("Cannot create Agent Runtime data directory: {error}"))?;
@@ -67,7 +72,6 @@ impl AgentRuntimeService {
             return Err("SONNE_AGENT_MODEL is invalid or cloud-backed".into());
         }
 
-        let mut command = Command::new(&node_binary);
         command
             .arg(&entrypoint)
             .current_dir(&runtime_data_dir)
@@ -83,10 +87,10 @@ impl AgentRuntimeService {
         let mut child = command.spawn().map_err(|error| {
             format!(
                 "Cannot start local Agent Runtime using {}: {error}",
-                node_binary.display()
+                entrypoint.display()
             )
         })?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "Agent Runtime stdin pipe is unavailable".to_string())?;
@@ -99,16 +103,29 @@ impl AgentRuntimeService {
             .take()
             .ok_or_else(|| "Agent Runtime stderr pipe is unavailable".to_string())?;
 
+        let (writer, frames) = mpsc::sync_channel::<Vec<u8>>(32);
+        thread::Builder::new()
+            .name("sonne-runtime-writer".into())
+            .spawn(move || {
+                for frame in frames {
+                    if stdin.write_all(&frame).and_then(|_| stdin.flush()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
         let shared = Arc::new(RuntimeShared {
-            stdin: Mutex::new(stdin),
+            storage,
+            stdin: writer,
+            closed: AtomicBool::new(false),
+            chats: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             active_task_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
             scheduler,
-            scheduler_owner: "agent-runtime".into(),
+            scheduler_owner: format!("agent-runtime-{}", Uuid::new_v4()),
         });
 
-        Self::spawn_stdout_reader(app.clone(), Arc::clone(&shared), stdout);
         Self::spawn_stderr_reader(stderr);
 
         let process = Arc::new(RuntimeProcess {
@@ -116,21 +133,28 @@ impl AgentRuntimeService {
             shared: Arc::clone(&shared),
         });
 
+        Self::spawn_stdout_reader(Arc::clone(&shared), Arc::downgrade(&process), stdout);
         Ok(Self { shared, process })
     }
 
     fn spawn_stdout_reader(
-        app: AppHandle,
         shared: Arc<RuntimeShared>,
+        process: std::sync::Weak<RuntimeProcess>,
         stdout: impl Read + Send + 'static,
     ) {
         thread::Builder::new()
             .name("sonne-agent-stdout".into())
             .spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line_result in reader.lines() {
-                    let line = match line_result {
-                        Ok(line) => line,
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader
+                        .by_ref()
+                        .take(MAX_IPC_FRAME_BYTES as u64 + 1)
+                        .read_line(&mut line)
+                    {
+                        Ok(0) => break,
+                        Ok(_) => (),
                         Err(error) => {
                             eprintln!("[sonne-agent-runtime] stdout read error: {error}");
                             break;
@@ -139,7 +163,7 @@ impl AgentRuntimeService {
 
                     if line.len() > MAX_IPC_FRAME_BYTES {
                         eprintln!("[sonne-agent-runtime] oversized IPC frame rejected");
-                        continue;
+                        break;
                     }
 
                     let value: Value = match serde_json::from_str(&line) {
@@ -160,30 +184,27 @@ impl AgentRuntimeService {
                             if value.get("method").and_then(Value::as_str)
                                 == Some("ollama_scheduler_acquire")
                             {
-                                let app = app.clone();
                                 let shared = Arc::clone(&shared);
                                 thread::spawn(move || {
-                                    let result = Self::dispatch_host_request(&app, &shared, &value);
+                                    let result = Self::dispatch_host_request(&shared, &value);
                                     Self::write_host_response(&shared, &request_id, result);
                                 });
                             } else {
-                                let result = Self::dispatch_host_request(&app, &shared, &value);
+                                let result = Self::dispatch_host_request(&shared, &value);
                                 Self::write_host_response(&shared, &request_id, result);
-                            }
-                        }
-                        Some("runtime.task.finished") => {
-                            if let Some(task_id) = value.get("taskId").and_then(Value::as_str) {
-                                if let Ok(mut active) = shared.active_task_id.lock() {
-                                    if active.as_deref() == Some(task_id) {
-                                        *active = None;
-                                    }
-                                }
                             }
                         }
                         _ => Self::route_runtime_response(&shared, value),
                     }
                 }
 
+                if let Some(process) = process.upgrade() {
+                    Self {
+                        shared: shared.clone(),
+                        process,
+                    }
+                    .terminate("Local Node runtime exited or closed stdout");
+                }
                 Self::fail_pending(
                     &shared,
                     "Local Agent Runtime process exited or closed stdout.".into(),
@@ -211,11 +232,7 @@ impl AgentRuntimeService {
             .expect("cannot start Agent Runtime stderr reader thread");
     }
 
-    fn dispatch_host_request(
-        app: &AppHandle,
-        shared: &RuntimeShared,
-        event: &Value,
-    ) -> Result<Value, String> {
+    fn dispatch_host_request(shared: &RuntimeShared, event: &Value) -> Result<Value, String> {
         let method = event
             .get("method")
             .and_then(Value::as_str)
@@ -226,12 +243,18 @@ impl AgentRuntimeService {
             .filter(Value::is_object)
             .ok_or_else(|| "Host request params must be an object".to_string())?;
 
+        if matches!(method, "chat_publish" | "chat_read_image") {
+            return chat::host(shared, method, &params);
+        }
+        if shared.closed.load(Ordering::Acquire) {
+            return Err("Runtime stopped".into());
+        }
         if method == "ollama_scheduler_acquire" {
             let owner = params
                 .get("owner")
                 .and_then(Value::as_str)
                 .ok_or("Scheduler owner missing")?;
-            if owner != shared.scheduler_owner {
+            if owner != "agent-runtime" {
                 return Err("Scheduler owner mismatch".into());
             }
             let request_id = params
@@ -247,29 +270,31 @@ impl AgentRuntimeService {
                 .and_then(Value::as_u64)
                 .unwrap_or(25_000)
                 .clamp(1_000, 180_000);
-            return shared
-                .scheduler
-                .acquire_request(
-                    owner.to_string(),
-                    request_id.to_string(),
-                    priority,
-                    Duration::from_millis(timeout_ms),
-                )
-                .map(Value::String);
+            let token = shared.scheduler.acquire_request(
+                shared.scheduler_owner.clone(),
+                request_id.to_string(),
+                priority,
+                Duration::from_millis(timeout_ms),
+            )?;
+            if shared.closed.load(Ordering::Acquire) {
+                let _ = shared.scheduler.release(&shared.scheduler_owner, &token);
+                return Err("Runtime stopped".into());
+            }
+            return Ok(Value::String(token));
         }
         if method == "ollama_scheduler_release" {
             let owner = params
                 .get("owner")
                 .and_then(Value::as_str)
                 .ok_or("Scheduler owner missing")?;
-            if owner != shared.scheduler_owner {
+            if owner != "agent-runtime" {
                 return Err("Scheduler owner mismatch".into());
             }
             let token = params
                 .get("token")
                 .and_then(Value::as_str)
                 .ok_or("Scheduler lease token missing")?;
-            shared.scheduler.release(owner, token)?;
+            shared.scheduler.release(&shared.scheduler_owner, token)?;
             return Ok(Value::Bool(true));
         }
         if method == "ollama_scheduler_renew" {
@@ -277,14 +302,14 @@ impl AgentRuntimeService {
                 .get("owner")
                 .and_then(Value::as_str)
                 .ok_or("Scheduler owner missing")?;
-            if owner != shared.scheduler_owner {
+            if owner != "agent-runtime" {
                 return Err("Scheduler owner mismatch".into());
             }
             let token = params
                 .get("token")
                 .and_then(Value::as_str)
                 .ok_or("Scheduler lease token missing")?;
-            shared.scheduler.renew(owner, token)?;
+            shared.scheduler.renew(&shared.scheduler_owner, token)?;
             return Ok(Value::Bool(true));
         }
         if method == "ollama_scheduler_cancel" {
@@ -292,7 +317,7 @@ impl AgentRuntimeService {
                 .get("owner")
                 .and_then(Value::as_str)
                 .ok_or("Scheduler owner missing")?;
-            if owner != shared.scheduler_owner {
+            if owner != "agent-runtime" {
                 return Err("Scheduler owner mismatch".into());
             }
             let request_id = params
@@ -300,7 +325,9 @@ impl AgentRuntimeService {
                 .and_then(Value::as_str)
                 .ok_or("Scheduler request ID missing")?;
             return Ok(Value::Bool(
-                shared.scheduler.cancel_waiting(owner, request_id),
+                shared
+                    .scheduler
+                    .cancel_waiting(&shared.scheduler_owner, request_id),
             ));
         }
 
@@ -319,8 +346,8 @@ impl AgentRuntimeService {
             return Err("Host request task scope violation".into());
         }
 
-        let storage = app.state::<Mutex<Storage>>();
-        let mut storage = storage
+        let mut storage = shared
+            .storage
             .lock()
             .map_err(|_| "Storage lock is poisoned".to_string())?;
         dispatch_agent_host_request(&mut storage, &assigned_task_id, method, params)
@@ -353,16 +380,41 @@ impl AgentRuntimeService {
             }),
         };
 
-        let mut stdin = match shared.stdin.lock() {
-            Ok(stdin) => stdin,
-            Err(_) => {
-                eprintln!("[sonne-agent-runtime] stdin lock is poisoned");
-                return;
-            }
-        };
-        if let Err(error) = writeln!(stdin, "{response}").and_then(|_| stdin.flush()) {
-            eprintln!("[sonne-agent-runtime] cannot answer host request: {error}");
+        if let Err(error) = Self::write_frame(shared, &response) {
+            eprintln!("[sonne-agent-runtime] host response failed: {error}");
         }
+    }
+
+    fn write_frame(shared: &RuntimeShared, value: &Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_IPC_FRAME_BYTES {
+            return Err("IPC frame exceeds 8 MiB".into());
+        }
+        bytes.push(b'\n');
+        shared
+            .stdin
+            .try_send(bytes)
+            .map_err(|e| format!("Runtime IPC write failed: {e}"))
+    }
+
+    fn control_cancel(&self, task: &str) -> Result<(), String> {
+        Self::write_frame(
+            &self.shared,
+            &json!({"kind":"runtime.cancel","taskId":task,"reason":"cancelled"}),
+        )
+    }
+
+    fn terminate(&self, reason: &str) {
+        if let Ok(mut child) = self.process.child.lock() {
+            let _ = child.kill();
+            if child.wait().is_ok() {
+                self.shared.closed.store(true, Ordering::Release);
+                self.shared
+                    .scheduler
+                    .release_owner(&self.shared.scheduler_owner);
+            }
+        }
+        Self::fail_pending(&self.shared, reason.to_string());
     }
 
     fn route_runtime_response(shared: &RuntimeShared, value: Value) {
@@ -430,18 +482,15 @@ impl AgentRuntimeService {
         }
 
         let number = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let id = format!("tauri-{}-{number}", std::process::id());
-        let mut request = json!({"id": id, "method": method});
+        let id = params
+            .as_ref()
+            .and_then(|p| p["traceId"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("tauri-{}-{number}", std::process::id()));
+        let mut request = json!({"id": id, "version":2, "method": method});
         if let Some(params) = params {
             request["params"] = params;
         }
-
-        let mut encoded = serde_json::to_vec(&request)
-            .map_err(|error| format!("Cannot serialize Agent Runtime request: {error}"))?;
-        if encoded.len() > MAX_IPC_FRAME_BYTES {
-            return Err("Agent Runtime request exceeds the IPC operation limit".into());
-        }
-        encoded.push(b'\n');
 
         let (sender, receiver) = mpsc::sync_channel(1);
         self.shared
@@ -450,18 +499,11 @@ impl AgentRuntimeService {
             .map_err(|_| "Agent Runtime pending lock is poisoned".to_string())?
             .insert(id.clone(), sender);
 
-        let write_result = self
-            .shared
-            .stdin
-            .lock()
-            .map_err(|_| "Agent Runtime stdin lock is poisoned".to_string())
-            .and_then(|mut stdin| {
-                stdin
-                    .write_all(&encoded)
-                    .and_then(|_| stdin.flush())
-                    .map_err(|error| format!("Cannot write to Agent Runtime: {error}"))
-            });
-
+        let write_result = if self.shared.closed.load(Ordering::Acquire) {
+            Err("Local Node runtime has stopped".into())
+        } else {
+            Self::write_frame(&self.shared, &request)
+        };
         if let Err(error) = write_result {
             if let Ok(mut pending) = self.shared.pending.lock() {
                 pending.remove(&id);
@@ -475,28 +517,8 @@ impl AgentRuntimeService {
                 if let Ok(mut pending) = self.shared.pending.lock() {
                     pending.remove(&id);
                 }
-                if matches!(method, "task.plan" | "task.execute") {
-                    if let Some(task_id) = request
-                        .get("params")
-                        .and_then(|value| value.get("taskId"))
-                        .and_then(Value::as_str)
-                    {
-                        let cancellation = json!({
-                            "kind": "runtime.cancel",
-                            "taskId": task_id,
-                            "reason": "tauri_request_timeout"
-                        });
-                        if let Ok(mut stdin) = self.shared.stdin.lock() {
-                            if let Err(error) =
-                                writeln!(stdin, "{cancellation}").and_then(|_| stdin.flush())
-                            {
-                                eprintln!(
-                                    "[sonne-agent-runtime] cannot send timeout cancellation: {error}"
-                                );
-                            }
-                        }
-                    }
-                }
+                // A timed-out caller must not release its scope while Node still runs.
+                self.terminate("Runtime request deadline exceeded");
                 Err(format!("Agent Runtime request timed out: {method}"))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -513,60 +535,38 @@ impl AgentRuntimeService {
         self.request("probe.toolCalling", None, Duration::from_secs(130))
     }
 
-    pub fn start_task_planning(&self, task_id: &str) -> Result<Value, String> {
+    fn scoped_task(&self, method: &str, task_id: &str, seconds: u64) -> Result<Value, String> {
         Uuid::parse_str(task_id).map_err(|_| "Invalid agent task ID".to_string())?;
         {
-            let mut active = self
+            let mut scope = self
                 .shared
                 .active_task_id
                 .lock()
-                .map_err(|_| "Agent task scope lock is poisoned".to_string())?;
-            if active.is_some() {
+                .map_err(|_| "Poisoned agent scope")?;
+            if scope.is_some() {
                 return Err("Another agent task is currently using the host bridge".into());
             }
-            *active = Some(task_id.to_string());
+            *scope = Some(task_id.to_owned());
         }
         let result = self.request(
-            "task.plan",
-            Some(json!({"taskId": task_id})),
-            Duration::from_secs(130),
+            method,
+            Some(json!({"taskId":task_id})),
+            Duration::from_secs(seconds),
         );
-        if !matches!(&result, Err(error) if error.contains("request timed out")) {
-            if let Ok(mut active) = self.shared.active_task_id.lock() {
-                if active.as_deref() == Some(task_id) {
-                    *active = None;
-                }
-            }
-        }
+        *self
+            .shared
+            .active_task_id
+            .lock()
+            .map_err(|_| "Poisoned agent scope")? = None;
         result
     }
 
+    pub fn start_task_planning(&self, task_id: &str) -> Result<Value, String> {
+        self.scoped_task("task.plan", task_id, 130)
+    }
+
     pub fn execute_task(&self, task_id: &str) -> Result<Value, String> {
-        Uuid::parse_str(task_id).map_err(|_| "Invalid agent task ID".to_string())?;
-        {
-            let mut active = self
-                .shared
-                .active_task_id
-                .lock()
-                .map_err(|_| "Agent task scope lock is poisoned".to_string())?;
-            if active.is_some() {
-                return Err("Another agent task is currently using the host bridge".into());
-            }
-            *active = Some(task_id.to_string());
-        }
-        let result = self.request(
-            "task.execute",
-            Some(json!({"taskId": task_id})),
-            Duration::from_secs(120),
-        );
-        if !matches!(&result, Err(error) if error.contains("request timed out")) {
-            if let Ok(mut active) = self.shared.active_task_id.lock() {
-                if active.as_deref() == Some(task_id) {
-                    *active = None;
-                }
-            }
-        }
-        result
+        self.scoped_task("task.execute", task_id, 120)
     }
 }
 
@@ -645,46 +645,131 @@ fn resolve_runtime_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> 
     Ok((node_binary, entrypoint))
 }
 
-#[tauri::command]
-pub async fn agent_runtime_health(
-    service: State<'_, AgentRuntimeService>,
-) -> Result<Value, String> {
-    let service = service.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || service.health())
-        .await
-        .map_err(|error| format!("Agent Runtime health worker failed: {error}"))?
+pub struct RuntimeSupervisor {
+    storage: Arc<Mutex<Storage>>,
+    current: Mutex<Option<AgentRuntimeService>>,
+    directory: PathBuf,
+    scheduler: OllamaScheduler,
+}
+
+impl RuntimeSupervisor {
+    pub fn new(directory: PathBuf, scheduler: OllamaScheduler, storage: Storage) -> Self {
+        Self {
+            storage: Arc::new(Mutex::new(storage)),
+            current: Mutex::new(None),
+            directory,
+            scheduler,
+        }
+    }
+    fn existing(&self) -> Result<Option<AgentRuntimeService>, String> {
+        Ok(self
+            .current
+            .lock()
+            .map_err(|_| "Supervisor lock poisoned")?
+            .clone())
+    }
+    fn current(&self, app: &AppHandle) -> Result<AgentRuntimeService, String> {
+        let mut current = self
+            .current
+            .lock()
+            .map_err(|_| "Supervisor lock poisoned")?;
+        if let Some(service) = current.as_ref() {
+            let exited = service
+                .process
+                .child
+                .lock()
+                .map_err(|_| "Child process lock poisoned")?
+                .try_wait()
+                .map_err(|e| e.to_string())?
+                .is_some();
+            if !exited && !service.shared.closed.load(Ordering::Acquire) {
+                return Ok(service.clone());
+            }
+            service.terminate("Previous runtime stopped");
+        }
+        let (node, entrypoint) = resolve_runtime_paths(app)?;
+        let service = AgentRuntimeService::spawn(
+            Command::new(node),
+            &entrypoint,
+            &self.directory,
+            self.scheduler.clone(),
+            self.storage.clone(),
+        )?;
+        let hello = service.request("system.hello", None, Duration::from_secs(30))?;
+        if hello["version"] != 2 {
+            return Err("Unsupported Sonne runtime protocol".into());
+        }
+        *current = Some(service.clone());
+        Ok(service)
+    }
+}
+
+pub fn recover_document_tasks(app: &AppHandle) -> Result<(), String> {
+    let tasks = crate::storage::tasks::list_recoverable_agent_tasks(
+        app.state::<Mutex<Storage>>(),
+        Some(100),
+    )?;
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let service = app.state::<RuntimeSupervisor>().current(app)?;
+    for task in tasks {
+        let result = (|| {
+            if task.plan.is_none() {
+                service.start_task_planning(&task.id)?;
+            }
+            service.execute_task(&task.id)
+        })();
+        if let Err(error) = result {
+            eprintln!("[sonne-agent-runtime] recovery {}: {error}", task.id);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn agent_runtime_probe_tool_calling(
-    service: State<'_, AgentRuntimeService>,
-) -> Result<Value, String> {
-    let service = service.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || service.probe_tool_calling())
-        .await
-        .map_err(|error| format!("Agent Runtime probe worker failed: {error}"))?
+pub async fn agent_runtime_health(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<RuntimeSupervisor>().current(&app)?.health()
+    })
+    .await
+    .map_err(|error| format!("Agent Runtime health worker failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn agent_runtime_probe_tool_calling(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<RuntimeSupervisor>()
+            .current(&app)?
+            .probe_tool_calling()
+    })
+    .await
+    .map_err(|error| format!("Agent Runtime probe worker failed: {error}"))?
 }
 
 #[tauri::command]
 pub async fn agent_runtime_start_task_planning(
-    service: State<'_, AgentRuntimeService>,
+    app: AppHandle,
     task_id: String,
 ) -> Result<Value, String> {
-    let service = service.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || service.start_task_planning(&task_id))
-        .await
-        .map_err(|error| format!("Agent Runtime planning worker failed: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<RuntimeSupervisor>()
+            .current(&app)?
+            .start_task_planning(&task_id)
+    })
+    .await
+    .map_err(|error| format!("Agent Runtime planning worker failed: {error}"))?
 }
 
 #[tauri::command]
-pub async fn agent_runtime_execute_task(
-    service: State<'_, AgentRuntimeService>,
-    task_id: String,
-) -> Result<Value, String> {
-    let service = service.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || service.execute_task(&task_id))
-        .await
-        .map_err(|error| format!("Agent Runtime execution worker failed: {error}"))?
+pub async fn agent_runtime_execute_task(app: AppHandle, task_id: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<RuntimeSupervisor>()
+            .current(&app)?
+            .execute_task(&task_id)
+    })
+    .await
+    .map_err(|error| format!("Agent Runtime execution worker failed: {error}"))?
 }
 
 impl Drop for RuntimeProcess {

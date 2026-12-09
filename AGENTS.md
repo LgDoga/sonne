@@ -61,3 +61,14 @@ For an implementation task, report:
 4. Known limitations, skipped checks, and decisions still needed.
 
 After a meaningful checkpoint, update `PROGRESS.md`; update `AUDIT.md` only when a finding was revalidated or its evidence/status changed. Keep `ROADMAP.md` as the approved plan rather than rewriting it around a convenient implementation.
+
+## V2 execution and testing policy
+
+- Codex implements cohesive approved changes and writes automated tests.
+- The user executes all tests, builds, benchmarks and manual smoke checks.
+- Do not run these checks without explicit user authorization.
+- Report exact commands for the user to execute.
+- Fix confirmed failures in cohesive batches.
+- Do not claim unexecuted checks passed.
+- UI scenarios unavailable in the current application are N/A, not failures.
+- Commit and push only after user confirmation.

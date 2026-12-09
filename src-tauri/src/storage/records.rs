@@ -213,6 +213,14 @@ impl Storage {
             )
             .map_err(|e| format!("Cannot update chat timestamp: {e}"))?;
 
+        if assistant_content.is_empty() && assistant_model.is_some() {
+            transaction.execute(
+                "INSERT INTO agent_tasks(id,chat_id,message_id,task_type,status,model_name,runtime_name,request_json,created_at,updated_at)
+                 VALUES(?1,?2,?1,'chat','queued',?3,'chat-v2',?4,?5,?5)",
+                params![assistant_id,chat_id,assistant_model,serde_json::json!({"session":self.chat_session.id,"userId":user_id}).to_string(),timestamp]
+            ).map_err(|e| format!("Cannot enqueue chat turn: {e}"))?;
+        }
+
         let attachments = {
             let mut statement = transaction
                 .prepare(

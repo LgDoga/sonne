@@ -654,6 +654,7 @@ export async function createRuntime(hostBridge: HostBridgeClient) {
       return { taskId, cancelled: true };
     },
     async shutdown() {
+      await Promise.allSettled([...activeTaskCancellations.values()].map(cancel => cancel("shutdown")));
       await stopMastraWorkers();
       return { stopped: true };
     },

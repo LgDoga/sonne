@@ -11,7 +11,8 @@
     "test": "node --test tests/contextManager.test.ts tests/modelRouting.test.mjs tests/routerV2.test.mjs tests/ollamaLifecycle.test.ts tests/ollamaMetrics.test.ts tests/attachmentResolver.test.ts tests/documentSummaryBudget.test.ts tests/documentPipeline.test.ts",
     "check:rust:fmt": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check",
     "check:rust": "cargo test --manifest-path src-tauri/Cargo.toml && cargo check --manifest-path src-tauri/Cargo.toml",
-    "check": "npm run test && npm run build && npm run check:rust:fmt && npm run check:rust",
+    "check:backend-v2": "npm run test:chat --prefix agent-runtime && npm run build --prefix agent-runtime && cargo test --manifest-path src-tauri/Cargo.toml backend_v2",
+    "check": "npm run test && npm run test:chat --prefix agent-runtime && npm run build --prefix agent-runtime && npm run build && npm run check:rust:fmt && npm run check:rust",
     "prepare:agent-runtime": "node scripts/prepare-agent-runtime.mjs"
   },
   "dependencies": {

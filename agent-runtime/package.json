@@ -10,6 +10,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
+    "test:chat": "node --import tsx --test test/chat-engine.test.ts",
     "test": "tsx --test test/*.test.ts",
     "check": "npm run test && npm run build && node --check scripts/local-smoke.mjs",
     "integration:local": "npm run build && node scripts/local-smoke.mjs"

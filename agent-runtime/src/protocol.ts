@@ -1,10 +1,16 @@
 import { z } from "zod";
 
+import { ChatParams, PrepareParams } from "./chat-engine.js";
+
 const RequestBase = {
+  version: z.literal(2).optional(),
   id: z.string().min(1).max(128),
 };
 
 export const RuntimeCommandSchema = z.discriminatedUnion("method", [
+  z.object({ ...RequestBase, version: z.literal(2), method: z.literal("chat.prepare"), params: PrepareParams }),
+  z.object({ ...RequestBase, version: z.literal(2), method: z.literal("system.hello") }),
+  z.object({ ...RequestBase, version: z.literal(2), method: z.literal("chat.send"), params: ChatParams }),
   z.object({
     ...RequestBase,
     method: z.literal("health"),

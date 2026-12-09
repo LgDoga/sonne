@@ -62,3 +62,7 @@ Do not start a new roadmap stage before this task is complete.
 ### F-016 working-tree checkpoint
 
 Heartbeat failure and timeout handling was implemented in commit `c2f9eb4`. On macOS, `agent-runtime/node_modules/.bin/tsx --test tests/ollamaSchedulerHeartbeat.test.ts` passed 3 tests; `npm run check --prefix agent-runtime` passed 36 tests and its build; `npm run check` passed 205 root tests, frontend build, Rust formatting, 90 Rust tests and Cargo check. Ollama was reachable, but a real competing frontend/Agent/Vision smoke test was not performed: no running Sonne application or scheduler test interface was available. F-016 remains open pending that cross-process verification.
+
+## 2026-12-09 — V2 Block 1 working-tree checkpoint
+
+On `feat/sonne-v2` at base `0fb90d92b7e2b6765145ea0207f5a92e401d773f`, the backend chat path is implemented locally. One intermediate headless run streamed a synthetic reply from the installed Gemma through Rust and Node. The user took over further validation before the full gates. No implementation commit or push was made. See [V2 progress](docs/v2/PROGRESS.md) for the per-command results, remaining checks and desktop smoke. Historical roadmap and audit findings retain their previous status.

@@ -2389,7 +2389,7 @@ pub fn list_recoverable_agent_tasks(
             .connection
             .prepare(
                 "SELECT id FROM agent_tasks
-             WHERE status IN ('queued', 'planning', 'running', 'verifying')
+             WHERE runtime_name='mastra' AND task_type IN ('document-analysis','file-analysis','document-indexing') AND status IN ('queued', 'planning', 'running', 'verifying')
                AND cancel_requested = 0
                AND (status = 'queued' OR plan_json IS NOT NULL)
              ORDER BY updated_at ASC LIMIT ?1",

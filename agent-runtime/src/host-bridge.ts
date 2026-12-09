@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
 const HostMethodSchema = z.enum([
+  "chat_publish",
+  "chat_read_image",
   "ollama_scheduler_acquire",
   "ollama_scheduler_release",
   "ollama_scheduler_renew",

@@ -1,5 +1,6 @@
 pub mod archive;
 
+mod chat;
 pub mod processing;
 pub mod reconciliation;
 mod schema;
@@ -23,6 +24,7 @@ pub(super) const MAX_IMPORT_FILES: usize = 100;
 
 pub struct Storage {
     connection: Connection,
+    chat_session: std::sync::Arc<chat::ChatSession>,
     root_dir: PathBuf,
 }
 
@@ -235,7 +237,10 @@ impl Storage {
 
         blobs::recover_interrupted_operations(&connection, &root_dir)?;
         processing::recover_interrupted_document_processing(&connection)?;
+        let chat_session =
+            std::sync::Arc::new(chat::ChatSession::open(&root_dir, &mut connection)?);
         Ok(Self {
+            chat_session,
             connection,
             root_dir,
         })
@@ -306,6 +311,7 @@ impl Storage {
         Ok(Self {
             connection,
             root_dir: self.root_dir.clone(),
+            chat_session: self.chat_session.clone(),
         })
     }
 

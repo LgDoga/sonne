@@ -20,6 +20,7 @@ async function acquireAgentLease(
   signal: AbortSignal,
   heartbeatIntervalMs: number,
   renewTimeoutMs: number,
+  priority: "interactive" | "agent",
   onLeaseLost: (error: unknown) => void,
 ): Promise<() => void> {
   if (signal.aborted) {
@@ -30,7 +31,7 @@ async function acquireAgentLease(
   const acquire = hostBridge.request<string>("ollama_scheduler_acquire", {
     owner: SCHEDULER_OWNER,
     requestId,
-    priority: "agent",
+    priority,
     timeoutMs: 170_000,
   });
 
@@ -112,6 +113,8 @@ export function createSchedulerFetch(
   hostBridge: HostBridge,
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
   renewTimeoutMs = RENEW_TIMEOUT_MS,
+  priority: "interactive" | "agent" = "agent",
+  onGranted?: () => void,
 ): typeof fetch {
   return async (input, init) => {
     const callerSignal = init?.signal
@@ -144,6 +147,7 @@ export function createSchedulerFetch(
         controller.signal,
         heartbeatIntervalMs,
         renewTimeoutMs,
+        priority,
         (error) => {
           controller.abort(error);
           if (activeReader) {
@@ -152,8 +156,11 @@ export function createSchedulerFetch(
         },
       );
 
+      controller.signal.throwIfAborted();
+      onGranted?.();
       const response = await fetch(input, {
         ...init,
+        redirect: "error",
         signal: controller.signal,
       });
 
