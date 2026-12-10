@@ -54,3 +54,107 @@ Start the desktop smoke with `npm run tauri -- dev`. Check manual Gemma and Pro 
 - Non-blocking warnings: Rust unused code and large Vite bundle.
 - Packaged builds, Windows and real concurrent inference remain unverified.
 - Commit, push and independent source review remain pending.
+
+## Block 2 implementation handoff, 2026-12-09
+
+**Implementation present. Acceptance pending.** The working tree started clean on `feat/sonne-v2` at `19b0d05c5c6d934e23ea017363cf10f809832197`. The pre-edit snapshot of tracked files is `/private/tmp/sonne-block2.XIX10a`. No commit or push. The user owns verification. No tests, compilers, builds, benchmarks, smoke runs or database migrations were executed for this checkpoint. Earlier Block 1 results apply to their recorded baseline.
+
+### Implementation and changed files
+
+| Area | Paths relative to repository root | Implementation present |
+| --- | --- | --- |
+| Application Runtime | `agent-runtime/src/{index,protocol,host-bridge,local-gateway}.ts`, `agent-runtime/src/files/runtime.ts` | Typed file commands, cancellation and CPU admission. Background and required model work use the existing scheduler. |
+| Parsers | `agent-runtime/workers/{extract,file-worker}.mjs` | Text encodings, quoted CSV/TSV with coordinates, Office AST and Mammoth fallback, PDF page text/locators/rendered derivatives and raster occurrence records, image originals and offline OCR. Bounded batches and per-member archive provenance. |
+| Native lifecycle | `src-tauri/src/agent_runtime.rs`, `src-tauri/src/agent_runtime/files.rs`, `src-tauri/src/lib.rs` | Scoped start, join, status, preview, detach and model RPCs. Child lifecycle and deadlines, checkpointed resume, use of existing ZIP/TAR/GZ index and validated blob paths. |
+| SQLite | `src-tauri/src/storage/{mod,processing,file_engine}.rs`, `src-tauri/src/storage/migrations/009_file_stages.sql` | Optional v9 ledger, generation fencing, atomic units and search updates, per-asset enrichment, existing document tables and vec0 index, independently readable committed text. Live startup still targets v8. |
+| Desktop integration | `src/{fileRuntime,fileReader,documentSummaries}.ts`, `src/App.tsx`, `src/components/{ArchiveBrowser,FileAttachments,FilePreviewPane}.tsx` | Runtime client, original-image chat shortcut, enrichment before full summary, file/entry preview and search. v9 bypasses legacy parser claims and frontend Ollama file requests. React still selects evidence and coordinates summary groups. |
+| Packaging | `package.json`, `agent-runtime/{package.json,package-lock.json}`, `scripts/prepare-agent-runtime.mjs` | Pin existing parser closure in runtime, copy worker scripts and local compressed language files, install production dependencies from the runtime lock. Root parsers still serve v8. |
+| Tests | `agent-runtime/test/file-engine.test.ts`, `agent-runtime/test/fixtures/file-transport.mjs`, `src-tauri/src/storage/file_engine/tests.rs`, native tests in `agent_runtime/files.rs` | Copy migration/rollback, dedup and deletion across chats, atomic batch rollback, stale-generation rejection, recovery, queue cancellation, real child exit/stall, scoped FTS and one synthetic embedding, existing corpus DOCX/PDF and opt-in bilingual OCR. |
+| Record | `docs/v2/{DECISIONS,PROGRESS}.md`, root `PROGRESS.md` | Decisions, handoff, limitations and commands. |
+
+### User-run checks
+
+Use Node 24.22.1 or newer in the 24.x line. The one attempted dependency operation was an offline, lockfile-only install. npm reported `ENOTCACHED` for Mammoth. Parser entries were then sourced from the existing root lock, including integrity digests and optional platform entries. Installation and lockfile consistency remain unverified. Prepare dependencies with access to the package registry or a fully populated cache. All application processing should work offline once packaged.
+
+```sh
+cd ~/Projects/sonne
+npm ci
+npm ci --prefix agent-runtime
+export SONNE_FILE_CORPUS="$PWD/../sonne-benchmark-corpus-v2/source"
+export SONNE_FILE_OCR=1
+npm run check:files-v2
+npm run check --prefix agent-runtime
+npm run check:backend-v2
+npm run check
+cargo test --manifest-path src-tauri/Cargo.toml backend_v2::real_ollama_chat -- --ignored --nocapture
+```
+
+The existing corpus was present beside this checkout. Without the corpus environment variable, the corpus cases skip. The final Cargo command uses installed local Ollama/Gemma. The file transport fixture returns a synthetic vector.
+
+### Desktop and packaged smoke, isolated from live data
+
+Use a fresh fixture identifier for each rehearsal. The ignored Rust fixture starts with a synthetic, closed v8 database, copies it into a **new** destination, applies SQL there in a transaction and checks integrity and foreign keys. It refuses an existing destination. The commands below use the macOS application data location for that identifier.
+
+```sh
+cd ~/Projects/sonne
+export SONNE_BLOCK2_FIXTURE_DIR="$HOME/Library/Application Support/com.sonne.block2fixture"
+cargo test --manifest-path src-tauri/Cargo.toml prepare_v9_fixture -- --ignored --nocapture
+npm run tauri -- dev --config '{"identifier":"com.sonne.block2fixture"}'
+```
+
+Quit the development instance before using the packaged application. Prepare the package on each native target. On macOS, with the isolated fixture above, run locally with external network access disabled and local Ollama available.
+
+```sh
+npm run tauri -- build --config '{"identifier":"com.sonne.block2fixture","productName":"Sonne Block 2 Fixture"}'
+open "src-tauri/target/release/bundle/macos/Sonne Block 2 Fixture.app"
+```
+
+On Windows x64, use PowerShell in the repository with Node 24, Rust and Tauri prerequisites available. Use a fresh identifier/destination and install or run the resulting fixture package. Windows build and runtime remain unverified.
+
+```powershell
+$env:SONNE_BLOCK2_FIXTURE_DIR = Join-Path $env:APPDATA 'com.sonne.block2fixture'
+cargo test --manifest-path src-tauri/Cargo.toml prepare_v9_fixture -- --ignored --nocapture
+'{"identifier":"com.sonne.block2fixture","productName":"Sonne Block 2 Fixture"}' | Set-Content -Encoding ascii "$env:TEMP/sonne-block2-config.json"
+npm run tauri -- build --config "$env:TEMP/sonne-block2-config.json"
+```
+
+Keep the live v8 database closed during any future backup rehearsal. Preserve the entire app-data directory including blobs and SQLite WAL/SHM files as a consistent backup, then use a separate copy. Applying SQL to live data requires separate approval.
+
+### Acceptance work still open
+
+- On the isolated profile, import `05-images.docx`, `02-scanned.pdf`, `03-mixed-content.pdf` and `12-nested-archive.zip`. Compare text, occurrence count, source location, OCR and archive entries to the corpus truth. Repeat with malformed, password-protected, mixed-encoding and large inputs. Check unsupported and failed coverage in partial previews and full-analysis errors.
+- Send a single original image to Gemma while an embedding is queued, then send text to Pro AI and test Stop, manual selection, thinking and streaming during OCR. Repeat identical attachments and delete one chat. Interrupt the runtime while processing a multi-page document, resume and inspect both FTS and vectors for duplicates. Verify actual Ollama server behavior under cancellation and desktop responsiveness.
+- Whole-document Office parsing and whole-file PDF input remain memory-bound. PDF raster records point to rendered page derivatives. Original raster recovery, region/tile rendering and fine-detail coverage remain incomplete. Unsupported Office assets and fallback parsing can produce partial results. Some Office auxiliary structures still need corpus coverage.
+- Archive member bytes come only from the existing native safety-checked index. The runtime reads one member at a time, but requesting preview of an unprocessed archive member can trigger traversal of the whole archive. Recovery can reread the interrupted page, member or Office AST. Consumer sharing is per supervisor; separate app instances wait for ownership rather than registering a durable shared consumer.
+- The scheduler controls request admission. The current implementation does not demonstrate server-side cancellation, strict process-tree or OS memory confinement, cleanup after abrupt termination of the native app, or fairness under sustained load. Full chat evidence selection and Map/Reduce group coordination still run in the frontend.
+- Native canvas notices, offline installation, both packaged targets, real OCR/Vision accuracy and the complete Block 1 regression matrix need user evidence. No pass count for Block 2. Resume with the first failing verification command and its output.
+
+## Block 2 manual results and corrective implementation, 2026-12-10
+
+**Prior snapshot, user-reported on the isolated v9 profile.** Dependency installation and all automated gates passed. The copy migration passed integrity and foreign-key checks. Ordinary chat passed. Gemma analyzed an original image after Pro AI in 20 s. TXT analysis returned correct data in 36.9 s. The six-image DOCX was partial in 152.3 s and the six-page digital PDF failed in 49.7 s. No test totals or separate commit SHA for that working tree were supplied. The local SHA-256 and Rust formatting fixes are present.
+
+**Read-only diagnosis.** In the isolated test database the digital PDF had 96 ordered native text chunks, including six page IDs and six control values. The stored user prompt contained six search hits with the single word “сторінки”. The previous whole-document classifier had routed the page-by-page question to ranked search. In the DOCX, six OCR records and six Vision descriptions were durable. The old prompt combined per-asset evidence with overlapping search hits and context truncation. It contained all six OCR markers. The model omitted number five from its answer. The prior TXT control code was absent from that DOCX prompt, present in two earlier same-chat rows eligible for history, and present in the DOCX answer. Those observations explain the paths for missing evidence and cross-file contamination. They do not establish the factual accuracy of the stored model descriptions.
+
+**Implementation present on the current uncommitted tree.**
+
+- Explicit requests for each page or each illustration use scoped source enumeration in the existing chat runtime. Rust resolves immutable references, confirms page inventory and fixes a chunk cursor for the generation. Node pulls ordered, bounded evidence batches. Existing v9 cache rows remain usable. Page text is reconstructed from PDF.js text items in source order. Long source text is processed in bounded model calls. Regular targeted PDF search also expands word hits with nearby same-page text.
+- The application emits a section for every Office image occurrence. Its stored source description, OCR and model interpretation are distinguished. Missing evidence stays visible. The final synthesis cannot remove an occurrence from the delivered report. Exact short native page text and its control identifiers remain visible alongside page analysis. Ordinary chat retains history. V9 file turns explicitly scope the evidence to selected attachments, including explicitly resolved historical references.
+- Parser batches now require a native commit acknowledgement. Parent pipe closure is monitored outside the parsing thread. Last-consumer cancellation fences writes, and native finalization waits for the parser to terminate. Opening an isolated v9 database reconciles abandoned running stages under their existing ownership locks.
+- Additional paths include `agent-runtime/src/files/report.ts`, `agent-runtime/src/{chat-engine,shared/contextManager}.ts`, `src-tauri/src/agent_runtime/{chat,chat_report}.rs`, `src-tauri/src/storage/chat.rs` and `src/chatRuntime.ts`. Regression cases are in the existing file suite and the native chat report module. Pre-edit backups for resumed work are `/private/tmp/sonne-block2-resume-p4bu4ttd` and `/private/tmp/sonne-block2-report-oll0b41m`.
+
+**Current verification status.** No tests, builds, benchmarks or live migrations were executed by Codex. The earlier successful gates predate these edits. The next user checks are:
+
+```sh
+cd ~/Projects/sonne
+export SONNE_FILE_CORPUS="$PWD/../sonne-benchmark-corpus-v2/source"
+export SONNE_FILE_OCR=1
+npm run check:files-v2
+npm run check:backend-v2
+npm run check --prefix agent-runtime
+npm run check
+npm run tauri -- dev --config '{"identifier":"com.sonne.block2fixture"}'
+```
+
+Reuse the existing isolated profile and issue new turns with the original prompts. Check PDF pages 1–6 against their respective title, DIGITAL-PDF-PAGE marker and values 1001–1006. After the TXT turn, check six distinct DOCX sections including image five, source-bound OCR and absence of the unrelated TXT control code. Repeat the Gemma original image, plain chat and Stop cases for regression. No migration or reimport is needed just to consume the recorded file cache. Visual accuracy, ambiguous-language routing, repeated annotations, multi-column PDF reading order, hard process death and packaged targets still require evaluation. Explicit image-by-image region analysis within PDF remains incomplete. Numerical section coverage does not verify a model description. No Block 3 work, commit or push.
+
+The native `file_engine_report_tests` case also drives the compiled runtime through the chat supervisor using a synthetic transport. It records six page-analysis requests and a conclusion, then checks the terminal answer against the persisted assistant message. This is an authored regression case and has not been executed on the corrective snapshot.

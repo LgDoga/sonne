@@ -1,3 +1,4 @@
+import { backendFilesEnabled, fileModel } from "../fileRuntime";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -51,7 +52,7 @@ export default function FilePreviewPane({
     try {
       let queryEmbedding: number[] | null = null;
       try {
-        const vectors = await createEmbeddings(OLLAMA_HOST, [query]);
+        const vectors = await backendFilesEnabled() ? await fileModel<number[][]>({ kind: "query", text: query }) : await createEmbeddings(OLLAMA_HOST, [query]);
         const candidate = vectors[0];
         if (candidate?.length === 768 && candidate.every(Number.isFinite)) {
           queryEmbedding = candidate;
@@ -89,6 +90,7 @@ export default function FilePreviewPane({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     let objectUrl: string | null = null;
 
     setContent("");
@@ -97,6 +99,7 @@ export default function FilePreviewPane({
     setLoading(true);
 
     const input = {
+      signal: controller.signal,
       id: attachment.id,
       chatId: attachment.chatId,
       attachmentVersionId: attachment.attachmentVersionId,
@@ -145,6 +148,7 @@ export default function FilePreviewPane({
 
     return () => {
       cancelled = true;
+      controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [

@@ -285,10 +285,30 @@ export function buildBoundedContextPrompt(input: {
   };
 }
 
+/** Explicit structural coverage requires enumeration of source occurrences. */
+export function documentCoverageRequest(prompt: string): "pages" | "images" | null {
+  const text = prompt.normalize("NFKC").toLocaleLowerCase("uk-UA");
+  const qualifier = /(?:^|[^\p{L}])(?:усі|всі|всіх|усіх|кожн\p{L}*|кожен|жодн\p{L}*|all|every|each)\s+(?:(?:з|із|of|the|embedded|вкладених|цих)\s+)*/gu;
+  for (const match of text.matchAll(qualifier)) {
+    const noun = text.slice(match.index! + match[0].length);
+    if (/^(?:сторін\p{L}*|pages?\b)/u.test(noun)) return "pages";
+    if (/^(?:зображенн\p{L}*|ілюстраці\p{L}*|малюн\p{L}*|images?\b|illustrations?\b|figures?\b|pictures?\b)/u.test(noun)) return "images";
+  }
+  if (/(?:page[- ]by[- ]page|посторінков|сторінка за сторінкою)/u.test(text)) return "pages";
+  return null;
+}
+
+/** A standalone count can be answered from the persisted inventory. */
+export function documentCountRequest(prompt: string): "pages" | "images" | null {
+  const text = prompt.trim().toLowerCase().replace(/[?.!]+$/u, "");
+  const match = /^(?:скажи,?\s+)?(?:скільки|яка кількість|how many)\s+(сторінок|зображень|ілюстрацій|pages|images|illustrations)(?:\s+(?:у|в|містить|does|are in|in)\s+(?:цьому\s+|цьому ж\s+|the\s+|this\s+)?(?:файлі|документі|документ|pdf|docx|file|document)(?:\s+(?:contain|have))?)?$/iu.exec(text);
+  return !match ? null : /сторінок|pages/.test(match[1]!) ? "pages" : "images";
+}
+
 /** Detect explicit requests for a comprehensive, whole-document summary. */
 export function isFullDocumentSummaryRequest(prompt: string): boolean {
   const normalized = prompt.trim().toLocaleLowerCase("uk-UA").replace(/[.!?]+$/u, "").trim();
-  return /(?:повн(?:ий|ого|у|е)\s+(?:огляд|підсумок|резюме|аналіз)|детальн(?:ий|ого|у)\s+(?:огляд|підсумок|аналіз)|усього\s+документа|весь\s+документ|усі\s+розділи|всі\s+розділи|повністю\s+проаналізуй|full\s+(?:document\s+)?summary|comprehensive\s+summary|entire\s+document|all\s+sections|summari[sz]e\s+(?:the\s+)?(?:whole|entire)\s+(?:file|document))/iu.test(normalized);
+  return /(?:(?:проаналізуй|прочитай|оглянь|підсумуй|analy[sz]e|summari[sz]e|review)\s+(?:(?:детально|цей|прикріплен\p{L}*|цей самий|this|the|attached)\s+)*(?:файл|документ|архів|pdf|docx|archive|file|document)|увесь\s+(?:файл|документ|pdf)|(?:всі|усі|кожну)\s+(?:частини|частину|сторінки)|весь\s+(?:файл|pdf)|цілком|in full|повн(?:ий|ого|у|е)\s+(?:огляд|підсумок|резюме|аналіз)|детальн(?:ий|ого|у)\s+(?:огляд|підсумок|аналіз)|усього\s+документа|весь\s+документ|усі\s+розділи|всі\s+розділи|повністю\s+проаналізуй|full\s+(?:document\s+)?summary|comprehensive\s+summary|entire\s+document|all\s+sections|summari[sz]e\s+(?:the\s+)?(?:whole|entire)\s+(?:file|document))/iu.test(normalized);
 }
 
 /**

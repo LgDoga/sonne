@@ -1,6 +1,7 @@
 pub mod archive;
 
 mod chat;
+pub mod file_engine;
 pub mod processing;
 pub mod reconciliation;
 mod schema;
@@ -104,9 +105,9 @@ impl Storage {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| format!("Cannot read database version: {error}"))?;
 
-        if current_version > SCHEMA_VERSION {
+        if current_version > 9 {
             return Err(format!(
-                "Database version {current_version} is newer than supported version {SCHEMA_VERSION}"
+                "Database version {current_version} is newer than supported version 9"
             ));
         }
 
@@ -237,6 +238,9 @@ impl Storage {
 
         blobs::recover_interrupted_operations(&connection, &root_dir)?;
         processing::recover_interrupted_document_processing(&connection)?;
+        if current_version == 9 {
+            file_engine::recover_stages(&connection, &root_dir)?;
+        }
         let chat_session =
             std::sync::Arc::new(chat::ChatSession::open(&root_dir, &mut connection)?);
         Ok(Self {
@@ -302,7 +306,7 @@ impl Storage {
         let schema_version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| format!("Cannot inspect worker schema version: {error}"))?;
-        if schema_version != SCHEMA_VERSION {
+        if !matches!(schema_version, SCHEMA_VERSION | 9) {
             return Err(format!(
                 "Worker database schema mismatch: expected {SCHEMA_VERSION}, found {schema_version}"
             ));

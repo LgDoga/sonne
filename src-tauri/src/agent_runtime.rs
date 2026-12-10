@@ -1,4 +1,6 @@
 pub mod chat;
+mod chat_report;
+pub mod files;
 use std::{
     collections::HashMap,
     env, fs,
@@ -27,10 +29,12 @@ const MAX_IPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_AGENT_MODEL: &str = "sonne-pro-ai:latest";
 
 struct RuntimeShared {
+    files: files::FileRuntime,
     storage: Arc<Mutex<Storage>>,
     stdin: SyncSender<Vec<u8>>,
     closed: AtomicBool,
     chats: Mutex<HashMap<String, chat::ChatScope>>,
+    chat_finished: std::sync::Condvar,
     pending: Mutex<HashMap<String, SyncSender<Result<Value, String>>>>,
     active_task_id: Mutex<Option<String>>,
     next_id: AtomicU64,
@@ -115,10 +119,12 @@ impl AgentRuntimeService {
             })
             .map_err(|e| e.to_string())?;
         let shared = Arc::new(RuntimeShared {
+            files: files::FileRuntime::new(PathBuf::from(command.get_program()), entrypoint),
             storage,
             stdin: writer,
             closed: AtomicBool::new(false),
             chats: Mutex::new(HashMap::new()),
+            chat_finished: std::sync::Condvar::new(),
             pending: Mutex::new(HashMap::new()),
             active_task_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
@@ -181,9 +187,17 @@ impl AgentRuntimeService {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_string();
-                            if value.get("method").and_then(Value::as_str)
-                                == Some("ollama_scheduler_acquire")
-                            {
+                            if matches!(
+                                value.get("method").and_then(Value::as_str),
+                                Some(
+                                    "ollama_scheduler_acquire"
+                                        | "chat_file_read"
+                                        | "file_worker"
+                                        | "file_next"
+                                        | "file_result"
+                                        | "file_image_chunk"
+                                )
+                            ) {
                                 let shared = Arc::clone(&shared);
                                 thread::spawn(move || {
                                     let result = Self::dispatch_host_request(&shared, &value);
@@ -243,7 +257,16 @@ impl AgentRuntimeService {
             .filter(Value::is_object)
             .ok_or_else(|| "Host request params must be an object".to_string())?;
 
-        if matches!(method, "chat_publish" | "chat_read_image") {
+        if matches!(
+            method,
+            "file_worker" | "file_next" | "file_result" | "file_image_chunk"
+        ) {
+            return files::host(shared, method, &params);
+        }
+        if matches!(
+            method,
+            "chat_publish" | "chat_read_image" | "chat_file_read"
+        ) {
             return chat::host(shared, method, &params);
         }
         if shared.closed.load(Ordering::Acquire) {
@@ -467,6 +490,16 @@ impl AgentRuntimeService {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.request_notifying(method, params, timeout, || {})
+    }
+
+    fn request_notifying(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        queued: impl FnOnce(),
+    ) -> Result<Value, String> {
         {
             let mut child = self
                 .process
@@ -511,6 +544,7 @@ impl AgentRuntimeService {
             return Err(error);
         }
 
+        queued();
         match receiver.recv_timeout(timeout) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {

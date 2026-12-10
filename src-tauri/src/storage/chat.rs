@@ -70,10 +70,17 @@ impl Storage {
         Ok(())
     }
 
-    pub fn chat_input(&self, task: &str) -> Result<(String, String, String, Vec<Value>), String> {
+    pub fn chat_input(
+        &self,
+        task: &str,
+        include_history: bool,
+    ) -> Result<(String, String, String, Vec<Value>), String> {
         let (chat, model, user_row, prompt): (String,String,i64,String) = self.connection.query_row(
             "SELECT a.chat_id,a.model_used,u.rowid,COALESCE(u.prompt_content,u.content) FROM messages a JOIN messages u ON u.rowid=(SELECT max(rowid) FROM messages WHERE chat_id=a.chat_id AND rowid<a.rowid) WHERE a.id=?1 AND a.role='assistant' AND u.role='user'",
             [task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|e| e.to_string())?;
+        if !include_history {
+            return Ok((chat, model, prompt, vec![]));
+        }
         // Fetch recent rows lazily. The largest model window is 12288 tokens.
         // Bound the transport before materializing a long persisted conversation.
         let mut stmt = self.connection.prepare("SELECT role,substr(COALESCE(prompt_content,content),1,64000) FROM messages m WHERE chat_id=?1 AND rowid<?2 AND role IN ('assistant','user') AND NOT EXISTS (SELECT 1 FROM agent_tasks t WHERE t.runtime_name='chat-v2' AND t.status!='completed' AND (t.message_id=m.id OR json_extract(t.request_json,'$.userId')=m.id)) ORDER BY rowid DESC").map_err(|e| e.to_string())?;

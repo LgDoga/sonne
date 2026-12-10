@@ -220,3 +220,23 @@ test("all previous files include supported archives", () => {
   assert.equal(result.status, "resolved");
   assert.ok(result.references.some((item) => item.attachment.id === "archive-2"));
 });
+
+test("page and image ordinals on a current upload do not select a past upload", () => {
+  const result = resolveConversationAttachmentReferences({
+    prompt: "Опиши першу сторінку PDF і кожне зображення у прикріпленому файлі",
+    currentNames: ["Requirements.pdf"], chatId: "chat-a", history,
+  });
+  assert.equal(result.status, "none");
+});
+
+test("a named container is authoritative when its contents mention multiple media types", () => {
+  assert.deepEqual(resolve("У Requirements.pdf проаналізуй усі сторінки і кожне зображення").references.map(s => s.attachment.id), ["a"]);
+  assert.deepEqual(resolve("Зістав Requirements.pdf і Report.docx").references.map(s => s.attachment.id), ["a","b"]);
+  assert.deepEqual(resolve("Нагадай контрольне число у цьому документі").references.map(s => s.attachment.id), ["b"]);
+  assert.equal(resolve("Привіт").status, "none");
+});
+
+test("implicit lookup follows a named older source after intervening uploads", () => {
+  const turns = [...history, {dbId:"m3",role:"user",content:"Опиши Requirements.pdf"}];
+  assert.deepEqual(resolve("Нагадай контрольне число",turns).references.map(s=>s.attachment.id),["a"]);
+});

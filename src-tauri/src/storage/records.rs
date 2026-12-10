@@ -125,7 +125,7 @@ impl Storage {
 
         let transaction = self
             .connection
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("Cannot start turn transaction: {e}"))?;
 
         let chat_exists: bool = transaction
@@ -321,7 +321,7 @@ impl Storage {
 
         let transaction = self
             .connection
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("Cannot start message transaction: {error}"))?;
 
         let chat_exists: bool = transaction
@@ -420,7 +420,7 @@ impl Storage {
         let timestamp = now_timestamp()?;
         let transaction = self
             .connection
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("Cannot start message update: {error}"))?;
 
         let chat_id: String = transaction
@@ -479,7 +479,7 @@ impl Storage {
         let timestamp = now_timestamp()?;
         let transaction = self
             .connection
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("Cannot start chat rewind: {error}"))?;
 
         let (target_rowid, role): (i64, String) = transaction
@@ -527,7 +527,7 @@ impl Storage {
     pub fn delete_chat(&mut self, chat_id: &str) -> Result<bool, String> {
         let transaction = self
             .connection
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("Cannot start chat deletion: {error}"))?;
 
         let affected = {

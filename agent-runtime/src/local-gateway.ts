@@ -20,7 +20,7 @@ async function acquireAgentLease(
   signal: AbortSignal,
   heartbeatIntervalMs: number,
   renewTimeoutMs: number,
-  priority: "interactive" | "agent",
+  priority: "interactive" | "agent" | "background",
   onLeaseLost: (error: unknown) => void,
 ): Promise<() => void> {
   if (signal.aborted) {
@@ -113,7 +113,7 @@ export function createSchedulerFetch(
   hostBridge: HostBridge,
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
   renewTimeoutMs = RENEW_TIMEOUT_MS,
-  priority: "interactive" | "agent" = "agent",
+  priority: "interactive" | "agent" | "background" = "agent",
   onGranted?: () => void,
 ): typeof fetch {
   return async (input, init) => {
@@ -121,10 +121,17 @@ export function createSchedulerFetch(
       ?? (input instanceof Request ? input.signal : undefined);
     const controller = new AbortController();
 
+    let release: (() => void) | undefined;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let finishActiveStream: () => void = () => {};
+
     const forwardAbort = () => {
       controller.abort(
         callerSignal?.reason ?? new Error("Ollama request cancelled."),
       );
+      if (activeReader) {
+        void activeReader.cancel(controller.signal.reason).catch(() => undefined).finally(() => finishActiveStream());
+      }
     };
 
     if (callerSignal?.aborted) {
@@ -132,10 +139,6 @@ export function createSchedulerFetch(
     } else {
       callerSignal?.addEventListener("abort", forwardAbort, { once: true });
     }
-
-    let release: (() => void) | undefined;
-    let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    let finishActiveStream: () => void = () => {};
 
     const cleanupSignal = () => {
       callerSignal?.removeEventListener("abort", forwardAbort);
@@ -181,6 +184,10 @@ export function createSchedulerFetch(
       };
 
       finishActiveStream = finish;
+      if (controller.signal.aborted) {
+        await activeReader.cancel(controller.signal.reason);
+        controller.signal.throwIfAborted();
+      }
 
       const body = new ReadableStream<Uint8Array>({
         async pull(streamController) {

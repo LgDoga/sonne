@@ -1,3 +1,4 @@
+import { backendFilesEnabled, fileIdentity, fileStage, EXTRACTOR_VERSION } from "./fileRuntime";
 import { invoke } from "@tauri-apps/api/core";
 import { mapOfficeChunksToIndex } from "./documentChunking";
 import { encodeExtractedDocumentBinaryPayload } from "./documentBinaryIpc";
@@ -265,7 +266,7 @@ export interface StoredAttachmentInput {
 }
 
 export const EXTRACTOR_ID = "sonne-unified";
-export const EXTRACTOR_VERSION = "officeparser-8.9.0_tesseract-7.0.0_assets-v6-occurrence-abort";
+export { EXTRACTOR_VERSION } from "./fileRuntime";
 const STORED_READ_CHUNK_SIZE = 4 * 1024 * 1024;
 const INDEX_CHUNK_TARGET_TOKENS = 800;
 const INDEX_CHUNK_OVERLAP_TOKENS = 120;
@@ -335,6 +336,7 @@ export async function loadStoredAttachment(
   let offset = 0;
 
   while (offset < attachment.originalSize) {
+    attachment.signal?.throwIfAborted();
     const length = Math.min(
       STORED_READ_CHUNK_SIZE,
       attachment.originalSize - offset,
@@ -1726,6 +1728,17 @@ async function extractStoredFile(
 export async function readStoredAttachment(
   attachment: StoredAttachmentInput,
 ): Promise<ReadFileResult> {
+  if (await backendFilesEnabled()) {
+    const identity = fileIdentity(attachment);
+    const preview = () => invoke<string>("files_preview", { identity });
+    let content = await preview();
+    if (!content) {
+      await fileStage(attachment, "extraction");
+      content = await preview();
+    }
+    return { name: attachment.fileName, size: attachment.originalSize,
+      type: isArchiveName(attachment.fileName) ? "text" : getFileType(new File([], attachment.fileName)), content };
+  }
   const file = await loadStoredAttachment(attachment);
   return readFile(file, attachment.signal);
 }
@@ -1874,9 +1887,13 @@ function storedAttachmentProcessingKey(attachment: StoredAttachmentInput): strin
  * the send pipeline. The reference and immutable version are both part of the
  * key, so a later file version can never reuse an earlier processing promise.
  */
-export function processStoredAttachment(
+export async function processStoredAttachment(
   attachment: StoredAttachmentInput,
 ): Promise<StoredAttachmentProcessingResult> {
+  if (await backendFilesEnabled()) {
+    const documentId = await fileStage(attachment, "extraction", attachment.onProgress ? "background" : "required");
+    return { status: "completed", documentId };
+  }
   try {
     throwIfAborted(attachment.signal);
   } catch (error) {
@@ -2134,6 +2151,10 @@ function processStoredAttachmentEmbeddings(
 export async function retryStoredAttachmentEmbeddings(
   attachment: StoredAttachmentInput,
 ): Promise<void> {
+  if (await backendFilesEnabled()) {
+    await fileStage(attachment, "vectorIndex", "background");
+    return;
+  }
   const key = attachmentEmbeddingKey(attachment);
   const existing = inFlightAttachmentEmbedding.get(key);
   if (existing) {

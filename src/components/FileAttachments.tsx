@@ -52,14 +52,26 @@ export default function FileAttachments({
   const importInProgress = useRef(false);
   const [archiveReferenceId, setArchiveReferenceId] = useState<string | null>(null);
 
+  const viewedArchive = attachments.find(a => a.id === archiveReferenceId);
   const processingReferences = useRef(new Set<string>());
 
   const [processingStatus, setProcessingStatus] = useState<Record<string, "processing" | "failed" | "embedding-failed" | "completed">>({});
   const [processingDetails, setProcessingDetails] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    let disposed = false;
+  const activeFiles = useRef(new Map<string, AbortController>());
+  useEffect(() => () => {
+    for (const controller of activeFiles.current.values()) controller.abort();
+    activeFiles.current.clear();
+    processingReferences.current.clear();
+  }, []);
 
+  useEffect(() => {
+    const currentIds = new Set(attachments.map(a => a.id));
+    for (const [id, controller] of activeFiles.current) {
+      if (!currentIds.has(id)) {
+        controller.abort(); activeFiles.current.delete(id); processingReferences.current.delete(id);
+      }
+    }
     const pending = attachments.filter((attachment) => {
       if (processingReferences.current.has(attachment.id)) return false;
 
@@ -68,6 +80,8 @@ export default function FileAttachments({
     });
 
     for (const attachment of pending) {
+      const controller = new AbortController();
+      activeFiles.current.set(attachment.id, controller);
       setProcessingStatus((current) => ({
         ...current,
         [attachment.id]: "processing",
@@ -75,6 +89,7 @@ export default function FileAttachments({
 
       void processStoredAttachment({
         id: attachment.id,
+        signal: controller.signal,
         chatId: attachment.chatId || chatId,
         attachmentVersionId: attachment.attachmentVersionId,
         versionNumber: attachment.versionNumber,
@@ -82,7 +97,7 @@ export default function FileAttachments({
         mimeType: attachment.mimeType,
         originalSize: attachment.originalSize,
         onProgress: (message) => {
-          if (disposed) return;
+          if (controller.signal.aborted) return;
           setProcessingDetails((current) => ({ ...current, [attachment.id]: message }));
           if (message.startsWith("Текст і повнотекстовий пошук доступні; семантичний індекс відкладено:")) {
             processingReferences.current.delete(attachment.id);
@@ -91,7 +106,7 @@ export default function FileAttachments({
         },
       })
         .then(() => {
-          if (disposed) return;
+          if (controller.signal.aborted) return;
           setProcessingDetails((current) => {
             if (current[attachment.id]?.startsWith("Текст і повнотекстовий пошук доступні; семантичний індекс відкладено:")) {
               return current;
@@ -106,8 +121,8 @@ export default function FileAttachments({
           }));
         })
         .catch((cause) => {
+          if (controller.signal.aborted) return;
           processingReferences.current.delete(attachment.id);
-          if (disposed) return;
 
           setProcessingDetails((current) => {
             const next = { ...current };
@@ -126,12 +141,6 @@ export default function FileAttachments({
           setError(`${attachment.fileName}: ${message}`);
         });
     }
-
-    
-
-    return () => {
-      disposed = true;
-    };
   }, [attachments, chatId]);
 
   useEffect(() => {
@@ -422,11 +431,13 @@ export default function FileAttachments({
         </div>
       )}
 
-      {archiveReferenceId && (
+      {archiveReferenceId && viewedArchive && (
         <ArchiveBrowser
           key={`${chatId}:${archiveReferenceId}`}
           chatId={chatId}
           referenceId={archiveReferenceId}
+          attachmentVersionId={viewedArchive.attachmentVersionId}
+          versionNumber={viewedArchive.versionNumber}
           onClose={() => setArchiveReferenceId(null)}
     onAddToContext={onArchiveContent}
         />

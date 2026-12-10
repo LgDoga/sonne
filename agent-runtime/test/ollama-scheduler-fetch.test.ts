@@ -195,3 +195,21 @@ test("hung renewal aborts the stream and releases once even if renewal resolves 
     globalThis.fetch = originalFetch;
   }
 });
+
+test("Stop releases an admitted lease even when the caller never reads the response", async t => {
+  const calls: string[] = [];
+  const host = { request: async (method: string) => {
+    calls.push(method);
+    return method === "ollama_scheduler_acquire" ? "token" : true;
+  } };
+  let cancelled = false;
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    cancel() { cancelled = true; },
+  })));
+  const stop = new AbortController();
+  await createSchedulerFetch(host as unknown as HostBridge)("http://127.0.0.1:11434/api/chat", { signal: stop.signal });
+  stop.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(cancelled);
+  assert.equal(calls.filter(c => c === "ollama_scheduler_release").length, 1);
+});

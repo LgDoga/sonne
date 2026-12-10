@@ -15,6 +15,7 @@ export type AttachmentCandidate = {
 export type HistoricalMessageLike = {
   dbId?: string;
   role: string;
+  content?: string;
   attachments?: readonly AttachmentCandidate[];
 };
 
@@ -147,6 +148,7 @@ export function resolveConversationAttachmentReferences(input: {
   chatId: string;
   history: readonly HistoricalMessageLike[];
   maxResults?: number;
+  currentNames?: readonly string[];
 }): HistoricalAttachmentResolution {
   const prompt = input.prompt.trim();
   if (!prompt || !input.chatId) return emptyResolution();
@@ -177,22 +179,30 @@ export function resolveConversationAttachmentReferences(input: {
     }
   }
 
+  const current = input.currentNames ?? [];
+  // Page/image ordinals describe content, not an earlier upload.
+  const historical = /(?:попередн|раніш|надсила|минул|previous|earlier|prior|first (?:file|document)|last (?:file|document))/iu.test(prompt) || isFirstRequest(prompt) || isSecondRequest(prompt);
+  const named = candidates.filter(({ attachment }) => filenameMentioned(prompt, attachment.fileName) &&
+    (historical || !current.some(name => normalize(name) === normalize(attachment.fileName))));
+  if (current.length && !named.length && !historical) return emptyResolution();
+  const followUp = !current.length && /(?:у цьому (?:файлі|документі)|(?:проаналізуй|перевір|прочитай)\s+(?:цей|прикріплений|весь|увесь)\s+(?:файл|документ|pdf|docx)|(?:проаналізуй|прочитай)\s+(?:pdf|docx)\b|цього (?:файла|файлу|документа)|у ньому|у ній|(?:кожн\p{L}*|усі|всі)\s+(?:сторін|зображенн)|(?:повтори|нагадай|знайди|яке)\s+(?:контрольн\p{L}*\s+)?(?:число|код|значення)|this (?:file|document)|each page|each image)/iu.test(prompt);
   if (candidates.length === 0) {
     return userReferenceIntent(prompt)
       ? { status: "not-found", references: [], candidates: [], reason: "У цьому чаті немає доступних попередніх вкладень, що відповідають запиту.", omittedCount: 0 }
       : emptyResolution();
   }
 
-  const named = candidates.filter((candidate) => filenameMentioned(prompt, candidate.attachment.fileName));
-  const hasReferenceIntent = userReferenceIntent(prompt);
+  const hasReferenceIntent = userReferenceIntent(prompt) || followUp || (!current.length && allRequested);
   if (named.length === 0 && !hasReferenceIntent) return emptyResolution();
 
   const fileTypePrompt = allRequested ? removeMentionedFilenames(prompt, named) : prompt;
-  let pool = allRequested
+  const contentRequest = /(?:сторін|pages?|ілюстрац|зображенн.+(?:вкладенн|документ|файл|pdf|docx)|(?:вкладенн|документ|файл|pdf|docx).+зображенн)/iu.test(prompt);
+  const scopePrompt = contentRequest ? prompt.replace(/зображенн\p{L}*|картинк\p{L}*|images?\b/giu, "") : prompt;
+  const pool = allRequested
     ? candidates.filter((candidate) => matchesFileType(fileTypePrompt, candidate.attachment))
     : named.length > 0
       ? named
-      : candidates.filter((candidate) => matchesFileType(prompt, candidate.attachment));
+      : candidates.filter((candidate) => matchesFileType(scopePrompt, candidate.attachment));
 
   if (pool.length === 0) {
     return {
@@ -204,13 +214,35 @@ export function resolveConversationAttachmentReferences(input: {
     };
   }
 
+  if (followUp && !named.length && !historical && !allRequested) {
+    // An intervening turn can switch back to a named, older document.
+    // Only a user message may establish that scope.
+    let ordinal = messageOrdinal;
+    for (let i = input.history.length - 1; i >= 0; i--) {
+      const turn = input.history[i];
+      if (!turn || turn.role !== "user") continue;
+      const own = candidates.filter(source => source.messageOrdinal === ordinal);
+      const active = own.length ? own : candidates.filter(source => source.messageOrdinal < ordinal &&
+        filenameMentioned(turn.content ?? "", source.attachment.fileName));
+      ordinal--;
+      if (active.length) {
+        const latestByName = new Map(active.map(source => [normalize(source.attachment.fileName), source]));
+        const scoped = pool.filter(source => latestByName.get(normalize(source.attachment.fileName)) === source);
+        if (scoped.length === 1) return { ...emptyResolution(), status: "resolved", references: scoped };
+        break;
+      }
+    }
+  }
   const latestMessageOrdinal = pool[pool.length - 1].messageOrdinal;
   const latestMessageCandidates = pool.filter((candidate) => candidate.messageOrdinal === latestMessageOrdinal);
   let selected: HistoricalAttachmentReference[];
 
   if (isAllRequest(prompt)) {
     selected = pool;
-  } else if (requestsMultipleFileTypes(prompt) && pool.length > 1) {
+  } else if (named.length > 0) {
+    const byName = new Map(named.map(source => [normalize(source.attachment.fileName), source]));
+    selected = [...byName.values()];
+  } else if (requestsMultipleFileTypes(scopePrompt) && pool.length > 1) {
     return {
       status: "ambiguous",
       references: [],
@@ -222,10 +254,6 @@ export function resolveConversationAttachmentReferences(input: {
     selected = [pool[0]];
   } else if (isSecondRequest(prompt)) {
     selected = pool.length >= 2 ? [pool[1]] : [];
-  } else if (named.length > 0) {
-    // When a filename was reused in the chat, the most recent prior upload is
-    // the least surprising interpretation of "the file named X".
-    selected = [named[named.length - 1]];
   } else if (latestMessageCandidates.length === 1) {
     selected = latestMessageCandidates;
   } else {

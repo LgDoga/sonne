@@ -1,3 +1,4 @@
+import { fileFailure, backendFilesEnabled, fileStage, fileModel, fileTextForChat, fileIdentity } from "./fileRuntime";
 import { copyText } from "./clipboard";
 import LivePreview from "./components/LivePreview";
 import FilePreviewPane from "./components/FilePreviewPane";
@@ -50,6 +51,8 @@ import {
 } from "./ollamaClient";
 import {
   buildBoundedContextPrompt,
+  documentCoverageRequest,
+  documentCountRequest,
   estimateMessageTokens,
   estimateTokens,
   isFullDocumentSummaryRequest,
@@ -682,17 +685,21 @@ CSS підключено
     // selected chat model between Map/Reduce and final-answer requests.
     const releaseInteractiveOllamaSession = reserveInteractiveOllamaSession();
 
+    let fileScoped = false;
+    const reportSources: Array<{ archiveEntryId?: string; referenceId: string; attachmentVersionId: string; versionNumber: number }> = [];
     const prepareFileInputs = async () => {
       const historicalAttachmentResolution = resolveConversationAttachmentReferences({
-        prompt, chatId, history: baseMessages,
+        prompt, chatId, history: baseMessages, currentNames: promotedAttachments.map(a => a.fileName),
       });
       if (!promotedAttachments.length && !archiveFiles.length && historicalAttachmentResolution.status === "none") return [];
       const historicalAttachmentSources = historicalAttachmentResolution.references;
       const explicitImageAnalysis = isExplicitImageAnalysisRequest(prompt);
       const imageOnlyAnalysisRequest = isImageOnlyAnalysisRequest(prompt);
+      const v2Files = await backendFilesEnabled();
+      const coverage = v2Files ? documentCoverageRequest(prompt) : null;
       const fullDocumentSummaryRequest =
         (promotedAttachments.length > 0 || historicalAttachmentSources.length > 0) &&
-        (isFullDocumentSummaryRequest(prompt) ||
+        (coverage !== null || isFullDocumentSummaryRequest(prompt) ||
           isFullAttachmentAnalysisRequest(prompt) ||
           (historicalAttachmentSources.length > 0 && isFullAttachmentComparisonRequest(prompt)));
       if (fullDocumentSummaryRequest && historicalAttachmentResolution.omittedCount > 0) {
@@ -742,6 +749,129 @@ CSS підключено
           candidate.messageId === source.messageId,
         ) === index,
       );
+
+      fileScoped = v2Files && (contextAttachmentSources.length > 0 || archiveFiles.length > 0);
+      const isNativeImage = (a: (typeof contextAttachmentSources)[number]["attachment"]) =>
+        /^image\/(png|jpeg|webp)$/i.test(a.mimeType) || /\.(png|jpe?g|webp)$/i.test(a.fileName);
+      if (v2Files && backendConfig.backend === "gemma" && !archiveFiles.length &&
+          ["none", "resolved"].includes(historicalAttachmentResolution.status) && !historicalAttachmentResolution.omittedCount && contextAttachmentSources.length > 0 &&
+          contextAttachmentSources.length <= 512 && contextAttachmentSources.every(({ attachment: a }) => isNativeImage(a) && a.originalSize > 0) &&
+          contextAttachmentSources.reduce((total, { attachment }) => total + attachment.originalSize, 0) <= 20 * 1024 * 1024) {
+        return contextAttachmentSources.map(({ attachment: a }) => ({
+          referenceId: a.id, attachmentVersionId: a.attachmentVersionId, versionNumber: a.versionNumber,
+        }));
+      }
+
+      if (v2Files && ["ambiguous", "not-found"].includes(historicalAttachmentResolution.status)) {
+        throw new Error(historicalAttachmentResolution.reason || "Уточни назву вкладення в цьому чаті.");
+      }
+      // The backend budgets canonical evidence, including decompressed archive members.
+      let targetedRetrieval = false;
+      if (v2Files && contextAttachmentSources.length && !archiveFiles.length && !fullDocumentSummaryRequest &&
+          !contextAttachmentSources.some(({ attachment }) => /\.(?:tar|zip|gz|tgz)$/i.test(attachment.fileName)) &&
+          !coverage && !explicitImageAnalysis && !documentCountRequest(prompt) &&
+          /(?:знайди|шукай|число|значення|номер|ідентифікатор|схож|пошук|find|search|number|value|similar)/iu.test(prompt)) {
+        const budget = resolveContextBudget(backendConfig, userRequestedThinking);
+        let chars = 0;
+        for (const { attachment } of contextAttachmentSources) {
+          await fileStage({ ...attachment, signal: generationController.signal }, "extraction");
+          const evidence = await invoke<{ textCharacters: number }>("files_status", {
+            identity: fileIdentity(attachment), stage: "extraction", measureText: true,
+          });
+          chars += evidence.textCharacters;
+        }
+        targetedRetrieval = chars > budget.inputBudget * 4;
+      }
+      if (v2Files && (archiveFiles.length || contextAttachmentSources.length) && !targetedRetrieval) {
+        const selectedRoots = new Set(archiveFiles.map(member => member.referenceId));
+        const documents = [
+          ...contextAttachmentSources.filter(({ attachment }) => !selectedRoots.has(attachment.id)).map(({ attachment }) => ({
+            id: attachment.id, attachmentVersionId: attachment.attachmentVersionId, versionNumber: attachment.versionNumber,
+            archiveEntryId: undefined as string | undefined, nativeImage: isNativeImage(attachment),
+          })),
+          ...archiveFiles.map(member => ({ id: member.referenceId, attachmentVersionId: member.attachmentVersionId,
+            versionNumber: member.versionNumber, archiveEntryId: member.entryId, nativeImage: /\.(png|jpe?g|webp)$/i.test(member.name) })),
+        ];
+        for (const attachment of documents) {
+          const input = { ...attachment, chatId, signal: generationController.signal,
+            onProgress: (message: string) => updateAssistant({ visionProgress: message }) };
+          if (documentCountRequest(prompt)) {
+            await fileStage(input, "extraction");
+          } else {
+            const facts = await fileTextForChat(input, true);
+            const analyzeVisuals = (fullDocumentSummaryRequest && facts.hasVisuals) || explicitImageAnalysis ||
+              coverage === "images" || attachment.nativeImage;
+            if (analyzeVisuals) {
+              for (const stage of ["ocr", "vision"] as const) {
+                if (stage === "ocr" && facts.needsOcr) continue;
+                try { await fileStage(input, stage); }
+                catch {
+                  generationController.signal.throwIfAborted();
+                  console.warn("[Sonne file]", { stage, taskId: savedAssistant.id, status: "partial" });
+                }
+              }
+            }
+          }
+          reportSources.push({ ...(attachment.archiveEntryId ? { archiveEntryId: attachment.archiveEntryId } : {}), referenceId: attachment.id, attachmentVersionId: attachment.attachmentVersionId, versionNumber: attachment.versionNumber });
+        }
+        return [];
+      }
+
+      let queryVectors: Promise<number[][]> | undefined;
+      const searchVectors = async () => {
+        if (!v2Files) return createEmbeddings(OLLAMA_URL, [prompt], generationController.signal);
+        if (!queryVectors) queryVectors = (async () => {
+          for (const { attachment } of contextAttachmentSources) {
+            generationController.signal.throwIfAborted();
+            const state = await invoke<{ status: string }>("files_status", {
+              identity: fileIdentity(attachment), stage: "vectorIndex",
+            });
+            if (state.status === "completed") {
+              return fileModel<number[][]>({ kind: "query", text: prompt }, generationController.signal);
+            }
+          }
+          return [];
+        })();
+        return queryVectors;
+      };
+      let visionContextText = "";
+      if (v2Files && !explicitImageAnalysis && !fullDocumentSummaryRequest) {
+        for (const { attachment } of contextAttachmentSources) {
+          await fileTextForChat({ ...attachment, chatId: attachment.chatId || chatId, signal: generationController.signal });
+        }
+      }
+      if (v2Files && (explicitImageAnalysis || fullDocumentSummaryRequest || contextAttachmentSources.some(({attachment}) => isNativeImage(attachment)))) {
+        for (const { attachment } of contextAttachmentSources) {
+          const input = { ...attachment, chatId: attachment.chatId || chatId, signal: generationController.signal,
+            onProgress: (message: string) => updateAssistant({ visionProgress: message }) };
+          await fileStage(input, "extraction");
+          const stages = ["ocr", "vision"] as const;
+          for (const stage of stages) {
+            try { await fileStage(input, stage); }
+            catch (error) {
+              generationController.signal.throwIfAborted();
+              if (fullDocumentSummaryRequest) throw error;
+              visionContextText += `\n${attachment.fileName}: ${stage} — неповне охоплення (${String(error)})\n`;
+            }
+          }
+          if (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest) continue;
+          let after = -1;
+          while (true) {
+            generationController.signal.throwIfAborted();
+            const parts = await invoke<Array<{ ordinal: number; content: string; kind: string; name: string | null }>>(
+              "files_evidence", { identity: fileIdentity(input), after });
+            if (!parts.length) break;
+            for (const part of parts) {
+              visionContextText += `\n[${attachment.fileName} · ${part.name || part.ordinal + 1} · ${part.kind}]\n${part.content}\n`;
+              after = part.ordinal;
+            }
+            if (visionContextText.length > 256 * 1024) {
+              visionContextText += "\nПоказано частину візуальних доказів. Повний перелік перевищує бюджет контексту.";
+              break;
+            }
+          }
+        }
+      }
 
       if (promotedAttachments.length > 0) {
         const processedDocuments = new Map<string, string>();
@@ -800,7 +930,7 @@ CSS підключено
             let queryEmbedding: number[] | null = null;
             if (new TextEncoder().encode(prompt).byteLength <= 512) {
               try {
-                const queryVectors = await createEmbeddings(OLLAMA_URL, [prompt], generationController.signal);
+                const queryVectors = await searchVectors();
                 const candidate = queryVectors[0];
                 if (candidate?.length === 768 && candidate.every(Number.isFinite)) {
                   queryEmbedding = candidate;
@@ -1030,7 +1160,7 @@ CSS підключено
           new TextEncoder().encode(prompt).byteLength <= 512
         ) {
           try {
-            const vectors = await createEmbeddings(OLLAMA_URL, [prompt], generationController?.signal);
+            const vectors = await searchVectors();
             const vector = vectors[0];
             if (vector?.length === 768 && vector.every(Number.isFinite)) {
               historicalQueryEmbedding = vector;
@@ -1295,11 +1425,11 @@ CSS підключено
           priority: 80,
         });
       }
-      let visionContextText = "";
+
 
       // Explicit image analysis: enumerate every image from current and explicitly
       // resolved historical attachments, keyed by exact message/reference/version.
-      if ((explicitImageAnalysis || (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest)) && contextAttachmentSources.length > 0) {
+      if (!v2Files && (explicitImageAnalysis || (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest)) && contextAttachmentSources.length > 0) {
         type VisionAsset = {
           assetId: string;
           assetType: string;
@@ -1678,7 +1808,7 @@ CSS підключено
         }
       }
 
-      if (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest && promotedAttachments.length > 0) {
+      if (!v2Files && fullDocumentSummaryRequest && !imageOnlyAnalysisRequest && promotedAttachments.length > 0) {
         if (!backendConfig || !generationController) {
           throw new Error("Повний аналіз через локального агента потребує доступної локальної моделі та активної сесії.");
         }
@@ -1973,7 +2103,7 @@ ${batch.analysis.trim()}`,
     try {
       const images = await prepareFileInputs();
       const result = await generateChat({
-        taskId: savedAssistant.id, systemPrompt, thinking: userRequestedThinking, images,
+        taskId: savedAssistant.id, systemPrompt, thinking: userRequestedThinking, images, reportSources, fileScoped,
       }, generationController.signal, content => updateAssistant({ content, visionProgress: "" }));
       updateAssistant({
         content: result.content, timestamp: formatNow(), visionProgress: "",
@@ -1983,7 +2113,8 @@ ${batch.analysis.trim()}`,
       if (result.metrics) console.info("[Sonne chat]", { traceId: result.traceId, taskId: savedAssistant.id, ...result.metrics });
     } catch (error) {
       const cancelled = activeGeneration.cancelled;
-      const content = cancelled ? "" : "Не вдалося обробити запит: " + String(error).slice(0, 500);
+      if (!cancelled) console.warn("[Sonne chat]", { taskId: savedAssistant.id, event: "preparation_failed" });
+      const content = cancelled ? "" : fileFailure(error);
       updateAssistant({ content, visionProgress: "", timestamp: formatNow() });
       await invoke("chat_finish_preparation", { taskId: savedAssistant.id, cancelled, content });
     } finally {

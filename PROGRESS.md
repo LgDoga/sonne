@@ -66,3 +66,7 @@ Heartbeat failure and timeout handling was implemented in commit `c2f9eb4`. On m
 ## 2026-12-09 — V2 Block 1 working-tree checkpoint
 
 On `feat/sonne-v2` at base `0fb90d92b7e2b6765145ea0207f5a92e401d773f`, the backend chat path is implemented locally. One intermediate headless run streamed a synthetic reply from the installed Gemma through Rust and Node. The user took over further validation before the full gates. No implementation commit or push was made. See [V2 progress](docs/v2/PROGRESS.md) for the per-command results, remaining checks and desktop smoke. Historical roadmap and audit findings retain their previous status.
+
+## V2 file engine checkpoint, 2026-12-09
+
+Implementation present on `feat/sonne-v2`, uncommitted on `19b0d05c5c6d934e23ea017363cf10f809832197`. The additive v9 file-stage path is gated to prepared SQLite copies. Tests were written and left for user execution. The current scope, changed files, backup, commands and unresolved acceptance criteria are in [the V2 progress record](docs/v2/PROGRESS.md#block-2-implementation-handoff-2026-12-09).

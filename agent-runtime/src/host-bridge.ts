@@ -2,8 +2,13 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
 const HostMethodSchema = z.enum([
+  "file_worker",
+  "file_next",
+  "file_image_chunk",
+  "file_result",
   "chat_publish",
   "chat_read_image",
+  "chat_file_read",
   "ollama_scheduler_acquire",
   "ollama_scheduler_release",
   "ollama_scheduler_renew",
@@ -101,7 +106,7 @@ export function createHostBridge(options: HostBridgeOptions) {
       const timer = setTimeout(() => {
         pending.delete(requestId);
         reject(new Error("Rust host request timed out: " + method));
-      }, timeoutMs);
+      }, method === "file_worker" ? 16 * 60_000 : timeoutMs);
       timer.unref();
 
       pending.set(requestId, {

@@ -1,3 +1,4 @@
+import { ReportSource, runReport } from "./files/report.js";
 import { z } from "zod";
 import { buildChatRequestBody, buildSystemPrompt, detectIntent, routeRequest, getBackendByModelName, resolveThink } from "./shared/modelRouting.js";
 import { resolveContextBudget, selectHistory } from "./shared/contextManager.js";
@@ -26,6 +27,7 @@ export const ChatParams = z.object({
   taskId: z.uuid(), traceId: z.uuid(), model: z.string().max(200),
   systemPrompt: z.string(), prompt: z.string().min(1), thinking: z.boolean(),
   history: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string() })),
+  report: z.array(ReportSource).max(512).optional(),
   imageSizes: z.array(z.number().int().positive()).max(512),
 });
 
@@ -51,6 +53,10 @@ export async function runChat(
   if (!backend) throw new Error("Непідтримувана локальна модель.");
   if (params.imageSizes.length && backend.backend !== "gemma") throw new Error("Модель не підтримує Vision.");
   if (params.imageSizes.reduce((a, b) => a + b, 0) > 20 * 1024 * 1024) throw new Error("Vision input exceeds 20 MiB.");
+  if (params.report?.length) {
+    if (params.imageSizes.length) throw new Error("Unexpected raw images with a document report.");
+    return runReport(params.report, backend, params.thinking, prompt, systemPrompt, { taskId, traceId, requestId }, host, caller);
+  }
   const budget = resolveContextBudget(backend, resolveThink(backend, params.thinking));
   budget.inputBudget = Math.max(0, budget.inputBudget - 512 * params.imageSizes.length);
   const selected = selectHistory(params.history, { systemPrompt, userPrompt: prompt, budget });

@@ -26,7 +26,8 @@ function fail(message) {
 }
 
 function run(command, args, cwd) {
-  const result = spawnSync(command, args, {
+  const npmCli = command === "npm" && process.env.npm_execpath;
+  const result = spawnSync(npmCli ? process.execPath : command, npmCli ? [npmCli, ...args] : args, {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -78,8 +79,16 @@ async function createProductionRuntimeBundle() {
   }
   await cpDirectory(distPath, join(runtimeBundle, "dist"));
 
+  await cpDirectory(join(runtimeRoot, "workers"), join(runtimeBundle, "workers"));
+  const languages = join(runtimeBundle, "resources/tesseract/lang");
+  await mkdir(languages, { recursive: true });
+  for (const lang of ["eng", "ukr"]) {
+    const name = lang + ".traineddata.gz";
+    await copyFile(join(repositoryRoot, "public/resources/tesseract/lang", name), join(languages, name));
+  }
+
   // Install production-only dependencies into an isolated bundle tree.
-  run("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], runtimeBundle);
+  run("npm", ["ci", "--omit=dev", "--no-audit", "--no-fund"], runtimeBundle);
 
   const installed = await readdir(join(runtimeBundle, "node_modules"));
   if (installed.length === 0) {
@@ -101,12 +110,9 @@ async function cpDirectory(source, destination) {
 }
 
 async function prepareNodeSidecar() {
-  const nodeMajor = Number(process.versions.node.split(".")[0]);
-  const [nodeMajorStr, nodeMinorStr] = process.versions.node.split(".");
-  const major = Number(nodeMajorStr);
-  const minor = Number(nodeMinorStr);
-  if (!(major > 24 || (major === 24 && minor >= 12))) {
-    fail("Node.js 24.12.0 or newer is required; found " + process.versions.node);
+  const [major, minor, patch] = process.versions.node.split(".").map(Number);
+  if (major !== 24 || minor < 22 || (minor === 22 && patch < 1)) {
+    fail("Packaging requires Node 24.22.1 or later in the 24.x line. Found " + process.versions.node);
   }
 
   const hostTriple = getHostTriple();
@@ -164,7 +170,7 @@ async function prepareNodeSidecar() {
 
 async function main() {
   // Install development dependencies so TypeScript can compile the runtime.
-  run("npm", ["install", "--no-audit", "--no-fund"], runtimeRoot);
+  run("npm", ["ci", "--no-audit", "--no-fund"], runtimeRoot);
   run("npm", ["run", "build"], runtimeRoot);
 
   await createProductionRuntimeBundle();

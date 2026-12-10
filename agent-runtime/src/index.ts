@@ -36,10 +36,11 @@ function writeResponse(response: RuntimeResponse): void {
 }
 
 async function main(): Promise<void> {
-  const [{ createRuntime }, { parseRuntimeCommand }, { runChat, prepareChat }] = await Promise.all([
+  const [{ createRuntime }, { parseRuntimeCommand }, { runChat, prepareChat }, { runFile, fileModel }] = await Promise.all([
     import("./runtime.js"),
     import("./protocol.js"),
     import("./chat-engine.js"),
+    import("./files/runtime.js"),
   ]);
 
   const hostBridge = createHostBridge({
@@ -47,6 +48,7 @@ async function main(): Promise<void> {
     send: writeFrame,
   });
   const runtime = await createRuntime(hostBridge);
+  const files = new Map<string, AbortController>();
   const chats = new Map<string, { controller: AbortController; done: Promise<void> }>();
   let commandQueue = Promise.resolve();
   let shutdownRequested = false;
@@ -81,6 +83,8 @@ async function main(): Promise<void> {
       ) {
         const control = value as { taskId?: unknown; reason?: unknown };
         if (typeof control.taskId === "string") {
+          const file = files.get(control.taskId);
+          if (file) { file.abort(); continue; }
           chats.get(control.taskId)?.controller.abort();
           void runtime.cancelTask(control.taskId, typeof control.reason === "string" ? control.reason : "cancelled")
             .catch((error: unknown) => stderr("Out-of-band task cancellation failed:", error));
@@ -111,6 +115,22 @@ async function main(): Promise<void> {
         writeResponse({ id: command.id, ok: true, result: prepareChat(command.params) });
         continue;
       }
+      if (command.method === "files.run" || command.method === "files.model") {
+        const { id, params } = command;
+        if (files.size >= 64 || files.has(params.taskId)) {
+          writeResponse({ id, ok: false, error: { code: "FILE_BUSY", message: "File queue is full or attempt is already registered" } });
+          continue;
+        }
+        const controller = new AbortController();
+        files.set(params.taskId, controller);
+        const operation = command.method === "files.run" ? runFile(command.params, hostBridge, controller.signal) : fileModel(command.params, hostBridge, controller.signal);
+        void operation
+          .then(result => writeResponse({ id, ok: true, result }))
+          .catch((error: unknown) => writeResponse({ id, ok: false, error: {
+            code: "FILE_STAGE_FAILED", message: error instanceof Error ? error.message.slice(0, 512) : "File processing failed",
+          } })).finally(() => files.delete(params.taskId));
+        continue;
+      }
       if (command.method === "chat.send") {
         const { params, id } = command;
         if (chats.has(params.taskId) || chats.size >= 16) {
@@ -129,6 +149,7 @@ async function main(): Promise<void> {
       }
       if (command.method === "shutdown") {
         shutdownRequested = true;
+        for (const file of files.values()) file.abort();
         for (const chat of chats.values()) chat.controller.abort();
         hostBridge.close("Runtime shutdown requested.");
         await runtime.shutdown();
@@ -197,6 +218,7 @@ async function main(): Promise<void> {
     }
   } finally {
     shutdownRequested = true;
+    for (const file of files.values()) file.abort();
     const deadline = setTimeout(() => process.exit(1), 3000);
     deadline.unref();
     hostBridge.close("Runtime input closed.");

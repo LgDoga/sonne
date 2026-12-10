@@ -2345,7 +2345,7 @@ fn search_attachment_documents_with_connection(
                     FROM extracted_documents d
                     JOIN attachment_versions v ON v.blob_sha256 = d.blob_sha256
                     JOIN attachment_references r ON r.attachment_version_id = v.id
-                    WHERE d.status = 'completed'
+                    WHERE (d.status = 'completed' OR (d.extractor='sonne-unified' AND d.extractor_version='file-v2-office8.9-pdf6.5-text1'))
                       AND d.extractor = ?8
                       AND d.extractor_version = ?9
                       AND r.chat_id = ?3
@@ -2413,7 +2413,7 @@ fn search_attachment_documents_with_connection(
                       ON m.id = r.message_id
                      AND m.chat_id = r.chat_id
                      AND m.role = 'user'
-                    WHERE d.status = 'completed'
+                    WHERE (d.status = 'completed' OR (d.extractor='sonne-unified' AND d.extractor_version='file-v2-office8.9-pdf6.5-text1'))
                       AND d.extractor = ?5
                       AND d.extractor_version = ?6
                       AND r.chat_id = ?3
@@ -2555,11 +2555,65 @@ fn search_attachment_documents_with_connection(
             .then_with(|| left.0.reference_id.cmp(&right.0.reference_id))
     });
 
-    Ok(results
-        .into_iter()
-        .take(limit)
-        .map(|(result, _)| result)
-        .collect())
+    let hits = results.into_iter().map(|(result, _)| result);
+    if extractor != super::file_engine::EXTRACTOR
+        || extractor_version != super::file_engine::VERSION
+    {
+        return Ok(hits.take(limit).collect());
+    }
+    let mut expanded = Vec::new();
+    let mut windows = HashMap::<(String, i64), Vec<(i64, i64)>>::new();
+    for mut hit in hits {
+        if expanded.len() >= limit {
+            break;
+        }
+        if hit.detected_format.as_deref() == Some("pdf") && hit.chunk_type == "text" {
+            let page:Option<i64>=connection.query_row("SELECT json_extract(metadata_json,'$.page') FROM document_chunks WHERE id=?1 AND document_id=?2",params![hit.chunk_id,hit.document_id],|r|r.get(0)).map_err(|e|e.to_string())?;
+            if let Some(page) = page {
+                let covered = windows.entry((hit.reference_id.clone(), page)).or_default();
+                if covered
+                    .iter()
+                    .any(|&(lo, hi)| lo <= hit.ordinal && hi >= hit.ordinal)
+                {
+                    continue;
+                }
+                // PDF.js text items can be single words. Hydrate a bounded local
+                // passage around the actual hit, preserving page and reference.
+                let lo = (hit.ordinal - 12).max(0);
+                let hi = hit.ordinal + 12;
+                let mut stmt=connection.prepare_cached("SELECT ordinal, content FROM document_chunks WHERE document_id=?1 AND ordinal BETWEEN ?2 AND ?3 AND chunk_type='text' AND json_extract(metadata_json,'$.page')=?4 ORDER BY ordinal").map_err(|e|e.to_string())?;
+                let rows = stmt
+                    .query_map(params![hit.document_id, lo, hi, page], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut before = String::new();
+                let mut after = String::new();
+                for row in rows {
+                    let (ordinal, body) = row.map_err(|e| e.to_string())?;
+                    if ordinal < hit.ordinal {
+                        before.push_str(&body);
+                        before.push(' ');
+                    }
+                    if ordinal > hit.ordinal {
+                        after.push(' ');
+                        after.push_str(&body);
+                    }
+                }
+                let before: Vec<_> = before.chars().rev().take(960).collect();
+                hit.content = format!(
+                    "{}{}{}",
+                    before.into_iter().rev().collect::<String>(),
+                    hit.content,
+                    after.chars().take(960).collect::<String>()
+                );
+                hit.section_title = Some(format!("Сторінка {page}"));
+                covered.push((lo, hi));
+            }
+        }
+        expanded.push(hit);
+    }
+    Ok(expanded)
 }
 
 #[tauri::command(async)]

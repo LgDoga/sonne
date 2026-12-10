@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { backendFilesEnabled, fileIdentity, fileStage } from "../fileRuntime";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { readFile } from "../fileReader";
 
@@ -22,6 +23,8 @@ interface ArchiveEntry {
 }
 
 export interface ArchiveContextItem {
+  attachmentVersionId: string;
+  versionNumber: number;
   referenceId: string;
   entryId: string;
   name: string;
@@ -31,6 +34,8 @@ export interface ArchiveContextItem {
 interface ArchiveBrowserProps {
   chatId: string;
   referenceId: string;
+  attachmentVersionId: string;
+  versionNumber: number;
   onClose: () => void;
   onAddToContext: (item: ArchiveContextItem) => void;
 }
@@ -60,9 +65,12 @@ function getEntryIcon(entry: ArchiveEntry): string {
 export default function ArchiveBrowser({
   chatId,
   referenceId,
+  attachmentVersionId, versionNumber,
   onClose,
   onAddToContext,
 }: ArchiveBrowserProps) {
+  const previewAttempt = useRef<AbortController | null>(null);
+  useEffect(() => () => previewAttempt.current?.abort(), [chatId, referenceId]);
   const [entries, setEntries] = useState<ArchiveEntry[]>([]);
   const [nestedStack, setNestedStack] = useState<
     Array<{ id: string; name: string }>
@@ -140,6 +148,7 @@ export default function ArchiveBrowser({
     async function loadEntries() {
       setLoading(true);
       setError(null);
+      previewAttempt.current?.abort();
       setSelectedEntry(null);
       setPreview(null);
       setPreviewNotice("");
@@ -174,6 +183,9 @@ export default function ArchiveBrowser({
   }, [chatId, referenceId, currentNestedEntryId]);
 
   async function openTextEntry(entry: ArchiveEntry) {
+    previewAttempt.current?.abort();
+    const attempt = new AbortController();
+    previewAttempt.current = attempt;
     setSelectedEntry(entry);
     setPreview(null);
     setPreviewNotice("");
@@ -193,6 +205,15 @@ export default function ArchiveBrowser({
         return;
       }
 
+      if (await backendFilesEnabled()) {
+        const member = { chatId, id: referenceId, attachmentVersionId, versionNumber, archiveEntryId: entry.id, signal: attempt.signal };
+        await fileStage(member, "extraction");
+        const text = await invoke<string>("files_preview", { identity: fileIdentity(member), entryId: null });
+        attempt.signal.throwIfAborted();
+        setPreview(text || null);
+        if (!text) setPreviewNotice("Запис не містить видобутого тексту.");
+        return;
+      }
       const chunks: Uint8Array[] = [];
       let offset = 0;
 
@@ -249,20 +270,22 @@ export default function ArchiveBrowser({
       });
 
       const result = await readFile(file);
+      attempt.signal.throwIfAborted();
       setPreview(result.content);
 
       if (result.type === "image") {
         setPreviewNotice("Текст отримано розпізнаванням OCR.");
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (!attempt.signal.aborted) setError("Не вдалося прочитати вибраний запис архіву.");
     } finally {
-      setReadingId(null);
+      if (previewAttempt.current === attempt) setReadingId(null);
     }
   }
 
   function openDirectory(item: Extract<ArchiveListItem, { kind: "directory" }>) {
     setDirectoryStack(item.path.split("/").filter(Boolean));
+    previewAttempt.current?.abort();
     setSelectedEntry(null);
     setPreview(null);
     setPreviewNotice("");
@@ -275,7 +298,7 @@ export default function ArchiveBrowser({
     setDirectoryStack([]);
     setNestedStack((current) => [
       ...current,
-      { id: entry.id, name: entry.entryName },
+      { id: entry.id, name: entry.entryPath },
     ]);
   }
 
@@ -289,6 +312,7 @@ export default function ArchiveBrowser({
       );
     }
 
+    previewAttempt.current?.abort();
     setSelectedEntry(null);
     setPreview(null);
     setPreviewNotice("");
@@ -427,8 +451,8 @@ export default function ArchiveBrowser({
                     className="archive-browser__add-context"
                     onClick={() => onAddToContext({
                       referenceId,
-                      entryId: selectedEntry.id,
-                      name: selectedEntry.entryPath,
+                      attachmentVersionId, versionNumber, entryId: selectedEntry.id,
+                      name: [...nestedStack.map(item => item.name), selectedEntry.entryPath].join("!/"),
                       content: preview,
                     })}
                   >

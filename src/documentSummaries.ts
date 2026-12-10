@@ -1,3 +1,4 @@
+import { backendFilesEnabled, fileModel } from "./fileRuntime";
 import { invoke } from "@tauri-apps/api/core";
 import type { ChatRequest } from "ollama/browser";
 import { createChatStream, createOperationTimeout, OLLAMA_HOST } from "./ollamaClient";
@@ -195,6 +196,18 @@ async function generateText(
     options: requestOptions,
   };
 
+  if (await backendFilesEnabled()) {
+    const reply = await fileModel<{ message: { content: string }; done_reason?: string; eval_count?: number }>({
+      kind: "summary", model: modelName, system: systemPrompt, text: userPrompt,
+      options: { num_predict: effectiveOutputTokens },
+    }, signal);
+    if (reachedSummaryOutputLimit(reply.done_reason, reply.eval_count, effectiveOutputTokens)) {
+      throw new SummaryOutputLimitError("Резюме перевищило доступний ліміт виходу.");
+    }
+    const content = reply.message.content.trim();
+    if (!content) throw new Error("Модель повернула порожнє резюме документа.");
+    return content;
+  }
   const operationTimeout = createOperationTimeout(
     signal,
     120_000,

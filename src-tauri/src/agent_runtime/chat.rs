@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::file_engine::Identity;
 use serde::Deserialize;
 use std::{
     fs::File,
@@ -10,6 +11,7 @@ use tauri::ipc::Channel;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageRef {
+    archive_entry_id: Option<String>,
     reference_id: String,
     attachment_version_id: String,
     version_number: i64,
@@ -18,6 +20,7 @@ pub struct ImageRef {
 pub(super) struct ChatScope {
     trace: String,
     channel: Channel<Value>,
+    sources: Vec<(Identity, i64)>,
     images: Vec<(File, u64)>,
     sequence: u64,
     content: String,
@@ -44,6 +47,21 @@ pub(super) fn host(shared: &RuntimeShared, method: &str, params: &Value) -> Resu
     let scope = chats.get_mut(task).ok_or("Stale chat attempt")?;
     if params["traceId"] != scope.trace || params["requestId"] != scope.trace || scope.cancelled {
         return Err("Chat attempt cancelled or stale".into());
+    }
+    if method == "chat_file_read" {
+        let index = params["source"].as_u64().ok_or("Missing report source")? as usize;
+        let (identity, through) = scope
+            .sources
+            .get(index)
+            .cloned()
+            .ok_or("Source outside chat scope")?;
+        drop(chats);
+        let db = shared
+            .storage
+            .lock()
+            .map_err(|_| "Storage lock poisoned")?
+            .open_worker()?;
+        return super::chat_report::read(&db, &identity, through, params);
     }
     if method == "chat_read_image" {
         let index = params["image"].as_u64().ok_or("Missing image index")? as usize;
@@ -96,10 +114,20 @@ pub struct ChatInput {
     system_prompt: String,
     thinking: bool,
     images: Vec<ImageRef>,
+    #[serde(default)]
+    report_sources: Vec<ImageRef>,
+    #[serde(default)]
+    file_scoped: bool,
 }
 
-fn prepare(db: &Storage, input: &ChatInput) -> Result<(Value, Vec<(File, u64)>), String> {
-    let (chat, model, prompt, history) = db.chat_input(&input.task_id)?;
+fn prepare(
+    db: &Storage,
+    input: &ChatInput,
+) -> Result<(Value, Vec<(File, u64)>, Vec<(Identity, i64)>), String> {
+    let (chat, model, prompt, history) = db.chat_input(
+        &input.task_id,
+        !input.file_scoped && input.report_sources.is_empty(),
+    )?;
     if input.images.len() > 512 || input.system_prompt.len() > 256 * 1024 {
         return Err("Chat input too large".into());
     }
@@ -107,6 +135,9 @@ fn prepare(db: &Storage, input: &ChatInput) -> Result<(Value, Vec<(File, u64)>),
     let mut sizes = vec![];
     let mut total = 0;
     for image in &input.images {
+        if image.archive_entry_id.is_some() {
+            return Err("Archive members require the file engine".into());
+        }
         let blob = db.get_preview_blob_exact(
             &chat,
             &image.reference_id,
@@ -135,9 +166,27 @@ fn prepare(db: &Storage, input: &ChatInput) -> Result<(Value, Vec<(File, u64)>),
         files.push((file, size));
         sizes.push(size);
     }
+    if input.report_sources.len() > 512 {
+        return Err("Too many report sources".into());
+    }
+    let mut sources = Vec::new();
+    let mut report = Vec::new();
+    for reference in &input.report_sources {
+        let identity = Identity {
+            archive_entry_id: reference.archive_entry_id.clone(),
+            chat_id: chat.clone(),
+            reference_id: reference.reference_id.clone(),
+            attachment_version_id: reference.attachment_version_id.clone(),
+            version_number: reference.version_number,
+        };
+        let (inventory, through) = super::chat_report::inventory(db, &identity)?;
+        report.push(inventory);
+        sources.push((identity, through));
+    }
     Ok((
-        json!({"taskId":input.task_id,"systemPrompt":input.system_prompt,"prompt":prompt,"history":history,"model":model,"thinking":input.thinking,"imageSizes":sizes}),
+        json!({"taskId":input.task_id,"systemPrompt":input.system_prompt,"prompt":prompt,"history":history,"model":model,"thinking":input.thinking,"imageSizes":sizes,"report":report}),
         files,
+        sources,
     ))
 }
 
@@ -164,7 +213,7 @@ pub async fn chat_generate(
     .map_err(|e| e.to_string())?
 }
 
-fn generate(
+pub(super) fn generate(
     service: &AgentRuntimeService,
     input: ChatInput,
     on_event: Channel<Value>,
@@ -176,7 +225,7 @@ fn generate(
         .chats
         .lock()
         .map_err(|_| "Chat scope lock poisoned")?;
-    let (mut params, images) = {
+    let (mut params, images, sources) = {
         let mut db = service
             .shared
             .storage
@@ -192,6 +241,7 @@ fn generate(
         ChatScope {
             trace: trace.clone(),
             channel: on_event,
+            sources,
             images,
             sequence: 0,
             content: String::new(),
@@ -209,6 +259,7 @@ fn generate(
         .map_err(|_| "Chat scope lock poisoned")?
         .remove(task)
         .ok_or("Chat scope lost")?;
+    service.shared.chat_finished.notify_all();
     let valid = reply.and_then(|result| {
         if result["taskId"] != *task
             || result["traceId"] != trace
@@ -228,7 +279,39 @@ fn generate(
             json!({"status":"cancelled","content":scope.content,"reason":error})
         }
         Err(error) => {
-            json!({"status":"failed","content":format!("{}{}Не вдалося обробити запит: {}",scope.content, if scope.content.is_empty(){""}else{"\n\n"},error),"reason":error})
+            let reason = error.to_lowercase();
+            let (category, message) = if reason.contains("timed out")
+                || reason.contains("timeout")
+                || reason.contains("deadline")
+            {
+                (
+                    "timeout",
+                    "Локальний обробник не відповів вчасно. Можна повторити запит.",
+                )
+            } else if reason.contains("budget")
+                || reason.contains("бюджет")
+                || reason.contains("ліміт")
+            {
+                (
+                    "capacity",
+                    "Звіт перевищив доступний бюджет. Звузьте запит або виберіть частину документа.",
+                )
+            } else if reason.contains("ollama") || reason.contains("fetch failed") {
+                (
+                    "model",
+                    "Не вдалося отримати відповідь локальної моделі. Перевірте, чи працює Ollama.",
+                )
+            } else {
+                (
+                    "runtime",
+                    "Локальний обробник перервав відповідь. Спробуйте повторити запит.",
+                )
+            };
+            eprintln!(
+                "{}",
+                json!({"event":"chat_error","taskId":task,"traceId":trace,"category":category,"requestId":trace})
+            );
+            json!({"status":"failed","content":format!("{}{}{}",scope.content, if scope.content.is_empty(){""}else{"\n\n"},message),"reason":category})
         }
     };
     if scope.cancelled {
@@ -277,15 +360,21 @@ fn cancel(service: &AgentRuntimeService, task_id: &str) -> Result<(), String> {
             service.terminate(&error);
             Err(error)
         })?;
-        thread::sleep(Duration::from_secs(3));
-        if service
+        let chats = service
             .shared
             .chats
             .lock()
-            .map_err(|_| "Chat scope lock poisoned")?
-            .get(task_id)
-            .is_some_and(|s| s.trace == trace)
-        {
+            .map_err(|_| "Chat scope lock poisoned")?;
+        let (chats, _) = service
+            .shared
+            .chat_finished
+            .wait_timeout_while(chats, Duration::from_secs(3), |chats| {
+                chats.get(task_id).is_some_and(|s| s.trace == trace)
+            })
+            .map_err(|_| "Chat scope lock poisoned")?;
+        let timed_out = chats.get(task_id).is_some_and(|s| s.trace == trace);
+        drop(chats);
+        if timed_out {
             service.terminate("Chat cancellation acknowledgement timed out");
         }
     } else {
@@ -375,6 +464,8 @@ mod backend_v2 {
                 system_prompt: "Answer concisely.".into(),
                 thinking: false,
                 images: vec![],
+                file_scoped: false,
+                report_sources: vec![],
             }
         }
         fn launches(&self) -> usize {
@@ -429,6 +520,8 @@ mod backend_v2 {
             system_prompt: "fixture".into(),
             thinking: false,
             images: vec![],
+            file_scoped: false,
+            report_sources: vec![],
         };
         assert!(generate(&svc, duplicate, channel().0).is_err());
         assert_eq!(fixture.launches(), 1);
