@@ -34,10 +34,10 @@ export async function runGeneration(turn: GenerationTurn) {
   const releaseInteractiveOllamaSession = reserveInteractiveOllamaSession();
   let terminalStatus: "completed" | "cancelled" | "failed" = "completed";
   try {
-    const { images, reportSources, fileScoped } = await prepareAttachmentContext({ ...turn, generationController, updateAssistant });
+    const { images, reportSources, fileScoped, targetedRetrieval } = await prepareAttachmentContext({ ...turn, generationController, updateAssistant });
     generationManager.markRunning(savedAssistant.id);
     const result = await generateChat({
-      taskId: savedAssistant.id, systemPrompt, thinking: userRequestedThinking, images, reportSources, fileScoped,
+      taskId: savedAssistant.id, systemPrompt, thinking: userRequestedThinking, images, reportSources, fileScoped, targetedRetrieval,
     }, generationController.signal, content => updateAssistant({ content, visionProgress: "" }));
     terminalStatus = result.status;
     updateAssistant({

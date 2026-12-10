@@ -2239,7 +2239,7 @@ const MAX_FTS_QUERY_CHARS: usize = 4_096;
 const MAX_FTS_QUERY_TERMS: usize = 32;
 const MAX_FTS_TERM_CHARS: usize = 128;
 
-fn build_fts_query(query: &str) -> String {
+pub(crate) fn build_fts_query(query: &str) -> String {
     let bounded: String = query.chars().take(MAX_FTS_QUERY_CHARS).collect();
 
     bounded
@@ -4662,6 +4662,87 @@ mod attachment_search_scope_tests {
                 rusqlite::params![chunk_id, embedding],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn v2_retrieval_candidates_are_global_scoped_and_deduplicated() {
+        let (_directory, storage) = test_storage();
+        let connection = storage.connection();
+        let vector: Vec<f32> = (0..768).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
+        let embedding: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for (suffix, hash, chat) in [
+            ("a", "a", "chat-a"),
+            ("b", "b", "chat-a"),
+            ("foreign", "c", "chat-b"),
+        ] {
+            insert_message_document(
+                connection,
+                chat,
+                &format!("message-{suffix}"),
+                &format!("attachment-{suffix}"),
+                &format!("version-{suffix}"),
+                &format!("reference-{suffix}"),
+                &format!("document-{suffix}"),
+                &format!("chunk-{suffix}"),
+                &hash.repeat(64),
+                "needle",
+                &embedding,
+            );
+            connection
+                .execute(
+                    "INSERT INTO embeddings(chunk_id,model_name,dimensions,vector,created_at)
+                VALUES(?1,'nomic-embed-text:latest',768,?2,1)",
+                    params![format!("chunk-{suffix}"), embedding],
+                )
+                .unwrap();
+        }
+        let source = |doc: &str, reference: &str, through: i64| {
+            serde_json::json!({
+                "documentId":doc,"referenceId":reference,"attachmentVersionId":"version","versionNumber":1,
+                "name":"same-name.txt","archiveEntryId":null,"through":through
+            })
+        };
+        let sources = vec![
+            source("document-a", "reference-a", 0),
+            source("document-a", "alias-a", 0),
+            source("document-b", "reference-b", 0),
+        ];
+        let result = super::super::retrieval::candidates(
+            connection,
+            &sources,
+            &serde_json::json!({"mode":"lexical","query":"needle"}),
+        )
+        .unwrap();
+        let rows = result["hits"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(result["vectorAvailable"], true);
+        assert_eq!(
+            rows.iter().find(|r| r["chunkId"] == "chunk-a").unwrap()["sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for row in rows {
+            assert_ne!(row["documentId"], "document-foreign");
+        }
+        let result = super::super::retrieval::candidates(
+            connection,
+            &sources,
+            &serde_json::json!({"mode":"vector","vector":vector}),
+        )
+        .unwrap();
+        let rows = result["hits"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r["documentId"] != "document-foreign"));
+        let result = super::super::retrieval::candidates(
+            connection,
+            &[source("document-a", "reference-a", -1)],
+            &serde_json::json!({"mode":"lexical","query":"needle"}),
+        )
+        .unwrap();
+        assert_eq!(result["hits"], serde_json::json!([]));
+        assert_eq!(result["vectorAvailable"], false);
     }
 
     #[test]

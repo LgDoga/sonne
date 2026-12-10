@@ -4,6 +4,7 @@ mod chat;
 pub mod file_engine;
 pub mod processing;
 pub mod reconciliation;
+pub(crate) mod retrieval;
 mod schema;
 pub mod tasks;
 

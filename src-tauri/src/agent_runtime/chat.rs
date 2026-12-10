@@ -20,7 +20,7 @@ pub struct ImageRef {
 pub(super) struct ChatScope {
     trace: String,
     channel: Channel<Value>,
-    sources: Vec<(Identity, i64)>,
+    sources: Vec<(Identity, i64, String)>,
     images: Vec<(File, u64)>,
     sequence: u64,
     content: String,
@@ -48,9 +48,42 @@ pub(super) fn host(shared: &RuntimeShared, method: &str, params: &Value) -> Resu
     if params["traceId"] != scope.trace || params["requestId"] != scope.trace || scope.cancelled {
         return Err("Chat attempt cancelled or stale".into());
     }
+    if method == "chat_retrieval" {
+        let identities = scope.sources.clone();
+        drop(chats);
+        let db = shared
+            .storage
+            .lock()
+            .map_err(|_| "Storage lock poisoned")?
+            .open_worker()?;
+        db.connection()
+            .execute_batch("BEGIN")
+            .map_err(|e| e.to_string())?;
+        let mut sources = Vec::new();
+        for (identity, through, document) in identities {
+            let source = identity.resolve(&db)?;
+            if source.document != document {
+                return Err("Retrieval source revision changed".into());
+            }
+            // Only committed current/earlier user messages may contribute to a
+            // retrieval turn, never a composer draft or later message.
+            let message: String = db.connection().query_row(
+                "SELECT m.id FROM attachment_references r JOIN messages m
+                   ON m.id=r.message_id AND m.chat_id=r.chat_id AND m.role='user'
+                 JOIN messages a ON a.id=?3 AND a.chat_id=r.chat_id AND a.role='assistant'
+                 WHERE r.id=?1 AND r.chat_id=?2 AND r.purpose='message' AND m.rowid<a.rowid",
+                rusqlite::params![identity.reference_id,identity.chat_id,task], |r|r.get(0)
+            ).map_err(|_|"Retrieval reference is not from an authorized current or historical message")?;
+            sources.push(json!({"documentId":source.document,"through":through,"name":source.name,
+                "referenceId":identity.reference_id,"attachmentVersionId":identity.attachment_version_id,
+                "versionNumber":identity.version_number,"archiveEntryId":identity.archive_entry_id,
+                "chatId":identity.chat_id,"messageId":message}));
+        }
+        return crate::storage::retrieval::candidates(db.connection(), &sources, params);
+    }
     if method == "chat_file_read" {
         let index = params["source"].as_u64().ok_or("Missing report source")? as usize;
-        let (identity, through) = scope
+        let (identity, through, document) = scope
             .sources
             .get(index)
             .cloned()
@@ -61,6 +94,9 @@ pub(super) fn host(shared: &RuntimeShared, method: &str, params: &Value) -> Resu
             .lock()
             .map_err(|_| "Storage lock poisoned")?
             .open_worker()?;
+        if identity.resolve(&db)?.document != document {
+            return Err("Report source revision changed".into());
+        }
         return super::chat_report::read(&db, &identity, through, params);
     }
     if method == "chat_read_image" {
@@ -118,12 +154,14 @@ pub struct ChatInput {
     report_sources: Vec<ImageRef>,
     #[serde(default)]
     file_scoped: bool,
+    #[serde(default)]
+    targeted_retrieval: bool,
 }
 
 fn prepare(
     db: &Storage,
     input: &ChatInput,
-) -> Result<(Value, Vec<(File, u64)>, Vec<(Identity, i64)>), String> {
+) -> Result<(Value, Vec<(File, u64)>, Vec<(Identity, i64, String)>), String> {
     let (chat, model, prompt, history) = db.chat_input(
         &input.task_id,
         !input.file_scoped && input.report_sources.is_empty(),
@@ -180,11 +218,15 @@ fn prepare(
             version_number: reference.version_number,
         };
         let (inventory, through) = super::chat_report::inventory(db, &identity)?;
+        let document = inventory["revision"][3]
+            .as_str()
+            .ok_or("Missing report source revision")?
+            .to_owned();
         report.push(inventory);
-        sources.push((identity, through));
+        sources.push((identity, through, document));
     }
     Ok((
-        json!({"taskId":input.task_id,"systemPrompt":input.system_prompt,"prompt":prompt,"history":history,"model":model,"thinking":input.thinking,"imageSizes":sizes,"report":report}),
+        json!({"taskId":input.task_id,"systemPrompt":input.system_prompt,"prompt":prompt,"history":history,"model":model,"thinking":input.thinking,"imageSizes":sizes,"report":report,"targetedRetrieval":input.targeted_retrieval}),
         files,
         sources,
     ))
@@ -465,6 +507,7 @@ mod backend_v2 {
                 thinking: false,
                 images: vec![],
                 file_scoped: false,
+                targeted_retrieval: false,
                 report_sources: vec![],
             }
         }
@@ -521,6 +564,7 @@ mod backend_v2 {
             thinking: false,
             images: vec![],
             file_scoped: false,
+            targeted_retrieval: false,
             report_sources: vec![],
         };
         assert!(generate(&svc, duplicate, channel().0).is_err());

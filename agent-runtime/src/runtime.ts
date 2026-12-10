@@ -1,3 +1,6 @@
+import { createRetrievalTool } from "./tools/retrieval-tool.js";
+import { getBackendByModelName } from "./shared/modelRouting.js";
+import { resolveContextBudget } from "./shared/contextManager.js";
 import { mkdir } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -61,6 +64,8 @@ async function runLocalAnalysisWorker(
   context: WorkerContext,
   step: TaskPlan["steps"][number],
 ): Promise<Record<string, unknown>> {
+  const backend = getBackendByModelName(context.modelName);
+  const toolBudget = backend ? Math.min(1200, Math.floor(resolveContextBudget(backend, false).inputBudget / 5)) : 512;
   const agent = context.generateAnalysis ? null : new Agent({
     id: kind === "document" ? "sonne-document-analysis-worker" : "sonne-structured-data-worker",
     name: kind === "document" ? "Sonne Document Analysis Worker" : "Sonne Data Analysis Worker",
@@ -74,9 +79,13 @@ async function runLocalAnalysisWorker(
       "Every factual finding must cite one or more exact source chunk IDs using [chunk:<id>].",
       "Separate explicit source facts from cautious inferences and unknowns.",
       "If the provided source batch does not support a conclusion, say so.",
+      "Retrieval is supplemental only; never substitute its top-k evidence for the batch or certify complete coverage from it.",
       "Return concise, structured Markdown that can be combined with other batches.",
     ].join("\n"),
     model: createLocalLanguageModel(context.modelName, context.hostBridge),
+    // Supplemental targeted evidence only; existing exhaustive iteration is unchanged.
+    tools: { retrieveDocumentEvidence: createRetrievalTool(context.hostBridge,
+      context.signal ?? new AbortController().signal, toolBudget) },
   });
 
   const analyses: Array<{ documentId: string; firstOrdinal: number; lastOrdinal: number; chunkCount: number; analysis: string }> = [];

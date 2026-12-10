@@ -9,6 +9,8 @@ const HostMethodSchema = z.enum([
   "chat_publish",
   "chat_read_image",
   "chat_file_read",
+  "chat_retrieval",
+  "task_retrieval",
   "ollama_scheduler_acquire",
   "ollama_scheduler_release",
   "ollama_scheduler_renew",

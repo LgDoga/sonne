@@ -11,7 +11,7 @@ type ChatResult = {
 };
 
 export async function generateChat(
-  input: { taskId: string; systemPrompt: string; thinking: boolean; images: ImageRef[]; fileScoped?: boolean; reportSources?: ImageRef[] },
+  input: { taskId: string; systemPrompt: string; thinking: boolean; images: ImageRef[]; fileScoped?: boolean; reportSources?: ImageRef[]; targetedRetrieval?: boolean },
   signal: AbortSignal, onSnapshot: (content: string) => void,
 ) {
   signal.throwIfAborted();

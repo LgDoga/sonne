@@ -195,3 +195,62 @@ Manual acceptance still requires real Ollama, post-Stop latency, warm/cold model
 - Added `tests/generationManager.test.ts` and included it in the root test script.
 - This block does not yet extract the large document preparation pipeline from `App.tsx`; that is the next application-layer refactoring block.
 - Validation in the isolated audit workspace: GenerationManager strict TypeScript check passed; 5 manager tests passed under Node 22 type stripping. Full application build was not available because the archive intentionally excludes `node_modules` and the container does not have the project's dependencies installed. Native Tauri/manual validation remains required.
+
+## Block 3.1 — Hybrid Retrieval (2026-12-10)
+
+**Implementation present; not verified.** Working tree on `feat/sonne-v2-ui-foundation`,
+base `97260bad72c68951f1d6efbed9517ee12e8f55a9`, macOS. Pre-edit copies:
+`.sonne-backups/block-3.1-20261210-222013/`. Base tree was clean.
+
+- New Node service `files/retrieval.ts` performs canonical chunk deduplication,
+  global reciprocal rank fusion (k=60), a provisional cosine distance gate
+  (<=0.65), a 40-candidate cap per channel, 12 default final hits (max 20),
+  whole-record context admission and explicit omission reporting. No full
+  coverage claims. The exact threshold requires a real bilingual benchmark.
+- Native `storage/retrieval.rs` selects FTS5/BM25 and sqlite-vec KNN candidates
+  within the native authorized document set before ranking. The vector query
+  requires matching Nomic 768-dimensional embedding metadata. Shared document
+  chunks rank once; all matching reference/version aliases stay attached.
+  Returned records include original chunk ID, ordinal, section and chunk
+  locators, offsets, modality and reference/version. Neighboring page text
+  from older PDF caches retains its own original IDs and offsets.
+- V9 targeted file turns use the existing native chat scope and immutable
+  reference/version selection, including explicitly resolved history, then
+  the Node service. A bounded query embedding uses the existing file model
+  gateway/cache with a 15-second optional timeout. No vector index claim,
+  wait, or extra scheduler; FTS-only fallback on missing/unavailable vectors.
+  Standard chat and the V9 full report/count/Vision path remain separate.
+  V8 legacy behavior is retained until its separately approved retirement.
+- Existing Mastra document-analysis worker registers a scoped supplemental
+  retrieval tool; the Rust task dispatch derives root sources from the
+  existing assigned task/message and selected attachment predicate. Full
+  worker traversal is not replaced. Nested archive task retrieval is not
+  enabled in this tool; the existing full archive traversal remains.
+- Added Node regression cases in `agent-runtime/test/retrieval.test.ts`
+  and native candidate regression in `storage/processing.rs`. No tests,
+  builds, benchmarks, migrations, git commits or pushes were executed.
+  Rust source was formatted, not validated. No dependencies, model settings
+  or UI appearance changed.
+
+User checks (in order):
+
+```sh
+cd ~/Projects/sonne
+cd agent-runtime && node --import tsx --test test/retrieval.test.ts && cd ..
+cargo test --manifest-path src-tauri/Cargo.toml v2_retrieval_candidates
+npm run check --prefix agent-runtime
+npm run check
+npm run check:files-v2
+```
+
+On the existing isolated v9 profile, test two large TXT/PDF/DOCX files with
+identical names or overlapping values, an explicitly named historical
+attachment, another chat with identical names, current vs old versions,
+semantic queries with ready/unready vectors, missing embedding model,
+Stop while awaiting query embedding, plain chat during background indexing,
+and all-page/all-image requests. Check source IDs and exact locations against
+stored chunks; check that omitted evidence is disclosed. Real Ollama,
+bilingual retrieval quality, cancellation latency, actual context fit,
+large-source transport limits and Windows remain not verified. No Block 3
+closure is claimed. Data Engine, Artifact Engine, Projects, new agents and
+embedding-model benchmarking remain out of scope.

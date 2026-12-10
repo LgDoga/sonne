@@ -1,3 +1,4 @@
+import { retrieve, queryEmbedder, evidenceText } from "./retrieval.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { HostBridge } from "../host-bridge.js";
@@ -210,7 +211,7 @@ const lookups = new Map<string, string>();
 
 export async function runReport(
   sources: Source[], backend: BackendConfig, thinking: boolean, question: string, system: string,
-  scope: { taskId: string; traceId: string; requestId: string }, host: HostBridge, signal: AbortSignal,
+  scope: { taskId: string; traceId: string; requestId: string }, host: HostBridge, signal: AbortSignal, targetedRetrieval = false,
 ) {
   const started = performance.now();
   let content = "", sequence = 0;
@@ -273,6 +274,34 @@ export async function runReport(
       await publish(sources.map(s => label(s.name) + " · " + (count === "pages" ? "Сторінок: " + s.pages :
         s.format === "pdf" ? "Растрових входжень за операторами PDF: " + (s.rasterOccurrences ?? 0) + ". Кількість самостійних ілюстрацій не встановлена." :
         "Зображень: " + s.images)).join("\n"));
+    } else if (targetedRetrieval && !focus && !compare && !count &&
+        !isFullDocumentSummaryRequest(question) && !isFullAttachmentAnalysisRequest(question)) {
+      const before = performance.now();
+      const result = await retrieve({
+        query: question, signal, tokenBudget: Math.max(0, available - 256),
+        request: input => host.request("chat_retrieval", { ...scope, ...input }),
+        embed: queryEmbedder(host),
+      });
+      retrievalMs += performance.now() - before;
+      const notice = "Цільовий пошук, не повний аналіз. " +
+        (result.vectorStatus === "used" ? "FTS5 + вектори." : "Лише FTS5: вектори недоступні або ще не готові.") +
+        " Ліміт кандидатів на канал (не загальна кількість збігів): " + result.candidateLimit + ". Не включено кандидатів: " + result.omitted + "." +
+        (result.lexicalQueryBounded ? " Лексичний запит обмежено за довжиною/кількістю термінів." : "");
+      if (!result.hits.length) {
+        await publish(notice + "\n\nУ межах пошуку й бюджету немає достатніх доказів. Це не доводить відсутність інформації в документі.");
+      } else {
+        const answer = await model(result.hits.map(evidenceText).join("\n\n"),
+          "Дай відповідь на запит лише за наданими релевантними фрагментами. Цитуй [chunk:id] з доказів. " +
+          "Не роби висновків про весь документ, не вигадуй джерел. Якщо доказів недостатньо, прямо скажи про це.");
+        const citations = result.hits.map(hit => {
+          const names = hit.sources.map(source => label(source.name) + " (версія " + source.versionNumber + ")").join("; ");
+          const page = z.object({ page: z.number() }).safeParse(hit.locator);
+          const location = page.success ? "Сторінка " + page.data.page : hit.sectionTitle || "фрагмент " + (hit.ordinal + 1);
+          return "- [chunk:" + hit.chunkId + "] " + names + " · " + location +
+            " · " + hit.kind + (hit.passage.length ? " · сусідні фрагменти: " + hit.passage.map(row => "[chunk:" + row.chunkId + "]").join(", ") : "");
+        }).join("\n");
+        await publish(answer + "\n\n" + notice + "\n\n**Передані докази:**\n" + citations);
+      }
     } else if (cached !== undefined) {
       await publish(cached);
     } else {

@@ -192,6 +192,8 @@ impl AgentRuntimeService {
                                 Some(
                                     "ollama_scheduler_acquire"
                                         | "chat_file_read"
+                                        | "chat_retrieval"
+                                        | "task_retrieval"
                                         | "file_worker"
                                         | "file_next"
                                         | "file_result"
@@ -265,7 +267,7 @@ impl AgentRuntimeService {
         }
         if matches!(
             method,
-            "chat_publish" | "chat_read_image" | "chat_file_read"
+            "chat_publish" | "chat_read_image" | "chat_file_read" | "chat_retrieval"
         ) {
             return chat::host(shared, method, &params);
         }

@@ -2702,6 +2702,37 @@ pub fn dispatch_agent_host_request(
         "get_task_execution_manifest" => {
             storage.get_task_execution_manifest_record(assigned_task_id)?
         }
+        "task_retrieval" => {
+            let task =
+                query_task(&storage.connection, assigned_task_id)?.ok_or("Agent task not found")?;
+            if task.cancel_requested
+                || matches!(task.status.as_str(), "completed" | "failed" | "cancelled")
+            {
+                return Err("Agent task is no longer active".into());
+            }
+            let mut statement = storage.connection.prepare(
+                "SELECT d.id,r.id,v.id,v.version_number,v.file_name,
+                 COALESCE((SELECT max(c.ordinal) FROM document_chunks c WHERE c.document_id=d.id),-1),t.chat_id,m.id
+                 FROM agent_tasks t JOIN messages m ON m.id=t.message_id AND m.chat_id=t.chat_id AND m.role='user'
+                 JOIN attachment_references r ON r.message_id=m.id AND r.chat_id=m.chat_id AND r.purpose='message'
+                 JOIN attachment_versions v ON v.id=r.attachment_version_id
+                 JOIN extracted_documents d ON d.id=(SELECT d2.id FROM extracted_documents d2
+                    WHERE d2.blob_sha256=v.blob_sha256 AND d2.status='completed'
+                    AND d2.extractor=json_extract(t.request_json,'$.extractor')
+                    AND d2.extractor_version=json_extract(t.request_json,'$.extractorVersion')
+                    ORDER BY d2.updated_at DESC LIMIT 1)
+                 WHERE t.id=?1 AND (json_extract(t.request_json,'$.sourceAttachmentIds') IS NULL OR EXISTS
+                    (SELECT 1 FROM json_each(json_extract(t.request_json,'$.sourceAttachmentIds')) x
+                     WHERE x.value IN (r.id,v.id,v.attachment_id)))"
+            ).map_err(|e|e.to_string())?;
+            let sources = statement.query_map([assigned_task_id], |r| Ok(serde_json::json!({
+                "documentId":r.get::<_,String>(0)?,"referenceId":r.get::<_,String>(1)?,
+                "attachmentVersionId":r.get::<_,String>(2)?,"versionNumber":r.get::<_,i64>(3)?,
+                "name":r.get::<_,String>(4)?,"through":r.get::<_,i64>(5)?,"archiveEntryId":null,
+                "chatId":r.get::<_,String>(6)?,"messageId":r.get::<_,String>(7)?
+            }))).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+            super::retrieval::candidates(&storage.connection, &sources, &params)?
+        }
         "get_task_document_chunks" => storage.get_task_document_chunks_record(
             assigned_task_id,
             host_required_string(&params, "documentId")?,
