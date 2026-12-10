@@ -1,0 +1,204 @@
+--- a/docs/v2/DECISIONS.md
++++ b/docs/v2/DECISIONS.md
+@@ -21,3 +21,7 @@
+ ## Scope and completeness of file reports, 2026-12-10
+ 
+ Whole-page and per-illustration requests enumerate the authorized file inventory. The native chat attempt binds each source and its last committed chunk ordinal. The runtime builds page units from ordered native text and persisted enrichment, and renders image occurrences from the stored inventory. A model supplies bounded analysis or interpretation. Application code owns section counts, ordering and missing-evidence states. Fresh file analysis uses the selected sources as evidence. Explicitly referenced older attachments are resolved with the same native authorization. Ordinary non-file turns retain their conversational history. This decision applies to existing v9 cache rows and requires no migration.
++
++### Block 2 stabilization — optional semantic indexing
++
++The composer owns a cancellable consumer for optional vector indexing after extraction. Explicit semantic retrieval may claim or resume the same document stage. Ordinary chat and whole-document coverage can proceed with persisted text. Completion of OCR or Vision invalidates stale vector coverage without starting an unowned request. The native archive index binds preview to a reachable completed member of an authorized root. Canonical reports group source-labelled evidence within the selected model budget and use the storage inventory for structural counts.
+--- a/docs/v2/PROGRESS.md
++++ b/docs/v2/PROGRESS.md
+@@ -158,3 +158,11 @@
+ Reuse the existing isolated profile and issue new turns with the original prompts. Check PDF pages 1–6 against their respective title, DIGITAL-PDF-PAGE marker and values 1001–1006. After the TXT turn, check six distinct DOCX sections including image five, source-bound OCR and absence of the unrelated TXT control code. Repeat the Gemma original image, plain chat and Stop cases for regression. No migration or reimport is needed just to consume the recorded file cache. Visual accuracy, ambiguous-language routing, repeated annotations, multi-column PDF reading order, hard process death and packaged targets still require evaluation. Explicit image-by-image region analysis within PDF remains incomplete. Numerical section coverage does not verify a model description. No Block 3 work, commit or push.
+ 
+ The native `file_engine_report_tests` case also drives the compiled runtime through the chat supervisor using a synthetic transport. It records six page-analysis requests and a conclusion, then checks the terminal answer against the persisted assistant message. This is an authored regression case and has not been executed on the corrective snapshot.
++
++## Block 2 stabilization handoff (2026-12-10)
++
++Implementation present in checkpoint cdce2d8b9a514293a042d551cc1bd9080d968e7a. The user reported 360 automated passes and manual results of 6 PASS, 5 PARTIAL, 2 FAIL and 1 SKIP before stabilization. There is no recorded run of the new snapshot. User runs the commands above on the isolated v9 profile. The previous seven-call fixture expectation has been replaced by one inference carrying six pages. Added cases cover 100 mixed pages, exact lookups, source selection, archive paths, Stop and WAL contention.
++
++Static follow-up found a missing normal admission path for new v9 vector indexes. The follow-up patch lets the composer own optional indexing after extraction and detaches on promotion/removal. Explicit semantic retrieval can finish a missing index using the same coordinator. A new assertion covers persisted 768-dimensional vectors and reuse without another inference. Ordinary file reports need no embedding. Archive member access starts from the exact chat/reference/version and a completed root index. Tests include a foreign archive with the same member path and a mismatched version. Message update acquires the SQLite writer before its first read; the concurrent writer regression exercises that specific WAL upgrade conflict. The manual failure did not include an extended SQLite result code.
++
++Manual acceptance still requires real Ollama, post-Stop latency, warm/cold model timings, complete evidence and isolation across follow-ups, nested preview and repeated 100-page writes. PDF region extraction, Office/PDF whole-input memory bounds and packaged Windows remain limitations. No live migration, dependency changes or assistant commit/push. Backup for follow-up edits: /private/tmp/sonne-block2-handoff.wAopQ4/before.
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -770,7 +770,7 @@
+       if (v2Files && contextAttachmentSources.length && !archiveFiles.length && !fullDocumentSummaryRequest &&
+           !contextAttachmentSources.some(({ attachment }) => /\.(?:tar|zip|gz|tgz)$/i.test(attachment.fileName)) &&
+           !coverage && !explicitImageAnalysis && !documentCountRequest(prompt) &&
+-          /(?:знайди|шукай|число|значення|номер|ідентифікатор|схож|пошук|find|search|number|value|similar)/iu.test(prompt)) {
++          /(?:знайди|шукай|число|значення|номер|ідентифікатор|семантичн|за змістом|схож|пошук|find|search|number|value|similar|semantic)/iu.test(prompt)) {
+         const budget = resolveContextBudget(backendConfig, userRequestedThinking);
+         let chars = 0;
+         for (const { attachment } of contextAttachmentSources) {
+@@ -821,15 +821,22 @@
+       const searchVectors = async () => {
+         if (!v2Files) return createEmbeddings(OLLAMA_URL, [prompt], generationController.signal);
+         if (!queryVectors) queryVectors = (async () => {
++          let hasVectors = false;
++          const semantic = /семантичн|за змістом|semantic|similarity/iu.test(prompt);
+           for (const { attachment } of contextAttachmentSources) {
+             generationController.signal.throwIfAborted();
+             const state = await invoke<{ status: string }>("files_status", {
+               identity: fileIdentity(attachment), stage: "vectorIndex",
+             });
+-            if (state.status === "completed") {
+-              return fileModel<number[][]>({ kind: "query", text: prompt }, generationController.signal);
+-            }
+-          }
++            if (state.status === "completed") hasVectors = true;
++            else if (semantic) {
++              const input = { ...attachment, chatId, signal: generationController.signal };
++              await fileStage(input, "extraction");
++              await fileStage(input, "vectorIndex", "required");
++              hasVectors = true;
++            }
++          }
++          if (hasVectors) return fileModel<number[][]>({ kind: "query", text: prompt }, generationController.signal);
+           return [];
+         })();
+         return queryVectors;
+--- a/src/components/FileAttachments.tsx
++++ b/src/components/FileAttachments.tsx
+@@ -1,3 +1,4 @@
++import { backendFilesEnabled } from "../fileRuntime";
+ import { useEffect, useRef, useState } from "react";
+ import { invoke } from "@tauri-apps/api/core";
+ import { listen } from "@tauri-apps/api/event";
+@@ -105,7 +106,7 @@
+           }
+         },
+       })
+-        .then(() => {
++        .then(async () => {
+           if (controller.signal.aborted) return;
+           setProcessingDetails((current) => {
+             if (current[attachment.id]?.startsWith("Текст і повнотекстовий пошук доступні; семантичний індекс відкладено:")) {
+@@ -119,6 +120,19 @@
+             ...current,
+             [attachment.id]: current[attachment.id] === "embedding-failed" ? "embedding-failed" : "completed",
+           }));
++          // The composer owns optional indexing until promotion, removal or unmount.
++          // Sending the attachment releases this consumer before interactive inference.
++          if (await backendFilesEnabled() && !controller.signal.aborted) {
++            try {
++              await retryStoredAttachmentEmbeddings({
++                ...attachment, chatId: attachment.chatId || chatId, signal: controller.signal,
++              });
++            } catch {
++              if (controller.signal.aborted) return;
++              processingReferences.current.delete(attachment.id);
++              setProcessingStatus(current => ({ ...current, [attachment.id]: "embedding-failed" }));
++            }
++          }
+         })
+         .catch((cause) => {
+           if (controller.signal.aborted) return;
+@@ -235,7 +249,10 @@
+     setError("");
+     setProcessingStatus((current) => ({ ...current, [attachment.id]: "processing" }));
+ 
++    const controller = new AbortController();
++    activeFiles.current.set(attachment.id, controller);
+     const input = {
++      signal: controller.signal,
+       id: attachment.id,
+       chatId: attachment.chatId || chatId,
+       attachmentVersionId: attachment.attachmentVersionId,
+@@ -273,6 +290,7 @@
+       }));
+       processingReferences.current.delete(attachment.id);
+     } catch (cause) {
++      if (controller.signal.aborted) return;
+       processingReferences.current.delete(attachment.id);
+       setProcessingDetails((current) => {
+         const next = { ...current };
+--- a/src-tauri/src/agent_runtime/files.rs
++++ b/src-tauri/src/agent_runtime/files.rs
+@@ -889,9 +889,22 @@
+         )
+         .unwrap();
+         h.wait("vectorIndex", "completed");
++        let cached = start(
++            h.service.clone(),
++            h.identity.clone(),
++            "vectorIndex".into(),
++            "required".into(),
++            Uuid::new_v4().to_string(),
++        )
++        .unwrap();
++        assert_eq!(cached["completed"], true);
+         let count = fs::read_to_string(h.dir.join("agent-runtime/file-inferences.log")).unwrap();
+         assert_eq!(count.lines().count(), 1);
+         let db = db(&h.service.shared).unwrap();
++        let indexed: i64 = db.connection().query_row("SELECT count(*) FROM embeddings e JOIN document_chunks c ON c.id=e.chunk_id
++            JOIN document_vectors_nomic v ON v.chunk_id=e.chunk_id WHERE c.document_id=?1 AND e.model_name='nomic-embed-text:latest' AND e.dimensions=768",
++            [&h.doc], |row|row.get(0)).unwrap();
++        assert_eq!(indexed, 1);
+         assert_eq!(
+             db.connection()
+                 .query_row(
+--- a/src-tauri/src/storage/file_engine/tests.rs
++++ b/src-tauri/src/storage/file_engine/tests.rs
+@@ -366,6 +366,24 @@
+             |r| r.get(0),
+         )
+         .unwrap();
++    let foreign_bytes = archive("data/value.txt", b"foreign fixture");
++    let foreign_blob = db.store_blob(foreign_bytes.as_slice()).unwrap();
++    crate::storage::archive::index_imported_archive(
++        &mut db,
++        &foreign_blob.sha256,
++        "other.zip",
++        "zip",
++    )
++    .unwrap();
++    let foreign_entry: String = db
++        .connection
++        .query_row(
++            "SELECT e.id FROM archive_entries e JOIN extracted_documents d ON d.id=e.document_id
++        WHERE d.blob_sha256=?1 AND e.entry_path='data/value.txt'",
++            [&foreign_blob.sha256],
++            |row| row.get(0),
++        )
++        .unwrap();
+     let member = Identity {
+         chat_id: chat,
+         reference_id: reference,
+@@ -374,6 +392,23 @@
+         archive_entry_id: Some(entry.clone()),
+     };
+     let source = member.resolve(&db).unwrap();
++    assert_eq!(source.name, "outer.zip!/folder/inner.zip!/data/value.txt");
++    assert!(
++        Identity {
++            archive_entry_id: Some(foreign_entry),
++            ..member.clone()
++        }
++        .resolve(&db)
++        .is_err()
++    );
++    assert!(
++        Identity {
++            version_number: member.version_number + 1,
++            ..member.clone()
++        }
++        .resolve(&db)
++        .is_err()
++    );
+     assert_eq!(source.extension, "txt");
+     assert_eq!(std::fs::read(source.path).unwrap(), b"nested fixture");
+     assert!(
+--- a/src-tauri/src/storage/file_engine.rs
++++ b/src-tauri/src/storage/file_engine.rs
+@@ -71,7 +71,7 @@
+             // Resolve the leaf against the current native archive index. An entry ID
+             // from another root cannot grant access to its immutable blob.
+             let member = db.connection.query_row("WITH RECURSIVE tree(id,prefix,depth) AS (
+-                SELECT id,'',0 FROM extracted_documents WHERE blob_sha256=?1 AND extractor='archive' AND extractor_version='1:root'
++                SELECT id,'',0 FROM extracted_documents WHERE blob_sha256=?1 AND extractor='archive' AND extractor_version='1:root' AND status='completed'
+                 UNION ALL SELECT e.nested_document_id,t.prefix||e.entry_path||'!/',t.depth+1 FROM archive_entries e JOIN tree t ON e.document_id=t.id
+                 WHERE e.nested_document_id IS NOT NULL AND e.extraction_status='completed' AND t.depth<?3)
+                 SELECT b.sha256,b.relative_path,b.original_size,t.prefix||e.entry_path FROM archive_entries e

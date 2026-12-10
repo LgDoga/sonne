@@ -1,0 +1,28 @@
+:root {
+  color-scheme: dark;
+  --sonne-bg: #0d0d0f;
+  --sonne-bg-soft: #111113;
+  --sonne-surface: #171719;
+  --sonne-surface-raised: #1d1b1c;
+  --sonne-surface-hover: #242124;
+  --sonne-border: rgba(255, 239, 224, 0.09);
+  --sonne-border-strong: rgba(255, 183, 105, 0.22);
+  --sonne-text: #f2eee9;
+  --sonne-text-soft: #c5bdb5;
+  --sonne-muted: #938b84;
+  --sonne-amber: #d88936;
+  --sonne-amber-bright: #ffb45e;
+  --sonne-amber-soft: rgba(216, 137, 54, 0.14);
+  --sonne-success: #55c69a;
+  --sonne-danger: #df7868;
+  --sonne-sidebar-width: 252px;
+  --sonne-sidebar-collapsed-width: 72px;
+  --sonne-header-height: 62px;
+  --sonne-radius-sm: 9px;
+  --sonne-radius-md: 14px;
+  --sonne-radius-lg: 18px;
+  --sonne-radius-xl: 22px;
+  --sonne-shadow-soft: 0 12px 40px rgba(0, 0, 0, 0.18);
+  --sonne-font-sans: "Geist", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --sonne-font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
