@@ -85,7 +85,9 @@ export default function ChatInput({
         />
 
         <button
-          className="send-btn"
+          className={`send-btn ${isGenerating ? "is-generating" : ""}`}
+          aria-label={isGenerating ? "Зупинити генерацію" : "Надіслати повідомлення"}
+          title={isGenerating ? "Зупинити генерацію" : "Надіслати повідомлення"}
           onClick={() => {
             if (isGenerating) onStop();
             else void onSend();

@@ -41,12 +41,7 @@ export default function ChatHeader({
   elapsedSec,
 }: ChatHeaderProps) {
   return (
-    <header className="sonne-header">
-      <div className="brand-wrap">
-        <span className="brand-dot" />
-        <span className="brand-title">Sonne</span>
-      </div>
-
+    <div className="chat-header-controls">
       {modelActivity && (
         <ModelActivity
           model={modelActivity.model}
@@ -71,10 +66,9 @@ export default function ChatHeader({
         <select
           className="model-select"
           value={modeSetting}
-          onChange={(event) =>
-            onModeSettingChange(event.target.value as ModeOption)
-          }
+          onChange={(event) => onModeSettingChange(event.target.value as ModeOption)}
           disabled={isGenerating}
+          aria-label="Режим роботи"
         >
           <option value="auto">Режим: Авто</option>
           <option value="chat">Режим: Чат</option>
@@ -83,11 +77,7 @@ export default function ChatHeader({
         </select>
 
         {messagesLength > 0 && (
-          <button
-            className="ghost-btn"
-            onClick={onNewChat}
-            disabled={isGenerating}
-          >
+          <button className="ghost-btn" onClick={onNewChat} disabled={isGenerating}>
             Новий чат
           </button>
         )}
@@ -97,15 +87,14 @@ export default function ChatHeader({
           value={selectedModel}
           onChange={(event) => onSelectedModelChange(event.target.value)}
           disabled={isGenerating}
+          aria-label="Модель AI"
         >
           <option value="auto">Модель: Авто</option>
           {getSelectableModels(models).map((model) => (
-            <option key={model} value={model}>
-              {model}
-            </option>
+            <option key={model} value={model}>{model}</option>
           ))}
         </select>
       </div>
-    </header>
+    </div>
   );
 }

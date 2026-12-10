@@ -51,7 +51,10 @@ export default function ChatMessageItem({
   return (
     <div className={`msg ${message.role}`}>
       <div className="msg-meta">
-        <span className="msg-role-label">{message.role === "user" ? "Ти" : assistantLabel}</span>
+        <span className={`msg-role-label ${message.role === "assistant" ? "has-sonne-mark" : ""}`}>
+          {message.role === "assistant" && <span className="msg-sonne-mark" aria-hidden="true"><i /></span>}
+          {message.role === "user" ? "Ти" : assistantLabel}
+        </span>
         <span className="msg-time">
           {message.timestamp}
           {message.durationSec ? ` · ${message.durationSec} с` : ""}

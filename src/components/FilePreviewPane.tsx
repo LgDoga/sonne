@@ -1,5 +1,5 @@
 import { backendFilesEnabled, fileModel } from "../fileRuntime";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   EXTRACTOR_ID,
@@ -41,10 +41,16 @@ export default function FilePreviewPane({
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
 
+  const searchRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => searchRequest.current?.abort(), [attachment.chatId, attachment.id]);
+
   async function searchDocuments() {
     const query = searchQuery.trim();
     if (!query || searching) return;
 
+    const controller = new AbortController();
+    searchRequest.current = controller;
+    const { signal } = controller;
     setSearching(true);
     setSearchError("");
     setSearchResults([]);
@@ -52,7 +58,7 @@ export default function FilePreviewPane({
     try {
       let queryEmbedding: number[] | null = null;
       try {
-        const vectors = await backendFilesEnabled() ? await fileModel<number[][]>({ kind: "query", text: query }) : await createEmbeddings(OLLAMA_HOST, [query]);
+        const vectors = await backendFilesEnabled() ? await fileModel<number[][]>({ kind: "query", text: query }, signal) : await createEmbeddings(OLLAMA_HOST, [query], signal);
         const candidate = vectors[0];
         if (candidate?.length === 768 && candidate.every(Number.isFinite)) {
           queryEmbedding = candidate;
@@ -62,6 +68,7 @@ export default function FilePreviewPane({
       } catch (cause) {
         console.warn("[Sonne Preview] Embedding недоступний; виконую FTS5-пошук:", cause);
       }
+      signal.throwIfAborted();
       const results = await invoke<DocumentSearchResult[]>(
         "search_attachment_documents",
         {
@@ -77,14 +84,16 @@ export default function FilePreviewPane({
           limit: 30,
         },
       );
+      if (signal.aborted) return;
       setSearchResults(results);
       if (results.length === 0) setSearchError("Нічого не знайдено.");
     } catch (cause) {
+      if (signal.aborted) return;
       setSearchError(
         cause instanceof Error ? cause.message : "Не вдалося виконати пошук.",
       );
     } finally {
-      setSearching(false);
+      if (!signal.aborted) setSearching(false);
     }
   }
 
@@ -119,8 +128,9 @@ export default function FilePreviewPane({
 
         if (isImage) {
           const file = await loadStoredAttachment(input);
+          if (cancelled) return;
           objectUrl = URL.createObjectURL(file);
-          if (!cancelled) setImageUrl(objectUrl);
+          setImageUrl(objectUrl);
         } else {
           const result = await readStoredAttachment(input);
           if (!cancelled) {

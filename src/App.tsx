@@ -5,6 +5,17 @@ import FilePreviewPane from "./components/FilePreviewPane";
 import EmptyState from "./components/EmptyState";
 import ChatHeader from "./components/ChatHeader";
 import ChatInput from "./components/ChatInput";
+import AppSidebar, { type WorkspaceId } from "./components/layout/AppSidebar";
+import GlobalHeader from "./components/layout/GlobalHeader";
+import AppShell from "./components/layout/AppShell";
+import AmbientBackground from "./components/sonne-core/AmbientBackground";
+import Dashboard from "./features/dashboard/Dashboard";
+import {
+  createChat,
+  listChatSummaries,
+  loadChatConversation,
+  type ChatSummary,
+} from "./services/chat/chatRepository";
 import type { AttachmentReference } from "./components/FileAttachments";
 import type { ArchiveContextItem } from "./components/ArchiveBrowser";
 import {
@@ -21,8 +32,9 @@ import {
 } from "./attachmentResolver";
 // Вміст вкладень береться зі збереженого індексу SQLite.
 import ChatMessageItem, { type ChatMessage } from "./components/ChatMessage";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "prismjs";
 
 const Prism = (
@@ -35,6 +47,8 @@ const Prism = (
 ).Prism;
 
 import "./App.css";
+import "./styles/tokens.css";
+import "./styles/sonne-v2.css";
 import {
   type BackendConfig,
   type ModeOption,
@@ -116,6 +130,51 @@ function formatNow(): string {
   });
 }
 
+function readLocalPreference(key: string, fallback: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocalPreference(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Preferences are optional; the application remains usable without storage access.
+  }
+}
+
+function toChatMessages(conversation: Awaited<ReturnType<typeof loadChatConversation>>): ChatMessage[] {
+  return conversation.messages
+    .filter((message) => message.role !== "system")
+    .map((message) => ({
+      dbId: message.id,
+      role: message.role as "user" | "assistant",
+      content: message.content,
+      promptContent: message.promptContent ?? undefined,
+      modelUsed: message.modelUsed ?? undefined,
+      modeUsed: (message.modeUsed ?? undefined) as ResolvedMode | undefined,
+      attachments: message.attachments,
+      timestamp: new Date(message.createdAt).toLocaleTimeString("uk-UA", {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      }),
+      includeInHistory: true,
+    }));
+}
+
+function readInitialWorkspace(): WorkspaceId {
+  const stored = readLocalPreference("sonne.activeWorkspace", "dashboard");
+  return stored === "assistant" ? "assistant" : "dashboard";
+}
+
+function readInitialSidebarState(): boolean {
+  return readLocalPreference("sonne.sidebarCollapsed", window.matchMedia("(max-width: 820px)").matches ? "true" : "false") === "true";
+}
+
 function highlightCode(code: string, lang: string): string {
   const normalized =
     lang === "html" || lang === "xml" || lang === "svg"
@@ -159,86 +218,64 @@ export function App() {
   const [selectedAttachmentId, setSelectedAttachmentId] = useState<string | null>(null);
   const [archiveContextFiles, setArchiveContextFiles] = useState<ArchiveContextItem[]>([]);
   const [chatId, setChatId] = useState<string>("");
+  const [chatSummaries, setChatSummaries] = useState<ChatSummary[]>([]);
   const [chatRestoreError, setChatRestoreError] = useState<string | null>(null);
   const [chatRestoreAttempt, setChatRestoreAttempt] = useState(0);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>(readInitialWorkspace);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readInitialSidebarState);
+  const [importNotice, setImportNotice] = useState(false);
+  useEffect(() => {
+    // Native import errors have no chat identifier. Keep them application-wide.
+    let active = true;
+    const listener = listen("attachments-import-error", () => { if (active) setImportNotice(true); });
+    void listener.catch(() => undefined);
+    return () => { active = false; void listener.then(unlisten => unlisten()).catch(() => undefined); };
+  }, []);
+  const [chatSearch, setChatSearch] = useState("");
+  const [isSwitchingChat, setIsSwitchingChat] = useState(false);
+
+  useEffect(() => {
+    writeLocalPreference("sonne.activeWorkspace", activeWorkspace);
+  }, [activeWorkspace]);
+
+  useEffect(() => {
+    writeLocalPreference("sonne.sidebarCollapsed", String(sidebarCollapsed));
+  }, [sidebarCollapsed]);
+
+  const conversationLoad = useRef<AbortController | null>(null);
+  const creatingChat = useRef<Promise<ChatSummary> | null>(null);
+  function createConversation() {
+    return creatingChat.current ??= createChat().finally(() => { creatingChat.current = null; });
+  }
 
   useEffect(() => {
     let active = true;
     const startupSession = chatSessionRef.current;
+    const controller = new AbortController();
+    conversationLoad.current = controller;
 
     async function restoreChat() {
       try {
-        const chats = await invoke<Array<{
-          id: string;
-          title: string;
-          createdAt: number;
-          updatedAt: number;
-        }>>("list_chats");
-
+        let chats = await listChatSummaries();
         if (!active || startupSession !== chatSessionRef.current) return;
 
         if (chats.length === 0) {
-          const chat = await invoke<{ id: string }>("create_chat", {
-            title: "Новий чат",
-          });
+          const created = await createConversation();
           if (!active || startupSession !== chatSessionRef.current) return;
-          setChatId(chat.id);
-          return;
+          chats = [created];
         }
 
-        const latestChat = chats[0];
-        if (!active || startupSession !== chatSessionRef.current) return;
-
-        const [storedMessages, composerAttachments] = await Promise.all([
-          invoke<Array<{
-            id: string;
-            chatId: string;
-            role: "user" | "assistant" | "system";
-            content: string;
-            promptContent: string | null;
-            modelUsed: string | null;
-            modeUsed: string | null;
-            createdAt: number;
-          }>>("list_messages", { chatId: latestChat.id }),
-          invoke<AttachmentReference[]>("list_composer_attachments", {
-            chatId: latestChat.id,
-          }),
-        ]);
+        setChatSummaries(chats);
+        const preferredChatId = readLocalPreference("sonne.activeChatId", "");
+        const selectedChat = chats.find((chat) => chat.id === preferredChatId) ?? chats[0];
+        const conversation = await loadChatConversation(selectedChat, controller.signal);
 
         if (!active || startupSession !== chatSessionRef.current) return;
-
-        const restoredMessages = await Promise.all(
-          storedMessages
-            .filter((message) => message.role !== "system")
-            .map(async (message): Promise<ChatMessage> => {
-              const messageAttachments = await invoke<AttachmentReference[]>(
-                "list_message_attachments",
-                { messageId: message.id },
-              );
-
-              return {
-                dbId: message.id,
-                role: message.role as "user" | "assistant",
-                content: message.content,
-                promptContent: message.promptContent ?? undefined,
-                modelUsed: message.modelUsed ?? undefined,
-                modeUsed: (message.modeUsed ?? undefined) as ResolvedMode | undefined,
-                attachments: messageAttachments,
-                timestamp: new Date(message.createdAt).toLocaleTimeString("uk-UA", {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  second: "2-digit",
-                }),
-                includeInHistory: true,
-              };
-            }),
-        );
-
-        if (!active || startupSession !== chatSessionRef.current) return;
-        setMessages(restoredMessages);
-        setAttachments(composerAttachments);
-        setChatId(latestChat.id);
+        setMessages(toChatMessages(conversation));
+        setAttachments(conversation.composerAttachments);
+        setChatId(selectedChat.id);
+        writeLocalPreference("sonne.activeChatId", selectedChat.id);
         setChatRestoreError(null);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -250,10 +287,7 @@ export function App() {
     }
 
     void restoreChat();
-
-    return () => {
-      active = false;
-    };
+    return () => { active = false; controller.abort(); };
   }, [chatRestoreAttempt]);
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -264,10 +298,76 @@ export function App() {
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const sendLockRef = useRef(false);
+  const pendingTurns = useRef(new Map<string, Promise<void>>());
+  const summariesRequest = useRef(0);
+  const retryNavigation = useRef<{ id?: string } | null>(null);
   const chatSessionRef = useRef(0);
   const activeGenerationRef = useRef<ActiveGeneration | null>(null);
   const generationIdRef = useRef(0);
+
+  const viewSession = chatSessionRef.current;
+  const receiveAttachments = useCallback((items: AttachmentReference[]) => {
+    if (viewSession === chatSessionRef.current && items.every(item => item.chatId === chatId)) {
+      setAttachments(items);
+    }
+  }, [viewSession, chatId]);
+
+  async function refreshChatSummaries() {
+    const request = ++summariesRequest.current;
+    try {
+      const chats = await listChatSummaries();
+      if (request === summariesRequest.current) setChatSummaries(chats);
+    } catch {
+      // A history refresh must not invalidate a turn already stored in SQLite.
+      console.warn("[Sonne] Не вдалося оновити історію чатів.");
+    }
+  }
+
+  async function openConversation(id?: string) {
+    setActiveWorkspace("assistant");
+    if (id && id === chatId && !isSwitchingChat) return;
+    const session = ++chatSessionRef.current;
+    conversationLoad.current?.abort();
+    const controller = new AbortController();
+    conversationLoad.current = controller;
+    retryNavigation.current = { id };
+    handleStopGeneration();
+    setIsGenerating(false);
+    setIsSwitchingChat(true);
+    setChatId("");
+    setMessages([]);
+    setInput("");
+    setAttachments([]);
+    setArchiveContextFiles([]);
+    setSelectedAttachmentId(null);
+    setEditingMessageIndex(null);
+    setPreviewHtml(null);
+    setModelActivity(null);
+    setSendError(null);
+    setChatRestoreError(null);
+    try {
+      const chat = id
+        ? chatSummaries.find(item => item.id === id) ?? (await listChatSummaries()).find(item => item.id === id)
+        : await createConversation();
+      if (!chat) throw new Error("Розмову не знайдено в локальній історії.");
+      if (!id) void refreshChatSummaries();
+      if (session !== chatSessionRef.current) return;
+      // On a rapid A → B → A, wait for A's cancelled turn to finish persisting.
+      await pendingTurns.current.get(chat.id)?.catch(() => undefined);
+      if (session !== chatSessionRef.current) return;
+      const conversation = await loadChatConversation(chat, controller.signal);
+      if (session !== chatSessionRef.current) return;
+      setMessages(toChatMessages(conversation));
+      setAttachments(conversation.composerAttachments);
+      setChatId(chat.id);
+      writeLocalPreference("sonne.activeChatId", chat.id);
+      retryNavigation.current = null;
+    } catch (error) {
+      if (session === chatSessionRef.current) setChatRestoreError(String(error).slice(0, 500));
+    } finally {
+      if (session === chatSessionRef.current) setIsSwitchingChat(false);
+    }
+  }
 
   // ----------------------------------------------------------
   // LOAD PRISM LANGUAGES
@@ -362,12 +462,9 @@ CSS підключено
 
   function handleStopGeneration() {
     const active = activeGenerationRef.current;
-    if (!active) return;
-
+    if (!active || active.cancelled) return;
     active.cancelled = true;
     active.controller.abort();
-
-    setIsGenerating(false);
   }
 
   async function handleCopy(content: string) {
@@ -403,19 +500,18 @@ CSS підключено
   // ----------------------------------------------------------
 
   async function handleSend() {
-    if (sendLockRef.current) return;
-
-    sendLockRef.current = true;
-
+    if (!chatId || isSwitchingChat || pendingTurns.current.has(chatId)) return;
+    const session = chatSessionRef.current;
     setSendError(null);
+    const turn = handleSendInternal();
+    pendingTurns.current.set(chatId, turn);
     try {
-      await handleSendInternal();
+      await turn;
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      console.error("[Sonne] Не вдалося розпочати або завершити хід чату:", error);
-      setSendError(detail.slice(0, 500));
+      if (session === chatSessionRef.current) setSendError(String(error).slice(0, 500));
     } finally {
-      sendLockRef.current = false;
+      pendingTurns.current.delete(chatId);
+      void refreshChatSummaries();
     }
   }
 
@@ -2088,6 +2184,7 @@ ${batch.analysis.trim()}`,
           modeUsed: resolvedMode,
         });
 
+        if (sendSession !== chatSessionRef.current) return [];
         setMessages((previous) =>
           previous.map((message) =>
             message.dbId === savedUser.id
@@ -2130,121 +2227,164 @@ ${batch.analysis.trim()}`,
   // RENDER
   // ==========================================================
 
+  const localAiReady = modelsLoaded && models.length > 0;
+  const currentChatTitle = chatSummaries.find((chat) => chat.id === chatId)?.title || "Новий чат";
+  const ambientState = sendError ? "error" : isGenerating ? "generating" : "idle";
+
   return (
-    <div className={`sonne-shell ${isGenerating ? "is-generating" : ""}`}>
-      <div className="ambient-layer" />
-
-      <ChatHeader
-        models={models}
-        selectedModel={selectedModel}
-        onSelectedModelChange={setSelectedModel}
-        modeSetting={modeSetting}
-        onModeSettingChange={setModeSetting}
-        allowThinking={allowThinking}
-        onToggleThinking={() => setAllowThinking((value) => !value)}
-        messagesLength={messages.length}
-        onNewChat={() => {
-          chatSessionRef.current += 1;
-          handleStopGeneration();
-          void (async () => {
-            try {
-              const chat = await invoke<{ id: string }>("create_chat", {
-                title: "Новий чат",
-              });
-
-              setChatId(chat.id);
-              setMessages([]);
-              setInput("");
-              setAttachments([]);
-              setSelectedAttachmentId(null);
-              setArchiveContextFiles([]);
-              setEditingMessageIndex(null);
-              setPreviewHtml(null);
-            } catch (error) {
-              console.error("Не вдалося створити новий чат:", error);
-            }
-          })();
-        }}
-        isGenerating={isGenerating}
-        modelActivity={modelActivity}
-        elapsedSec={elapsedSec}
-      />
-
-      <div className="sonne-workspace">
-        <div className="chat-pane">
-          <main className="sonne-messages">
-            {messages.length === 0 ? (
-              <EmptyState />
-            ) : (
-              messages.map((message, index) => (
-                <ChatMessageItem
-                  key={index}
-                  message={message}
-                  index={index}
-                  totalMessages={messages.length}
-                  isGenerating={isGenerating}
-                  onPreview={handleOpenPreview}
-                  highlightCode={highlightCode}
-                  onCopy={handleCopy}
-                  onEdit={handleEdit}
-                />
-              ))
-            )}
-
-            <div ref={bottomRef} />
-          </main>
-
-          {chatRestoreError && (
-            <div className="chat-error" role="alert">
-              <span>Не вдалося відновити історію чату: {chatRestoreError}</span>
-              <button
-                type="button"
-                onClick={() => setChatRestoreAttempt((attempt) => attempt + 1)}
-              >
-                Повторити
-              </button>
-            </div>
-          )}
-          {sendError && (
-            <div className="chat-error" role="alert">
-              Не вдалося зберегти або розпочати повідомлення: {sendError}
-            </div>
-          )}
-          <ChatInput
-            input={input}
-            onInputChange={setInput}
-            attachments={attachments}
-            onAttachmentsChange={setAttachments}
-            isGenerating={isGenerating}
-            elapsedSec={elapsedSec}
-            onSend={handleSend}
-            onStop={handleStopGeneration}
-            chatId={chatId}
-            hasArchiveContext={archiveContextFiles.length > 0}
-            onPreviewAttachment={(attachment) => {
-              setSelectedAttachmentId(attachment.id);
-              setPreviewHtml(null);
-            }}
-            onArchiveContent={(item) => setArchiveContextFiles((current) => [
-              ...current.filter((entry) =>
-                entry.referenceId !== item.referenceId || entry.entryId !== item.entryId
-              ),
-              item,
-            ])}
+    <AppShell
+      sidebarCollapsed={sidebarCollapsed}
+      isGenerating={isGenerating}
+      ambient={<AmbientBackground variant={activeWorkspace} state={ambientState} />}
+      sidebar={(
+        <AppSidebar
+          chats={chatSummaries}
+          activeChatId={chatId}
+          activeWorkspace={activeWorkspace}
+          collapsed={sidebarCollapsed}
+          searchQuery={chatSearch}
+          localAiReady={localAiReady}
+          modelsLoaded={modelsLoaded}
+          onToggleCollapsed={() => setSidebarCollapsed((value) => !value)}
+          onWorkspaceChange={setActiveWorkspace}
+          onNewChat={() => void openConversation()}
+          onSelectChat={(nextChatId) => void openConversation(nextChatId)}
+        />
+      )}
+      header={(
+        <GlobalHeader
+          workspaceLabel={activeWorkspace === "dashboard" ? "Dashboard" : "Assistant"}
+          searchQuery={chatSearch}
+          onSearchChange={setChatSearch}
+          localAiReady={localAiReady}
+          modelsLoaded={modelsLoaded}
+          modelsCount={models.length}
+          onStop={isGenerating && activeWorkspace === "dashboard" ? handleStopGeneration : undefined}
+        />
+      )}
+    >
+      {importNotice && (
+        <div className="chat-error" role="alert">
+          Імпорт вкладень завершився з помилкою. Перевірте файли у вихідній розмові.
+          <button type="button" onClick={() => setImportNotice(false)}>Закрити</button>
+        </div>
+      )}
+      {chatRestoreError && (
+        <div className="chat-error" role="alert">
+          Не вдалося відкрити розмову: {chatRestoreError}
+          <button type="button" onClick={() => retryNavigation.current
+            ? void openConversation(retryNavigation.current.id)
+            : setChatRestoreAttempt(attempt => attempt + 1)}>Повторити</button>
+        </div>
+      )}
+      {activeWorkspace === "dashboard" ? (
+        <div className="sonne-workspace-stage">
+          <Dashboard
+            chats={chatSummaries}
+            models={models}
+            modelsLoaded={modelsLoaded}
+            sphereState={isGenerating ? (modelActivity?.thinking ? "thinking" : "generating") : "idle"}
+            onOpenAssistant={() => setActiveWorkspace("assistant")}
+            onNewChat={() => void openConversation()}
+            onOpenChat={(nextChatId) => void openConversation(nextChatId)}
           />
         </div>
+      ) : (
+        <div className="sonne-workspace-stage">
+          <section className="sonne-assistant-workspace">
+            <div className="sonne-assistant-toolbar">
+              <span className="sonne-assistant-toolbar__title" title={currentChatTitle}>
+                {currentChatTitle}
+              </span>
+              <ChatHeader
+                models={models}
+                selectedModel={selectedModel}
+                onSelectedModelChange={setSelectedModel}
+                modeSetting={modeSetting}
+                onModeSettingChange={setModeSetting}
+                allowThinking={allowThinking}
+                onToggleThinking={() => setAllowThinking((value) => !value)}
+                messagesLength={messages.length}
+                onNewChat={() => void openConversation()}
+                isGenerating={isGenerating}
+                modelActivity={modelActivity}
+                elapsedSec={elapsedSec}
+              />
+            </div>
 
-        {selectedAttachmentId && attachments.find((item) => item.id === selectedAttachmentId) && (
-          <FilePreviewPane
-            attachment={attachments.find((item) => item.id === selectedAttachmentId)!}
-            onClose={() => setSelectedAttachmentId(null)}
-          />
-        )}
-        {previewHtml !== null && (
-          <LivePreview html={previewHtml} onClose={() => setPreviewHtml(null)} />
-        )}
-      </div>
-    </div>
+            <div className="sonne-assistant-body">
+              <div className="sonne-assistant-main">
+                <div className="chat-pane">
+                  <main className="sonne-messages">
+                    {isSwitchingChat ? (
+                      <div className="sonne-chat-loading" role="status">Відкриваю розмову…</div>
+                    ) : messages.length === 0 ? (
+                      <EmptyState />
+                    ) : (
+                      messages.map((message, index) => (
+                        <ChatMessageItem
+                          key={message.dbId ?? `${message.role}-${index}`}
+                          message={message}
+                          index={index}
+                          totalMessages={messages.length}
+                          isGenerating={isGenerating}
+                          onPreview={handleOpenPreview}
+                          highlightCode={highlightCode}
+                          onCopy={handleCopy}
+                          onEdit={handleEdit}
+                        />
+                      ))
+                    )}
+                    <div ref={bottomRef} />
+                  </main>
+
+                  {sendError && (
+                    <div className="chat-error" role="alert">
+                      Не вдалося зберегти або розпочати повідомлення: {sendError}
+                    </div>
+                  )}
+
+                  {chatId && !isSwitchingChat && (
+                    <ChatInput key={chatId}
+                      input={input}
+                      onInputChange={setInput}
+                      attachments={attachments}
+                      onAttachmentsChange={receiveAttachments}
+                      isGenerating={isGenerating}
+                      elapsedSec={elapsedSec}
+                      onSend={handleSend}
+                      onStop={handleStopGeneration}
+                      chatId={chatId}
+                      hasArchiveContext={archiveContextFiles.length > 0}
+                      onPreviewAttachment={(attachment) => {
+                        setSelectedAttachmentId(attachment.id);
+                        setPreviewHtml(null);
+                      }}
+                      onArchiveContent={(item) => setArchiveContextFiles((current) => [
+                        ...current.filter((entry) =>
+                          entry.referenceId !== item.referenceId || entry.entryId !== item.entryId
+                        ),
+                        item,
+                      ])}
+                    />
+                  )}
+                </div>
+              </div>
+
+              {selectedAttachmentId && attachments.find((item) => item.id === selectedAttachmentId) && (
+                <FilePreviewPane key={selectedAttachmentId}
+                  attachment={attachments.find((item) => item.id === selectedAttachmentId)!}
+                  onClose={() => setSelectedAttachmentId(null)}
+                />
+              )}
+              {previewHtml !== null && (
+                <LivePreview html={previewHtml} onClose={() => setPreviewHtml(null)} />
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+    </AppShell>
   );
 }
 

@@ -2,6 +2,14 @@
 2026-12-09: architecture and stack proposal documented; no V2 implementation or benchmarks yet. Baseline 65a37d0a44d1560aa1a9ba0a2d6e8337fcc4fcda. Historical F-016 fix c2f9eb4; automated checks reported passing, real concurrent frontend/agent/vision smoke not performed. Photo embedding wait observed; exact cause unresolved. Research based on selected code and documentation, not exhaustive audit.
 Block 1–4: not started. Next: inspect exact current schema/runtime, resolve core ADRs, implement cohesive Block 1 with tests. Record each checkpoint: commit, files, commands/results, manual checks, blockers, next step. Do not claim completion from code presence.
 
+## UI Foundation integration — 2026-12-10
+
+**Implementation present, validation pending.** Branch `feat/sonne-v2-ui-foundation`, base `8079d8c`. The 15 Foundation source files are integrated into the React frontend. The existing App send path owns routing, file reports, archive references, cancellation and persistence. The shell adds Dashboard, Assistant and searchable SQLite chat history. The compact sidebar starts collapsed at 800×600 when no preference exists; the toggle and history remain available. Dashboard also exposes Stop during a running turn.
+
+The chat repository restores composer references and message references separately and checks ownership. Navigation fences pending results by session and waits for an earlier send in the destination chat before restoring it. Clipboard/import callbacks are scoped to the current conversation, Preview searches are cancellable, and untagged native import failures use an application-level notice. Sidebar Studio and Projects entries are placeholders. Native changes and the separate Block 2 follow-up patch are outside this integration.
+
+Pre-edit copies are in `/private/tmp/sonne-ui-foundation-7ehj3_x5`. Codex did not run tests, builds, benchmarks or desktop smoke. Start the existing isolated profile with `npm run tauri -- dev --config '{"identifier":"com.sonne.block2fixture"}'`. At 800×600, expand the sidebar, open two conversations, switch during streaming and import, exercise Stop, then return and check message and composer attachments, archive preview, manual model selection and Thinking. Repository regression cases can be run with `node --test tests/chatRepository.test.ts`. Desktop interaction and platform behavior await user verification.
+
 ## Block 1 checkpoint — 2026-12-09
 
 **Implementation present, acceptance pending.** The working tree began clean at `0fb90d92b7e2b6765145ea0207f5a92e401d773f` on `feat/sonne-v2`. Changes are local and uncommitted. The baseline snapshot is in `/private/tmp/sonne-block1.GUWQsg` on the development machine. Dependencies, lockfiles, model definitions, SQLite schema and Tauri permissions were preserved. Automated storage checks used disposable databases.

@@ -143,33 +143,37 @@ export default function FileAttachments({
     }
   }, [attachments, chatId]);
 
+  const editingAttachments = attachments.some(item => item.purpose === "message");
   useEffect(() => {
     let disposed = false;
+    let snapshot = 0;
     let unlistenDrop: (() => void) | undefined;
     let unlistenImported: (() => void) | undefined;
-    let unlistenError: (() => void) | undefined;
+    async function refreshComposer() {
+      const request = ++snapshot;
+      try {
+        const current = await invoke<AttachmentReference[]>("list_composer_attachments", { chatId });
+        if (!disposed && request === snapshot) onAttachmentsChange(current);
+      } catch {
+        if (!disposed) setError("Не вдалося оновити вкладення цієї розмови.");
+      }
+    }
 
     async function setupListeners() {
       const importedListener = await listen<AttachmentReference[]>(
         "attachments-imported",
         (event) => {
-          if (disposed) return;
-          onAttachmentsChange(event.payload);
+          if (disposed || event.payload.some(item => item.chatId !== chatId)) return;
+          // An empty native event has no owner. Read only this chat's composer.
+          if (!event.payload.length && !importInProgress.current) return;
+          void refreshComposer();
           setError("");
           setIsImporting(false);
           importInProgress.current = false;
         },
       );
-
-      const errorListener = await listen<string>(
-        "attachments-import-error",
-        (event) => {
-          if (disposed) return;
-          setError(event.payload);
-          setIsImporting(false);
-          importInProgress.current = false;
-        },
-      );
+      if (disposed) { importedListener(); return; }
+      unlistenImported = importedListener;
 
       const dropListener = await getCurrentWebview().onDragDropEvent(
         (event) => {
@@ -199,15 +203,12 @@ export default function FileAttachments({
       );
 
       if (disposed) {
-        importedListener();
-        errorListener();
         dropListener();
         return;
       }
 
-      unlistenImported = importedListener;
-      unlistenError = errorListener;
       unlistenDrop = dropListener;
+      if (!editingAttachments) void refreshComposer();
     }
 
     void setupListeners().catch((cause) => {
@@ -223,10 +224,9 @@ export default function FileAttachments({
     return () => {
       disposed = true;
       unlistenImported?.();
-      unlistenError?.();
       unlistenDrop?.();
     };
-  }, [chatId, onAttachmentsChange]);
+  }, [chatId, editingAttachments, onAttachmentsChange]);
   async function retryAttachment(attachment: AttachmentReference) {
     if (processingReferences.current.has(attachment.id)) return;
 
