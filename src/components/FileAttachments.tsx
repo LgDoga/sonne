@@ -1,3 +1,4 @@
+import { backendFilesEnabled } from "../fileRuntime";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -105,7 +106,7 @@ export default function FileAttachments({
           }
         },
       })
-        .then(() => {
+        .then(async () => {
           if (controller.signal.aborted) return;
           setProcessingDetails((current) => {
             if (current[attachment.id]?.startsWith("Текст і повнотекстовий пошук доступні; семантичний індекс відкладено:")) {
@@ -119,6 +120,19 @@ export default function FileAttachments({
             ...current,
             [attachment.id]: current[attachment.id] === "embedding-failed" ? "embedding-failed" : "completed",
           }));
+          // The composer owns optional indexing until promotion, removal or unmount.
+          // Sending the attachment releases this consumer before interactive inference.
+          if (await backendFilesEnabled() && !controller.signal.aborted) {
+            try {
+              await retryStoredAttachmentEmbeddings({
+                ...attachment, chatId: attachment.chatId || chatId, signal: controller.signal,
+              });
+            } catch {
+              if (controller.signal.aborted) return;
+              processingReferences.current.delete(attachment.id);
+              setProcessingStatus(current => ({ ...current, [attachment.id]: "embedding-failed" }));
+            }
+          }
         })
         .catch((cause) => {
           if (controller.signal.aborted) return;
@@ -235,7 +249,10 @@ export default function FileAttachments({
     setError("");
     setProcessingStatus((current) => ({ ...current, [attachment.id]: "processing" }));
 
+    const controller = new AbortController();
+    activeFiles.current.set(attachment.id, controller);
     const input = {
+      signal: controller.signal,
       id: attachment.id,
       chatId: attachment.chatId || chatId,
       attachmentVersionId: attachment.attachmentVersionId,
@@ -273,6 +290,7 @@ export default function FileAttachments({
       }));
       processingReferences.current.delete(attachment.id);
     } catch (cause) {
+      if (controller.signal.aborted) return;
       processingReferences.current.delete(attachment.id);
       setProcessingDetails((current) => {
         const next = { ...current };

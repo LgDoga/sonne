@@ -889,9 +889,22 @@ mod file_engine_runtime_tests {
         )
         .unwrap();
         h.wait("vectorIndex", "completed");
+        let cached = start(
+            h.service.clone(),
+            h.identity.clone(),
+            "vectorIndex".into(),
+            "required".into(),
+            Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        assert_eq!(cached["completed"], true);
         let count = fs::read_to_string(h.dir.join("agent-runtime/file-inferences.log")).unwrap();
         assert_eq!(count.lines().count(), 1);
         let db = db(&h.service.shared).unwrap();
+        let indexed: i64 = db.connection().query_row("SELECT count(*) FROM embeddings e JOIN document_chunks c ON c.id=e.chunk_id
+            JOIN document_vectors_nomic v ON v.chunk_id=e.chunk_id WHERE c.document_id=?1 AND e.model_name='nomic-embed-text:latest' AND e.dimensions=768",
+            [&h.doc], |row|row.get(0)).unwrap();
+        assert_eq!(indexed, 1);
         assert_eq!(
             db.connection()
                 .query_row(

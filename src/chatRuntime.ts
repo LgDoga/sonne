@@ -1,7 +1,7 @@
 import type { ModeOption, ResolvedMode, RouteResult } from "./modelRouting";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-type ImageRef = { archiveEntryId?: string; referenceId: string; attachmentVersionId: string; versionNumber: number };
+export type ImageRef = { archiveEntryId?: string; referenceId: string; attachmentVersionId: string; versionNumber: number };
 type ChatSnapshot = { taskId: string; traceId: string; sequence: number; content: string };
 type ChatResult = {
   status: "completed" | "cancelled" | "failed";

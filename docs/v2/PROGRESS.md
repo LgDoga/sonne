@@ -1,4 +1,13 @@
 # V2 progress
+
+## Frontend architecture refactor — 2026-12-10
+
+**Implementation present, verification pending.** Working tree on `feat/sonne-v2-ui-foundation`, base `c2aec18`. The 188-line App composes the existing Foundation UI. Chat navigation and send admission are in `features/chat`. Startup and navigation use one restoration path that overlays GenerationManager snapshots on stored messages. The send hook persists one turn for routed text, unavailable models and Image Mode. Navigation can continue while routing or generation proceeds for the originating chat.
+
+Generation registration, reservation, streaming, Stop and finalization use the existing GenerationManager, Ollama session and chat runtime. The attachment feature coordinates native File Engine V2 reports, archive members, retrieval, legacy Vision, document-agent evidence and bounded prompts. Model settings, workspace preferences and message presentation have separate hooks. Changes are local. Pre-edit copies are in `/private/tmp/sonne-app-refactor.js3Hiy`.
+
+The manager test suite now covers restoring the latest streaming snapshot by stored assistant ID. Parser regression source references follow the extracted modules. The user owns verification. No checks, builds, or desktop smoke were run for this checkpoint. Run `npm run check`, then open the isolated desktop profile with `npm run tauri -- dev --config '{"identifier":"com.sonne.block2fixture"}'`. Switch A → B → A during preparation and streaming, use Stop in B, and exercise edited messages, manual models, Thinking, Image Mode and document/archive follow-ups.
+
 2026-12-09: architecture and stack proposal documented; no V2 implementation or benchmarks yet. Baseline 65a37d0a44d1560aa1a9ba0a2d6e8337fcc4fcda. Historical F-016 fix c2f9eb4; automated checks reported passing, real concurrent frontend/agent/vision smoke not performed. Photo embedding wait observed; exact cause unresolved. Research based on selected code and documentation, not exhaustive audit.
 Block 1–4: not started. Next: inspect exact current schema/runtime, resolve core ADRs, implement cohesive Block 1 with tests. Record each checkpoint: commit, files, commands/results, manual checks, blockers, next step. Do not claim completion from code presence.
 
@@ -166,3 +175,23 @@ npm run tauri -- dev --config '{"identifier":"com.sonne.block2fixture"}'
 Reuse the existing isolated profile and issue new turns with the original prompts. Check PDF pages 1–6 against their respective title, DIGITAL-PDF-PAGE marker and values 1001–1006. After the TXT turn, check six distinct DOCX sections including image five, source-bound OCR and absence of the unrelated TXT control code. Repeat the Gemma original image, plain chat and Stop cases for regression. No migration or reimport is needed just to consume the recorded file cache. Visual accuracy, ambiguous-language routing, repeated annotations, multi-column PDF reading order, hard process death and packaged targets still require evaluation. Explicit image-by-image region analysis within PDF remains incomplete. Numerical section coverage does not verify a model description. No Block 3 work, commit or push.
 
 The native `file_engine_report_tests` case also drives the compiled runtime through the chat supervisor using a synthetic transport. It records six page-analysis requests and a conclusion, then checks the terminal answer against the persisted assistant message. This is an authored regression case and has not been executed on the corrective snapshot.
+
+## Block 2 stabilization handoff (2026-12-10)
+
+Implementation present in checkpoint cdce2d8b9a514293a042d551cc1bd9080d968e7a. The user reported 360 automated passes and manual results of 6 PASS, 5 PARTIAL, 2 FAIL and 1 SKIP before stabilization. There is no recorded run of the new snapshot. User runs the commands above on the isolated v9 profile. The previous seven-call fixture expectation has been replaced by one inference carrying six pages. Added cases cover 100 mixed pages, exact lookups, source selection, archive paths, Stop and WAL contention.
+
+Static follow-up found a missing normal admission path for new v9 vector indexes. The follow-up patch lets the composer own optional indexing after extraction and detaches on promotion/removal. Explicit semantic retrieval can finish a missing index using the same coordinator. A new assertion covers persisted 768-dimensional vectors and reuse without another inference. Ordinary file reports need no embedding. Archive member access starts from the exact chat/reference/version and a completed root index. Tests include a foreign archive with the same member path and a mismatched version. Message update acquires the SQLite writer before its first read; the concurrent writer regression exercises that specific WAL upgrade conflict. The manual failure did not include an extended SQLite result code.
+
+Manual acceptance still requires real Ollama, post-Stop latency, warm/cold model timings, complete evidence and isolation across follow-ups, nested preview and repeated 100-page writes. PDF region extraction, Office/PDF whole-input memory bounds and packaged Windows remain limitations. No live migration, dependency changes or assistant commit/push. Backup for follow-up edits: /private/tmp/sonne-block2-handoff.wAopQ4/before.
+
+
+## Generation Manager — Block 1 implementation (2026-12-10)
+
+- Added `src/generation/GenerationManager.ts` as an app-lifetime registry for per-chat generation sessions.
+- Session identity is the persisted assistant task/message ID; each session also records its chat ID and transient UI ID.
+- Added lifecycle states (`preparing`, `running`, `cancelling`, `completed`, `cancelled`, `failed`), per-task cancellation, per-chat active lookup, bounded terminal snapshot retention, and isolated subscribers.
+- Integrated `App.tsx` so switching conversations detaches the view without calling Stop. Returning to a chat waits only for any in-flight `start_turn` commit (not the full generation), then restores the latest manager snapshot over SQLite-loaded messages.
+- Stop now targets the latest active task in the selected chat. The existing AbortSignal continues through File Engine and `chatRuntime`, preserving the current native `chat_cancel` path.
+- Added `tests/generationManager.test.ts` and included it in the root test script.
+- This block does not yet extract the large document preparation pipeline from `App.tsx`; that is the next application-layer refactoring block.
+- Validation in the isolated audit workspace: GenerationManager strict TypeScript check passed; 5 manager tests passed under Node 22 type stripping. Full application build was not available because the archive intentionally excludes `node_modules` and the container does not have the project's dependencies installed. Native Tauri/manual validation remains required.

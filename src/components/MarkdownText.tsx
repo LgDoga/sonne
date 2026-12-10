@@ -166,34 +166,57 @@ function normalizeEscapedMarkdownDelimiters(value: string): string {
     .replace(/\\_([^_\n]+?)\\_/g, "_$1_");
 }
 
-function renderFormattedText(value: string, keyPrefix: string): ReactNode[] {
-  const normalized = normalizeEscapedMarkdownDelimiters(value);
+function renderFormattedText(
+  value: string,
+  keyPrefix: string,
+  isStreaming = false,
+): ReactNode[] {
+  let normalized = normalizeEscapedMarkdownDelimiters(value);
+
+  if (isStreaming) {
+    const segments = normalized.split(/(`[^`\n]*`)/g);
+    let boldOpen = false;
+
+    normalized = segments.map((segment) => {
+      if (segment.startsWith("`") && segment.endsWith("`")) {
+        return segment;
+      }
+
+      const matches = [...segment.matchAll(/(?<!\\)\*\*/g)];
+
+      for (const match of matches) {
+        boldOpen = !boldOpen;
+      }
+
+      if (boldOpen && matches.length > 0) {
+        const index = matches[matches.length - 1].index;
+        if (index !== undefined) {
+          return segment.slice(0, index) + segment.slice(index + 2);
+        }
+      }
+
+      return segment;
+    }).join("");
+  }
+
   const tokens = normalized.split(
     /(\*\*\*[^*\n]+?\*\*\*|___[^_\n]+?___|\*\*[^*\n]+?\*\*|__[^_\n]+?__|\*[^*\n]+?\*|(?<!\w)_[^_\n]+?_(?!\w))/g,
   );
 
   return tokens.map((token, index) => {
-    const isAsteriskBoldItalic =
-      token.startsWith("***") && token.endsWith("***");
-    const isUnderscoreBoldItalic =
-      token.startsWith("___") && token.endsWith("___");
+    const isAsteriskBoldItalic = token.startsWith("***") && token.endsWith("***");
+    const isUnderscoreBoldItalic = token.startsWith("___") && token.endsWith("___");
     const isAsteriskBold = token.startsWith("**") && token.endsWith("**");
     const isUnderscoreBold = token.startsWith("__") && token.endsWith("__");
     const isAsteriskItalic = token.startsWith("*") && token.endsWith("*");
     const isUnderscoreItalic = token.startsWith("_") && token.endsWith("_");
 
     if (isAsteriskBoldItalic || isUnderscoreBoldItalic) {
-      return (
-        <strong key={`${keyPrefix}-bold-italic-${index}`}>
-          <em>{token.slice(3, -3)}</em>
-        </strong>
-      );
+      return <strong key={`${keyPrefix}-bold-italic-${index}`}><em>{token.slice(3, -3)}</em></strong>;
     }
 
     if (isAsteriskBold || isUnderscoreBold) {
-      return (
-        <strong key={`${keyPrefix}-bold-${index}`}>{token.slice(2, -2)}</strong>
-      );
+      return <strong key={`${keyPrefix}-bold-${index}`}>{token.slice(2, -2)}</strong>;
     }
 
     if (isAsteriskItalic || isUnderscoreItalic) {
@@ -203,8 +226,11 @@ function renderFormattedText(value: string, keyPrefix: string): ReactNode[] {
     return token;
   });
 }
-
-function renderInlineMarkdown(value: string, keyPrefix: string): ReactNode[] {
+function renderInlineMarkdown(
+  value: string,
+  keyPrefix: string,
+  isStreaming = false,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
   const codePattern = /`([^`\n]*)`|\\`([^`\n]*)\\`/g;
   let lastIndex = 0;
@@ -217,6 +243,7 @@ function renderInlineMarkdown(value: string, keyPrefix: string): ReactNode[] {
         ...renderFormattedText(
           value.slice(lastIndex, match.index),
           `${keyPrefix}-text-${tokenIndex}`,
+          isStreaming,
         ),
       );
     }
@@ -239,6 +266,7 @@ function renderInlineMarkdown(value: string, keyPrefix: string): ReactNode[] {
       ...renderFormattedText(
         value.slice(lastIndex),
         `${keyPrefix}-text-${tokenIndex}`,
+        isStreaming,
       ),
     );
   }
@@ -246,9 +274,13 @@ function renderInlineMarkdown(value: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-function renderTextLines(lines: string[], keyPrefix: string): ReactNode[] {
+function renderTextLines(
+  lines: string[],
+  keyPrefix: string,
+  isStreaming = false,
+): ReactNode[] {
   return lines.flatMap((line, index) => [
-    ...renderInlineMarkdown(line, `${keyPrefix}-${index}`),
+    ...renderInlineMarkdown(line, `${keyPrefix}-${index}`, isStreaming),
     ...(index < lines.length - 1
       ? [<br key={`${keyPrefix}-break-${index}`} />]
       : []),
@@ -282,7 +314,13 @@ function isHorizontalRule(line: string): boolean {
   return /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
 }
 
-export function MarkdownText({ content }: { content: string }) {
+export function MarkdownText({
+  content,
+  isStreaming = false,
+}: {
+  content: string;
+  isStreaming?: boolean;
+}) {
   const lines = content
     .replace(/\r\n?/g, "\n")
     .split("\n")
@@ -314,7 +352,7 @@ export function MarkdownText({ content }: { content: string }) {
 
       blocks.push(
         <blockquote className="markdown-quote" key={`quote-${lineIndex}`}>
-          {renderTextLines(quoteLines, `quote-${lineIndex}`)}
+          {renderTextLines(quoteLines, `quote-${lineIndex}`, isStreaming)}
         </blockquote>,
       );
       continue;
@@ -337,7 +375,7 @@ export function MarkdownText({ content }: { content: string }) {
           key={`heading-${lineIndex}`}
           role="heading"
         >
-          {renderInlineMarkdown(headingMatch[2], `heading-${lineIndex}`)}
+          {renderInlineMarkdown(headingMatch[2], `heading-${lineIndex}`, isStreaming)}
         </div>,
       );
       lineIndex += 1;
@@ -364,7 +402,7 @@ export function MarkdownText({ content }: { content: string }) {
               <tr>
                 {headerCells.map((cell, cellIndex) => (
                   <th key={`header-${cellIndex}`}>
-                    {renderInlineMarkdown(cell, `table-header-${cellIndex}`)}
+                    {renderInlineMarkdown(cell, `table-header-${cellIndex}`, isStreaming)}
                   </th>
                 ))}
               </tr>
@@ -377,6 +415,7 @@ export function MarkdownText({ content }: { content: string }) {
                       {renderInlineMarkdown(
                         row[cellIndex] || "",
                         `table-${rowIndex}-${cellIndex}`,
+                        isStreaming,
                       )}
                     </td>
                   ))}
@@ -410,7 +449,7 @@ export function MarkdownText({ content }: { content: string }) {
 
       const listItems = items.map((item, itemIndex) => (
         <li key={`item-${itemIndex}`}>
-          {renderInlineMarkdown(item, `list-${lineIndex}-${itemIndex}`)}
+          {renderInlineMarkdown(item, `list-${lineIndex}-${itemIndex}`, isStreaming)}
         </li>
       ));
 
@@ -452,7 +491,7 @@ export function MarkdownText({ content }: { content: string }) {
 
     blocks.push(
       <p className="markdown-paragraph" key={`paragraph-${lineIndex}`}>
-        {renderTextLines(paragraphLines, `paragraph-${lineIndex}`)}
+        {renderTextLines(paragraphLines, `paragraph-${lineIndex}`, isStreaming)}
       </p>,
     );
   }

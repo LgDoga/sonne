@@ -366,6 +366,24 @@ fn nested_preview_resolves_current_entry_without_root_text_cache() {
             |r| r.get(0),
         )
         .unwrap();
+    let foreign_bytes = archive("data/value.txt", b"foreign fixture");
+    let foreign_blob = db.store_blob(foreign_bytes.as_slice()).unwrap();
+    crate::storage::archive::index_imported_archive(
+        &mut db,
+        &foreign_blob.sha256,
+        "other.zip",
+        "zip",
+    )
+    .unwrap();
+    let foreign_entry: String = db
+        .connection
+        .query_row(
+            "SELECT e.id FROM archive_entries e JOIN extracted_documents d ON d.id=e.document_id
+        WHERE d.blob_sha256=?1 AND e.entry_path='data/value.txt'",
+            [&foreign_blob.sha256],
+            |row| row.get(0),
+        )
+        .unwrap();
     let member = Identity {
         chat_id: chat,
         reference_id: reference,
@@ -374,6 +392,23 @@ fn nested_preview_resolves_current_entry_without_root_text_cache() {
         archive_entry_id: Some(entry.clone()),
     };
     let source = member.resolve(&db).unwrap();
+    assert_eq!(source.name, "outer.zip!/folder/inner.zip!/data/value.txt");
+    assert!(
+        Identity {
+            archive_entry_id: Some(foreign_entry),
+            ..member.clone()
+        }
+        .resolve(&db)
+        .is_err()
+    );
+    assert!(
+        Identity {
+            version_number: member.version_number + 1,
+            ..member.clone()
+        }
+        .resolve(&db)
+        .is_err()
+    );
     assert_eq!(source.extension, "txt");
     assert_eq!(std::fs::read(source.path).unwrap(), b"nested fixture");
     assert!(

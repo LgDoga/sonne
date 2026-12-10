@@ -21,3 +21,7 @@ Open gates: concrete IPC framing and sidecar packaging; PQueue selection; embedd
 ## Scope and completeness of file reports, 2026-12-10
 
 Whole-page and per-illustration requests enumerate the authorized file inventory. The native chat attempt binds each source and its last committed chunk ordinal. The runtime builds page units from ordered native text and persisted enrichment, and renders image occurrences from the stored inventory. A model supplies bounded analysis or interpretation. Application code owns section counts, ordering and missing-evidence states. Fresh file analysis uses the selected sources as evidence. Explicitly referenced older attachments are resolved with the same native authorization. Ordinary non-file turns retain their conversational history. This decision applies to existing v9 cache rows and requires no migration.
+
+### Block 2 stabilization — optional semantic indexing
+
+The composer owns a cancellable consumer for optional vector indexing after extraction. Explicit semantic retrieval may claim or resume the same document stage. Ordinary chat and whole-document coverage can proceed with persisted text. Completion of OCR or Vision invalidates stale vector coverage without starting an unowned request. The native archive index binds preview to a reachable completed member of an authorized root. Canonical reports group source-labelled evidence within the selected model budget and use the storage inventory for structural counts.

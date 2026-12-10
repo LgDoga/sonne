@@ -108,7 +108,11 @@ export default function ChatMessageItem({
                 <CodeBlock key={partIndex} lang={part.lang} code={part.code}
                   onPreview={onPreview} highlightCode={highlightCode} />
               ) : (
-                <MarkdownText content={part.value} key={partIndex} />
+                <MarkdownText
+                  content={part.value}
+                  isStreaming={isLastAssistant}
+                  key={partIndex}
+                />
               ),
             )}
           {isLastAssistant && <GenerationIndicator />}

@@ -1,3 +1,4 @@
+import type { ResolvedMode } from "../../modelRouting";
 import { invoke } from "@tauri-apps/api/core";
 import type { AttachmentReference } from "../../components/FileAttachments";
 
@@ -71,4 +72,24 @@ export async function loadChatConversation(chat: ChatSummary, signal?: AbortSign
     messages,
     composerAttachments,
   };
+}
+
+export function startTurn(input: {
+  chatId: string;
+  rewindMessageId: string | null;
+  userContent: string;
+  promptContent: string;
+  assistantContent: string;
+  assistantModel: string | null;
+  assistantMode: ResolvedMode;
+}) {
+  return invoke<{
+    userMessage: { id: string };
+    assistantMessage: { id: string };
+    attachments: AttachmentReference[];
+  }>("start_turn", input);
+}
+
+export function persistTurnPrompt(messageId: string, content: string, promptContent: string, modeUsed: ResolvedMode) {
+  return invoke<void>("update_message", { messageId, content, promptContent, modelUsed: null, modeUsed });
 }

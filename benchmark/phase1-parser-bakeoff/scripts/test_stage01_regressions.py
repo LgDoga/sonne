@@ -175,19 +175,19 @@ class Stage01RegressionTests(unittest.TestCase):
             self.assertIn("let mut file = file;", body)
 
     def test_mixed_multi_file_image_prompt_does_not_skip_document_retrieval(self):
-        app = read("src/App.tsx")
+        app = read("src/features/attachments/prepareAttachmentContext.ts") + "\n" + read("src/features/attachments/collectDocumentEvidence.ts")
         context = read("src/contextManager.ts")
         self.assertIn("const imageOnlyAnalysisRequest = isImageOnlyAnalysisRequest(prompt);", app)
         self.assertIn("isFullAttachmentAnalysisRequest(prompt)", app)
         self.assertIn("if (!imageOnlyAnalysisRequest && !fullDocumentSummaryRequest)", app)
-        self.assertIn("if (explicitImageAnalysis && contextAttachmentSources.length > 0)", app)
+        self.assertIn("if (!v2Files && (explicitImageAnalysis || (fullDocumentSummaryRequest && !imageOnlyAnalysisRequest)) && contextAttachmentSources.length > 0)", app)
         self.assertIn("if (imageOnlyAnalysisRequest) continue;", app)
         self.assertIn("summaryFailures.length > 0", app)
         self.assertIn("export function isFullAttachmentAnalysisRequest", context)
         self.assertIn("export function isImageOnlyAnalysisRequest", context)
 
     def test_vision_embedding_reuses_the_claim_token_worker(self):
-        app = read("src/App.tsx")
+        app = read("src/features/attachments/collectLegacyVision.ts")
         reader = read("src/fileReader.ts")
         rust = read("src-tauri/src/storage/processing.rs")
         self.assertIn("await retryStoredAttachmentEmbeddings(attachment)", app)
@@ -204,7 +204,7 @@ class Stage01RegressionTests(unittest.TestCase):
 
     def test_document_asset_reads_use_binary_response(self):
         rust = read("src-tauri/src/storage/processing.rs")
-        app = read("src/App.tsx")
+        app = read("src/features/attachments/collectLegacyVision.ts")
         self.assertIn("Result<tauri::ipc::Response, String>", rust)
         self.assertIn("tauri::ipc::Response::new(bytes)", rust)
         self.assertIn('invoke<ArrayBuffer>("read_attachment_document_asset"', app)
@@ -226,10 +226,10 @@ class Stage01RegressionTests(unittest.TestCase):
         self.assertIn('chunks.join("") !== text', budget)
 
     def test_full_multidocument_analysis_consolidates_sources_and_fails_closed(self):
-        app = read("src/App.tsx")
+        app = read("src/features/attachments/buildDocumentPrompt.ts")
         summaries = read("src/documentSummaries.ts")
         self.assertIn("synthesizeDocumentSummaries", app)
-        self.assertIn("summarySources.length !== contextAttachmentSources.length", app)
+        self.assertIn("summarySources.length !== sourceCount", app)
         self.assertIn("contextSections.filter((section) => section.kind !== \"document-summary\")", app)
         self.assertIn("expectedSegmentIds", summaries)
         self.assertIn("coveredSegments", summaries)
@@ -241,7 +241,7 @@ class Stage01RegressionTests(unittest.TestCase):
 
     def test_explicit_all_historical_attachments_are_not_silently_capped(self):
         resolver = read("src/attachmentResolver.ts")
-        app = read("src/App.tsx")
+        app = read("src/features/attachments/prepareAttachmentContext.ts") + "\n" + read("src/features/attachments/collectDocumentEvidence.ts")
         self.assertIn("const defaultLimit = allRequested ? selected.length", resolver)
         self.assertIn("historicalAttachmentResolution.omittedCount > 0", app)
         self.assertIn("Повний аналіз не запущено", app)

@@ -71,7 +71,7 @@ impl Identity {
             // Resolve the leaf against the current native archive index. An entry ID
             // from another root cannot grant access to its immutable blob.
             let member = db.connection.query_row("WITH RECURSIVE tree(id,prefix,depth) AS (
-                SELECT id,'',0 FROM extracted_documents WHERE blob_sha256=?1 AND extractor='archive' AND extractor_version='1:root'
+                SELECT id,'',0 FROM extracted_documents WHERE blob_sha256=?1 AND extractor='archive' AND extractor_version='1:root' AND status='completed'
                 UNION ALL SELECT e.nested_document_id,t.prefix||e.entry_path||'!/',t.depth+1 FROM archive_entries e JOIN tree t ON e.document_id=t.id
                 WHERE e.nested_document_id IS NOT NULL AND e.extraction_status='completed' AND t.depth<?3)
                 SELECT b.sha256,b.relative_path,b.original_size,t.prefix||e.entry_path FROM archive_entries e
