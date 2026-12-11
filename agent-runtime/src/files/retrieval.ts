@@ -19,8 +19,15 @@ const Hit = z.object({
     endOffset: z.number().int().nullable() })).max(25).default([]),
   score: z.number().finite(), sources: z.array(Source).min(1),
 });
+const Stage = z.enum(["completed", "partial", "failed", "unfinished", "not-applicable", "unsupported", "unknown"]);
+export const Coverage = z.object({ extraction: Stage, ocr: Stage, vision: Stage });
+const Index = z.object({
+  documentId: z.string(), through: z.number().int(), eligible: z.number().int().nonnegative(),
+  valid: z.number().int().nonnegative().nullable(), state: z.enum(["complete", "partial", "not-indexed", "error"]),
+  reason: z.string().nullable(), model: z.string(), config: z.string(), sources: z.array(Source).min(1), coverage: Coverage,
+});
 const Candidates = z.object({
-  hits: z.array(Hit).max(40), vectorAvailable: z.boolean(),
+  hits: z.array(Hit).max(128), indexes: z.array(Index),
   omitted: z.number().int().nonnegative(), candidateLimit: z.number().int().positive(),
 });
 type Hit = z.infer<typeof Hit>;
@@ -34,10 +41,17 @@ export function fuse(lexical: Hit[], vector: Hit[]): Ranked[] {
   for (const [channel, hits] of [["lexical", lexical], ["vector", vector]] as const) {
     const seen = new Set<string>();
     for (const hit of hits) {
+      const old = map.get(hit.chunkId) ?? { ...hit, sources: [...hit.sources], rrf: 0 };
+      if (old.documentId !== hit.documentId || old.ordinal !== hit.ordinal || old.content !== hit.content) {
+        throw new Error("Inconsistent canonical evidence revision");
+      }
+      for (const source of hit.sources) {
+        if (!old.sources.some(s => s.referenceId === source.referenceId && s.attachmentVersionId === source.attachmentVersionId &&
+            s.archiveEntryId === source.archiveEntryId)) old.sources.push(source);
+      }
       if (seen.has(hit.chunkId)) continue;
       seen.add(hit.chunkId);
       const rank = seen.size;
-      const old = map.get(hit.chunkId) ?? { ...hit, rrf: 0 };
       old.rrf += 1 / (60 + rank);
       if (channel === "lexical") old.lexicalRank = rank;
       else old.vectorRank = rank;
@@ -60,64 +74,118 @@ export function evidenceText(hit: Ranked) {
 
 export async function retrieve(options: {
   query: string; request: RetrievalRequest; embed: (query: string, signal: AbortSignal) => Promise<number[]>;
-  signal: AbortSignal; tokenBudget: number; limit?: number;
+  signal: AbortSignal; tokenBudget: number; limit?: number; multi?: boolean; batch?: boolean;
+  authorize?: (source: z.infer<typeof Source>) => boolean;
 }) {
   const { query, request, embed, signal, tokenBudget } = options;
-  signal.throwIfAborted();
-  const lexical = Candidates.parse(await request({ mode: "lexical", query }));
-  signal.throwIfAborted();
-  let vector: z.infer<typeof Candidates> | undefined;
-  let vectorStatus = lexical.vectorAvailable ? "unavailable" : "not-indexed";
-  if (lexical.vectorAvailable) {
+  const started = performance.now();
+  async function read(input: Record<string, unknown>) {
+    signal.throwIfAborted();
+    const result = Candidates.parse(await request(input));
+    signal.throwIfAborted();
+    for (const index of result.indexes) {
+      for (const source of index.sources) {
+        if (index.documentId !== source.documentId || index.through !== source.through ||
+            (options.authorize && !options.authorize(source))) throw new Error("Unauthorized retrieval revision");
+      }
+    }
+    for (const hit of result.hits) {
+      if (!hit.sources.every(source => source.documentId === hit.documentId && hit.ordinal <= source.through &&
+        hit.passage.every(p => p.ordinal <= source.through) && result.indexes.some(i =>
+          i.sources.some(s => JSON.stringify(s) === JSON.stringify(source))))) throw new Error("Evidence outside source revision");
+    }
+    return result;
+  }
+  async function channel(input: Record<string, unknown>) {
+    const result = await read(input);
+    // Only supplement a missing physical document. BM25 and distances use the
+    // same native index in both queries, so restore each channel's global order.
+    const represented = new Set(result.hits.filter(h => input.mode !== "vector" || (h.score >= 0 && h.score <= 0.65)).map(h => h.documentId));
+    let added = false;
+    let supplementalExcluded = 0;
+    if (options.multi && (result.hits.length >= result.candidateLimit || result.omitted > 0)) for (const doc of new Set(result.indexes.map(i => i.documentId))) {
+      if (represented.has(doc)) continue;
+      const local = await read({ ...input, documentId: doc });
+      result.hits.push(...local.hits.slice(0, 1));
+      supplementalExcluded += Math.max(0, local.hits.length-1);
+      result.omitted += local.omitted;
+      added ||= local.hits.length > 0;
+    }
+    if (added) result.hits.sort((a,b) => a.score - b.score || a.chunkId.localeCompare(b.chunkId));
+    return { ...result, supplementalExcluded };
+  }
+  let lexical = await channel({ mode: "lexical", query });
+  let vector: Awaited<ReturnType<typeof channel>> | undefined;
+  let vectorStatus = lexical.indexes.some(i => (i.valid ?? 0) > 0) ? "unavailable" :
+    lexical.indexes.some(i => i.state === "error") ? "index-error" : "not-indexed";
+  let fallback: string | undefined = vectorStatus === "index-error" ? "index-read-or-job-error" : vectorStatus === "not-indexed" ? "missing-embeddings" : undefined;
+  if (vectorStatus === "unavailable") {
+    let phase = "embedding-gateway";
     try {
       const embedding = await embed(query, signal);
       signal.throwIfAborted();
-      vector = Candidates.parse(await request({ mode: "vector", vector: embedding }));
+      phase = "vector-read";
+      vector = await channel({ mode: "vector", vector: embedding });
       vectorStatus = "used";
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
-      // Authorization is revalidated for each channel. Never use stale
-      // lexical evidence if the native vector request rejected the scope.
-      // Re-fetch lexical candidates after any failure before returning.
-      const fresh = Candidates.parse(await request({ mode: "lexical", query }));
-      lexical.hits = fresh.hits;
-      lexical.omitted = fresh.omitted;
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      fallback = phase;
+      lexical = await channel({ mode: "lexical", query });
     }
   }
-  signal.throwIfAborted();
-  // Cosine distance <= 0.65 means similarity >= 0.35. This is a
-  // conservative initial relevance gate, not a calibrated benchmark.
-  const ranked = fuse(lexical.hits, (vector?.hits ?? []).filter(hit => hit.score >= 0 && hit.score <= 0.65));
+  const relevant = (vector?.hits ?? []).filter(hit => hit.score >= 0 && hit.score <= 0.65);
+  const ranked = fuse(lexical.hits, relevant);
+  const first = new Map<string, Ranked>();
+  if (options.multi || options.batch) for (const hit of ranked) if (!first.has(hit.documentId)) first.set(hit.documentId, hit);
+  const mandatory = new Set(first.values());
   const selected: Ranked[] = [];
-  let cost = 0, coveredCount = 0;
+  const batches: Ranked[][] = [];
+  let batch: Ranked[] = [], cost = 0, usedTokens = 0, coveredCount = 0, budgetExcluded = 0, limitExcluded = 0;
   const covered = new Set<string>();
   const limit = Math.max(1, Math.min(20, options.limit ?? 12));
-  for (const hit of ranked) {
+  for (const hit of [...mandatory, ...ranked.filter(h => !mandatory.has(h))]) {
     if (covered.has(hit.chunkId)) { coveredCount++; continue; }
-    // Repeated PDF windows share physical chunks. Keep their identities once.
     const candidate = { ...hit, passage: hit.passage.filter(row => row.chunkId !== hit.chunkId && !covered.has(row.chunkId)) };
     const size = Math.max(estimateTokens(evidenceText(candidate)), estimateTokens(JSON.stringify(candidate))) + 8;
-    if (selected.length >= limit || cost + size > tokenBudget) continue;
-    selected.push(candidate);
+    if (options.batch && mandatory.has(hit) && batch.length && (cost + size > tokenBudget || batch.length >= limit)) {
+      batches.push(batch); batch = []; cost = 0;
+    }
+    if (batch.length >= limit) { limitExcluded++; continue; }
+    // Report can split a single mandatory source row on character boundaries.
+    if (cost + size > tokenBudget && !(options.batch && mandatory.has(hit))) { budgetExcluded++; continue; }
+    selected.push(candidate); batch.push(candidate);
     covered.add(hit.chunkId);
     for (const row of candidate.passage) covered.add(row.chunkId);
-    cost += size;
+    cost += size; usedTokens += size;
   }
+  if (batch.length) batches.push(batch);
+  const coverage = lexical.indexes.map(i => {
+    const count = selected.filter(h => h.documentId === i.documentId && h.ordinal <= i.through).length;
+    return { ...i, selected: count, outcome: count ? "evidence" : ranked.some(h => h.documentId === i.documentId)
+      ? "budget-excluded" : i.state === "complete" && vectorStatus === "used" && !lexical.omitted && !vector?.omitted ? "no-match" : "search-incomplete" };
+  });
+  const diagnostics = { strategy: options.multi ? "multi-document" : "targeted", authorizedSources: coverage.reduce((n,i) => n+i.sources.length,0),
+    lexicalCandidates: lexical.hits.length, vectorCandidates: vector?.hits.length ?? 0, distanceExcluded: (vector?.hits.length ?? 0)-relevant.length,
+    supplementalExcluded: lexical.supplementalExcluded + (vector?.supplementalExcluded ?? 0),
+    budgetExcluded, limitExcluded, frameExcluded: lexical.omitted+(vector?.omitted ?? 0), coveredByPassage: coveredCount,
+    tokenBudget, usedTokens, batches: batches.length, retrievalMs: performance.now()-started, fallback,
+    sources: coverage.map(({documentId, state, eligible, valid, reason, selected, outcome, coverage}) =>
+      ({ documentId, state, eligible, valid, reason, selected, outcome, coverage })) };
   return {
-    hits: selected, vectorStatus, candidateLimit: lexical.candidateLimit,
+    hits: selected, batches, coverage, diagnostics, vectorStatus, candidateLimit: lexical.candidateLimit,
     omitted: ranked.length - selected.length - coveredCount + lexical.omitted + (vector?.omitted ?? 0),
-    coveredByPassage: coveredCount,
-    rankedCount: ranked.length, usedTokens: cost,
+    coveredByPassage: coveredCount, rankedCount: ranked.length, usedTokens,
     lexicalQueryBounded: Array.from(query).length > 4096 || query.trim().split(/\s+/u).length > 32 ||
       query.trim().split(/\s+/u).some(term => Array.from(term).length > 128),
     exhaustive: false as const,
   };
 }
 
-export function queryEmbedder(host: HostBridge) {
+export function queryEmbedder(host: HostBridge, taskId: string = randomUUID()) {
   return async (query: string, signal: AbortSignal): Promise<number[]> => {
     // Existing gateway + query cache; no indexing request or separate queue.
-    const value = await fileModel({ kind: "query", taskId: randomUUID(), text: query },
+    const value = await fileModel({ kind: "query", taskId, text: query },
       host, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
     return z.array(z.array(z.number().finite()).length(768)).length(1).parse(value)[0]!;
   };

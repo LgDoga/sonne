@@ -111,7 +111,7 @@ test("losing the native input pipe terminates the supervised file child", async 
 });
 
 import { assembleReport } from "../src/files/report.js";
-import { documentCoverageRequest } from "../src/shared/contextManager.js";
+import { documentCoverageRequest, requiresOrderedReport } from "../src/shared/contextManager.js";
 import { runChat } from "../src/chat-engine.js";
 
 const pdfQuestion = "Проаналізуй усі сторінки прикріпленого PDF-документа. Для кожної сторінки окремо наведи заголовок, основний зміст, числові дані та контрольні ідентифікатори.";
@@ -147,7 +147,7 @@ test("six PDF pages reach the selected model as real source text, in order and w
   }};
   const id = randomUUID();
   const result = await runChat({ taskId: id, traceId: id, model: "sonne-gemma:latest", systemPrompt: "Analyze supplied evidence",
-    history: [{ role: "assistant", content: old }], prompt: pdfQuestion, imageSizes: [], thinking: false,
+    targetedRetrieval: true, history: [{ role: "assistant", content: old }], prompt: pdfQuestion, imageSizes: [], thinking: false,
     report: [{ name: "01-digital-text.pdf", format: "pdf", pages: 6, images: 6 }] }, id, host as never, new AbortController().signal);
   assert.equal(result.status, "completed");
   assert.deepEqual(pages,[1,2,3,4,5,6]);
@@ -235,4 +235,46 @@ test("a scoped exact numeric follow-up reuses only the same revision; page count
   assert.equal(reads,1);
   await turn("Яке контрольне число?",1);
   assert.equal(calls,2);
+});
+
+test("three-document report binds quotes to source items and compares original field values", async () => {
+  const sources = ["A","B","C"].map(name => ({ name, format:"txt", pages:0, images:0 }));
+  const rows = ["Price: 8 USD", "Price: 9 USD", "Price: 8 EUR"];
+  for (const sections of [
+    [{id:"invented",quote:"Price: 8 USD",answer:"invented ID accepted"}],
+    [{id:"d1-text-0",quote:"Price: 8 EUR",answer:"wrong document"}],
+    [{id:"d2-text-0",quote:"Price: 9 USD",answer:"Price: 99 USD"}],
+    [{id:"d3-text-0",quote:"8 EUR",answer:"8 EUR"}],
+  ]) {
+    const stats = {accepted:0,rejected:0,fallbacks:0};
+    const report = await assembleReport(sources, async source => ({...meta,done:true,rows:[row(0,"text",rows[source]!)]}),
+      async () => JSON.stringify({sections}), 700,async()=>{},true,true,1,stats);
+    assert.ok(stats.rejected > 0);
+    assert.equal(stats.accepted,0);
+    assert.equal(stats.fallbacks,3);
+    assert.doesNotMatch(report,/99 USD|invented ID|wrong document/);
+    for (const [i,value] of rows.entries()) assert.ok(report.includes("## "+sources[i]!.name) && report.includes(value));
+    assert.match(report,/Price — різні записи/);
+    assert.match(report,/B · Зображень: 0\. · Текст документа — 9 USD/);
+  }
+});
+
+test("shared routing keeps generic summaries and full comparisons ordered and permits focused questions", () => {
+  for (const question of [pdfQuestion, docQuestion, "Summarize", "Compare these documents in full"]) {
+    assert.equal(requiresOrderedReport(question),true);
+  }
+  for (const question of ["Compare prices", "Коли закінчується договір?", "What is on page 2?"]) {
+    assert.equal(requiresOrderedReport(question),false);
+  }
+});
+
+test("verified extract can answer a focused question without appending the rest of the page", async () => {
+  const stats = {accepted:0,rejected:0,fallbacks:0};
+  const report = await assembleReport([{name:"rate.txt",format:"txt",pages:0,images:0}],
+    async()=>({...meta,done:true,rows:[row(0,"text","Other line\nRate: 4.75 EUR/kg")]}),
+    async()=>JSON.stringify({sections:[{id:"d1-text-0",quote:"Rate: 4.75 EUR/kg"}]}),500,async()=>{},false,false,2,stats);
+  assert.equal(stats.accepted,1);
+  assert.match(report,/rate\.txt/);
+  assert.match(report,/4\.75 EUR\/kg/);
+  assert.doesNotMatch(report,/Other line/);
 });

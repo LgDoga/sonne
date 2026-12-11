@@ -79,7 +79,7 @@ function matchesFileType(prompt: string, file: AttachmentCandidate): boolean {
   );
 }
 
-function filenameMentioned(prompt: string, fileName: string): boolean {
+export function filenameMentioned(prompt: string, fileName: string): boolean {
   const normalizedPrompt = normalize(prompt);
   const normalizedName = normalize(fileName);
   if (!normalizedName) return false;
@@ -134,6 +134,24 @@ function isAllRequest(prompt: string): boolean {
   return /(?:усі|всі|кожн\p{L}*|all|every|обидва|обидві|both)\s*(?:(?:попередн\p{L}*|earlier|previous)\s*)?(?:файл\p{L}*|документ\p{L}*|вкладенн\p{L}*|архів\p{L}*|archives?|attachments?|pdf(?:-файл\p{L}*)?|docx?|xlsx?|pptx?)/iu.test(prompt);
 }
 
+/** Optional immutable attachment version explicitly identified in a file request. */
+export function requestedAttachmentVersions(prompt: string): number[] {
+  return [...new Set(Array.from(prompt.matchAll(/(?:версі[яюї]|version)\s*(?:№|#)?\s*(\d+)\b/giu), m => Number(m[1])))];
+}
+
+export function matchesAttachmentVersion(prompt: string, name: string, version: number, names: string[]): boolean {
+  const versions = requestedAttachmentVersions(prompt);
+  if (!versions.length) return true;
+  const mentioned = [...new Set(names.filter(n => filenameMentioned(prompt, n)))];
+  if (mentioned.length && !mentioned.includes(name)) return false;
+  if (versions.length === 1 || mentioned.length <= 1) return versions.includes(version);
+  // Bind each number to its own named file. Ambiguous multi-file expressions
+  // require clarification instead of broadening to all combinations.
+  const file = escapeRegExp(name);
+  const token = "(?:версі[яюї]|version)\\s*(?:№|#)?\\s*" + version + "(?![0-9])";
+  return new RegExp(file + "[\\s,(–-]*" + token + "|" + token + "\\s+(?:of\\s+)?" + file, "iu").test(prompt);
+}
+
 function emptyResolution(): HistoricalAttachmentResolution {
   return { status: "none", references: [], candidates: [], reason: null, omittedCount: 0 };
 }
@@ -153,6 +171,7 @@ export function resolveConversationAttachmentReferences(input: {
   const prompt = input.prompt.trim();
   if (!prompt || !input.chatId) return emptyResolution();
 
+  const versions = requestedAttachmentVersions(prompt);
   const candidates: HistoricalAttachmentReference[] = [];
   const allRequested = isAllRequest(prompt);
   let messageOrdinal = 0;
@@ -183,7 +202,7 @@ export function resolveConversationAttachmentReferences(input: {
   // Page/image ordinals describe content, not an earlier upload.
   const historical = /(?:попередн|раніш|надсила|минул|previous|earlier|prior|first (?:file|document)|last (?:file|document))/iu.test(prompt) || isFirstRequest(prompt) || isSecondRequest(prompt);
   const named = candidates.filter(({ attachment }) => filenameMentioned(prompt, attachment.fileName) &&
-    (historical || !current.some(name => normalize(name) === normalize(attachment.fileName))));
+    (historical || versions.length > 1 || !current.some(name => normalize(name) === normalize(attachment.fileName))));
   if (current.length && !named.length && !historical) return emptyResolution();
   const followUp = !current.length && /(?:у цьому (?:файлі|документі)|(?:проаналізуй|перевір|прочитай)\s+(?:цей|прикріплений|весь|увесь)\s+(?:файл|документ|pdf|docx)|(?:проаналізуй|прочитай)\s+(?:pdf|docx)\b|цього (?:файла|файлу|документа)|у ньому|у ній|(?:кожн\p{L}*|усі|всі)\s+(?:сторін|зображенн)|(?:повтори|нагадай|знайди|яке)\s+(?:контрольн\p{L}*\s+)?(?:число|код|значення)|this (?:file|document)|each page|each image)/iu.test(prompt);
   if (candidates.length === 0) {
@@ -192,18 +211,20 @@ export function resolveConversationAttachmentReferences(input: {
       : emptyResolution();
   }
 
-  const hasReferenceIntent = userReferenceIntent(prompt) || followUp || (!current.length && allRequested);
+  const hasReferenceIntent = versions.length > 0 || userReferenceIntent(prompt) || followUp || (!current.length && allRequested);
   if (named.length === 0 && !hasReferenceIntent) return emptyResolution();
 
   const fileTypePrompt = allRequested ? removeMentionedFilenames(prompt, named) : prompt;
   const contentRequest = /(?:сторін|pages?|ілюстрац|зображенн.+(?:вкладенн|документ|файл|pdf|docx)|(?:вкладенн|документ|файл|pdf|docx).+зображенн)/iu.test(prompt);
   const scopePrompt = contentRequest ? prompt.replace(/зображенн\p{L}*|картинк\p{L}*|images?\b/giu, "") : prompt;
-  const pool = allRequested
+  const matches = allRequested
     ? candidates.filter((candidate) => matchesFileType(fileTypePrompt, candidate.attachment))
     : named.length > 0
       ? named
       : candidates.filter((candidate) => matchesFileType(scopePrompt, candidate.attachment));
 
+  const names = [...current, ...candidates.map(s => s.attachment.fileName)];
+  const pool = matches.filter(s => matchesAttachmentVersion(prompt, s.attachment.fileName, s.attachment.versionNumber, names));
   if (pool.length === 0) {
     return {
       status: "not-found",
@@ -237,10 +258,13 @@ export function resolveConversationAttachmentReferences(input: {
   const latestMessageCandidates = pool.filter((candidate) => candidate.messageOrdinal === latestMessageOrdinal);
   let selected: HistoricalAttachmentReference[];
 
+  if (versions.length && versions.some(v => !pool.some(s => s.attachment.versionNumber === v)) && !current.length) {
+    return { ...emptyResolution(), status: "not-found", reason: "Запитано недоступну версію вкладення." };
+  }
   if (isAllRequest(prompt)) {
     selected = pool;
   } else if (named.length > 0) {
-    const byName = new Map(named.map(source => [normalize(source.attachment.fileName), source]));
+    const byName = new Map(pool.map(source => [normalize(source.attachment.fileName) + (versions.length ? "/" + source.attachment.attachmentVersionId : ""), source]));
     selected = [...byName.values()];
   } else if (requestsMultipleFileTypes(scopePrompt) && pool.length > 1) {
     return {

@@ -328,6 +328,15 @@ export function isFullAttachmentAnalysisRequest(prompt: string): boolean {
   return hasAllFileScope && hasAnalysisIntent;
 }
 
+/** Shared UI/runtime guard. Generic overviews and structural comparisons enumerate the source. */
+export function requiresOrderedReport(prompt: string): boolean {
+  if (documentCoverageRequest(prompt) || isFullDocumentSummaryRequest(prompt) || isFullAttachmentAnalysisRequest(prompt)) return true;
+  if (/(?:підсумуй|резюме|огляд|детально|узагальни|проаналізуй|summari[sz]e|summary|overview|comprehensive|in detail|analy[sz]e)/iu.test(prompt)) return true;
+  const comparison = /(?:порівня|зістав|compare|зіставлення|check against|перевір.*вимог)/iu.test(prompt);
+  const field = /(?:цін[аиу]|дат[аиу]|значення|вартіст|термін|price|cost|date|value|amount|deadline)/iu.test(prompt);
+  return comparison && (!field || /(?:повністю|кожн|усі вимоги|all requirements|in full|entire)/iu.test(prompt));
+}
+
 /** Detect image-focused prompts without suppressing document analysis. */
 export function isExplicitImageAnalysisRequest(prompt: string): boolean {
   return /(?:проаналіз\w*|аналіз\w*|опиши|розглянь|що\s+на\s+зображенн|що\s+на\s+картин|analy[sz]e|describe|explain|what\s+is\s+in)/iu.test(prompt) &&

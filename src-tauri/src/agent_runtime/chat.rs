@@ -38,6 +38,21 @@ fn with_storage<T>(
     f(&mut db)
 }
 
+fn report_message(db: &Storage, identity: &Identity, task: &str) -> Result<String, String> {
+    db.connection()
+        .query_row(
+            "SELECT m.id FROM attachment_references r JOIN messages m
+                   ON m.id=r.message_id AND m.chat_id=r.chat_id AND m.role='user'
+                 JOIN messages a ON a.id=?3 AND a.chat_id=r.chat_id AND a.role='assistant'
+                 WHERE r.id=?1 AND r.chat_id=?2 AND r.purpose='message' AND m.rowid<a.rowid",
+            rusqlite::params![identity.reference_id, identity.chat_id, task],
+            |r| r.get(0),
+        )
+        .map_err(|_| {
+            "Retrieval reference is not from an authorized current or historical message".to_owned()
+        })
+}
+
 pub(super) fn host(shared: &RuntimeShared, method: &str, params: &Value) -> Result<Value, String> {
     let task = params["taskId"].as_str().ok_or("Missing chat task ID")?;
     let mut chats = shared
@@ -67,13 +82,7 @@ pub(super) fn host(shared: &RuntimeShared, method: &str, params: &Value) -> Resu
             }
             // Only committed current/earlier user messages may contribute to a
             // retrieval turn, never a composer draft or later message.
-            let message: String = db.connection().query_row(
-                "SELECT m.id FROM attachment_references r JOIN messages m
-                   ON m.id=r.message_id AND m.chat_id=r.chat_id AND m.role='user'
-                 JOIN messages a ON a.id=?3 AND a.chat_id=r.chat_id AND a.role='assistant'
-                 WHERE r.id=?1 AND r.chat_id=?2 AND r.purpose='message' AND m.rowid<a.rowid",
-                rusqlite::params![identity.reference_id,identity.chat_id,task], |r|r.get(0)
-            ).map_err(|_|"Retrieval reference is not from an authorized current or historical message")?;
+            let message = report_message(&db, &identity, task)?;
             sources.push(json!({"documentId":source.document,"through":through,"name":source.name,
                 "referenceId":identity.reference_id,"attachmentVersionId":identity.attachment_version_id,
                 "versionNumber":identity.version_number,"archiveEntryId":identity.archive_entry_id,
@@ -94,6 +103,7 @@ pub(super) fn host(shared: &RuntimeShared, method: &str, params: &Value) -> Resu
             .lock()
             .map_err(|_| "Storage lock poisoned")?
             .open_worker()?;
+        report_message(&db, &identity, task)?;
         if identity.resolve(&db)?.document != document {
             return Err("Report source revision changed".into());
         }
@@ -217,6 +227,7 @@ fn prepare(
             attachment_version_id: reference.attachment_version_id.clone(),
             version_number: reference.version_number,
         };
+        report_message(db, &identity, &input.task_id)?;
         let (inventory, through) = super::chat_report::inventory(db, &identity)?;
         let document = inventory["revision"][3]
             .as_str()

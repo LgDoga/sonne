@@ -254,3 +254,53 @@ bilingual retrieval quality, cancellation latency, actual context fit,
 large-source transport limits and Windows remain not verified. No Block 3
 closure is claimed. Data Engine, Artifact Engine, Projects, new agents and
 embedding-model benchmarking remain out of scope.
+
+## Block 3.1 retrieval integrity and evidence grounding, 2026-12-11
+
+**Implementation present. Runtime behavior and acceptance not verified.** Local working tree on
+`fix/block-3.1-retrieval-integrity`, based on
+`27f5e9e3868d88e1f1feeb029db0f861f21adebf`. The pre-edit tracked-file snapshot is
+`/private/tmp/sonne-block31-me8mv7df`. The pre-existing MarkdownText.tsx edit matches
+its backup byte for byte (SHA-256 `6ebeb5c81d3c9d637e6dcb8da00455152bc8337997f216c0888a997e2e008550`).
+
+Static inspection identified the global native channel cap followed by global Node context admission,
+the SQL error-to-false conversion, the frontend prompt/size gate, filename-only historical
+version selection, and unchecked general/comparative answers and free-text reductions.
+These are code paths on the baseline. Individual manual failures still need reproduction.
+
+- Rust reports model/config, document watermark, eligible and valid vector counts, read/job errors,
+  and sanitized extraction/OCR/Vision stage status. FTS can return committed matches after a vector read error.
+  The native source set fences optional per-document lookups. Ordered reads check message ownership.
+- Node retains global channel ranks, supplements missing documents on saturated channels, and admits the
+  strongest eligible evidence per matching document before filling remaining context. Report generation
+  can split both document groups and oversized text. The Mastra tool uses its bounded supplemental budget.
+- Shared routing guards whole-document enumeration. Focused V9 questions can use retrieval without keywords
+  or a size measurement. Native archive and raw-image routes remain. Historical lookup recognizes explicit
+  numbered versions. V8 has no OCR/Vision stage ledger and reports unknown stage coverage to the tool.
+- Report sections accept model-selected verbatim lines. Invalid IDs, quotes and unverified prose use a
+  source-bound extractive fallback. A deterministic comparison can present identical/different text for
+  unambiguous labelled fields across every represented physical document. No generated free-form final reduction.
+  Metrics carry source coverage, channel counts, exclusions, validation counts, budgets, fallbacks and timings.
+  Targeted provenance is returned separately from logged metrics.
+- Regression and integration cases extend Node retrieval/report tests, frontend attachment resolution,
+  Rust storage candidate tests and the native report/real sidecar/mock inference fixture. The latter inspects
+  the actual model input for the historical revision in the presence of a newer same-name upload.
+
+No automated tests, builds, benchmarks, smoke checks, live migrations, commits or pushes were run.
+The user owns execution. From the repository root:
+
+```sh
+node --test tests/attachmentResolver.test.ts
+(cd agent-runtime && node --import tsx --test test/retrieval.test.ts test/file-engine.test.ts)
+cargo test --manifest-path src-tauri/Cargo.toml v2_retrieval_candidates
+npm run check:files-v2
+npm run check --prefix agent-runtime
+npm run check
+```
+
+On the existing isolated V9 profile, check a three-document price comparison, an irrelevant source,
+partial OCR, missing Nomic, Stop during embedding, explicit old vs current versions, and a full-page request.
+Real precision/recall, long-input latency, semantic equivalence and Windows behavior remain unverified.
+The similarity cutoff is provisional. Estimated context and native transport/output limits still apply.
+V8 can validate the stored model and shape but cannot establish a historical model weight digest.
+A comparison of differently phrased facts may produce only source quotations. No finding or phase closure.

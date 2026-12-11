@@ -89,7 +89,14 @@ export async function fileModel<T>(input: Record<string, unknown>, signal?: Abor
 }
 
 export async function fileTextForChat(attachment: Attachment, allowPartialOcr = false) {
-  await fileStage(attachment, "extraction");
+  try { await fileStage(attachment, "extraction"); }
+  catch (error) {
+    attachment.signal?.throwIfAborted();
+    if (!allowPartialOcr) throw error;
+    const extraction = await invoke<Status>("files_status", { identity: fileIdentity(attachment), stage: "extraction" });
+    if (extraction.status !== "failed" && extraction.status !== "unsupported") throw error;
+    return { needsOcr: false, hasVisuals: false, incompleteExtraction: true };
+  }
   const state = await invoke<{ needsOcr?: boolean; hasVisuals?: boolean }>("files_status", { identity: fileIdentity(attachment), stage: "extraction" });
   if (state.needsOcr) {
     try { await fileStage(attachment, "ocr"); }

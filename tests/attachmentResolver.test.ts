@@ -240,3 +240,13 @@ test("implicit lookup follows a named older source after intervening uploads", (
   const turns = [...history, {dbId:"m3",role:"user",content:"Опиши Requirements.pdf"}];
   assert.deepEqual(resolve("Нагадай контрольне число",turns).references.map(s=>s.attachment.id),["a"]);
 });
+
+test("explicit versions of a named historical file never fall through to another file or version", () => {
+  const earlier = file("old","chat-a","m1","budget.pdf");
+  const latest = {...file("new","chat-a","m2","budget.pdf"),versionNumber:2};
+  const history = [message("m1","chat-a",[earlier]),message("m2","chat-a",[latest]),
+    message("m3","chat-a",[{...file("other","chat-a","m3","other.pdf"),versionNumber:3}])];
+  assert.deepEqual(resolve("budget.pdf версія 1",history).references.map(s=>s.attachment.id),["old"]);
+  assert.deepEqual(resolve("Compare budget.pdf version 1 and version 2",history).references.map(s=>s.attachment.id),["old","new"]);
+  assert.equal(resolve("budget.pdf version 3",history).status,"not-found");
+});

@@ -85,7 +85,7 @@ async function runLocalAnalysisWorker(
     model: createLocalLanguageModel(context.modelName, context.hostBridge),
     // Supplemental targeted evidence only; existing exhaustive iteration is unchanged.
     tools: { retrieveDocumentEvidence: createRetrievalTool(context.hostBridge,
-      context.signal ?? new AbortController().signal, toolBudget) },
+      context.signal ?? new AbortController().signal, toolBudget, context.taskId) },
   });
 
   const analyses: Array<{ documentId: string; firstOrdinal: number; lastOrdinal: number; chunkCount: number; analysis: string }> = [];

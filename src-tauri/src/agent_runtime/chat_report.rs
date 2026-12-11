@@ -9,10 +9,10 @@ use serde_json::{Value, json};
 
 pub(super) fn inventory(db: &Storage, identity: &Identity) -> Result<(Value, i64), String> {
     let source = identity.resolve(db)?;
-    if file_engine::inspect(db.connection(), &source.document, "extraction")?["status"]
-        != "completed"
-    {
-        return Err("Document inventory is incomplete".into());
+    let extraction = file_engine::inspect(db.connection(), &source.document, "extraction")?;
+    let partial = extraction["status"] != "completed";
+    if partial && extraction["status"] != "failed" && extraction["status"] != "unsupported" {
+        return Err("Document extraction has not settled".into());
     }
     let (pages,distinct,last):(i64,i64,i64)=db.connection().query_row("SELECT count(*),count(DISTINCT json_extract(locator_json,'$.page')),COALESCE(max(json_extract(locator_json,'$.page')),0)
         FROM document_processing_units WHERE document_id=?1 AND stage='extraction' AND config=?2 AND json_extract(locator_json,'$.role')='page-end' AND json_extract(locator_json,'$.page')>=1",
@@ -25,7 +25,7 @@ pub(super) fn inventory(db: &Storage, identity: &Identity) -> Result<(Value, i64
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    if source.extension == "pdf" && (pages == 0 || pages != distinct || pages != last) {
+    if !partial && source.extension == "pdf" && (pages == 0 || pages != distinct || pages != last) {
         return Err("PDF has no confirmed page inventory".into());
     }
     let through: i64 = db
@@ -40,10 +40,8 @@ pub(super) fn inventory(db: &Storage, identity: &Identity) -> Result<(Value, i64
         "SELECT count(*) FROM document_processing_units WHERE document_id=?1 AND stage='extraction'
          AND config=?2 AND json_extract(locator_json,'$.role')='raster-occurrence'",
         params![source.document,file_engine::VERSION], |r| r.get(0)).map_err(|e|e.to_string())?;
-    let ocr = file_engine::inspect(db.connection(), &source.document, "ocr")?;
-    let vision = file_engine::inspect(db.connection(), &source.document, "vision")?;
     Ok((
-        json!({"name":source.name,"format":source.extension,"pages":pages,"images":images,"ocrStatus":ocr["status"],"visionStatus":vision["status"],"rasterOccurrences":raster_occurrences,"revision":[identity.chat_id,identity.reference_id,identity.attachment_version_id,source.document,through]}),
+        json!({"partialInventory":partial,"coverage":crate::storage::retrieval::coverage(db.connection(), &source.document)?,"versionNumber":identity.version_number,"archiveEntryId":identity.archive_entry_id,"name":source.name,"format":source.extension,"pages":pages,"images":images,"rasterOccurrences":raster_occurrences,"revision":[identity.chat_id,identity.reference_id,identity.attachment_version_id,source.document,through]}),
         through,
     ))
 }
@@ -101,7 +99,7 @@ pub(super) fn read(
     // Existing v9 caches may contain an individual PDF.js word per chunk.
     // Use canonical ordinal order, and keep page/source scope inside the query.
     let mut stmt=db.connection().prepare("SELECT c.ordinal,c.chunk_type,c.content,json_extract(c.metadata_json,'$.transform[5]'),
-        json_extract(c.metadata_json,'$.offset'), COALESCE(json_extract(c.metadata_json,'$.entryPath'),json_extract(c.metadata_json,'$.source.entryPath')) FROM document_chunks c WHERE c.document_id=?1 AND c.ordinal>?2 AND c.ordinal<=?6 AND (
+        json_extract(c.metadata_json,'$.offset'), COALESCE(json_extract(c.metadata_json,'$.entryPath'),json_extract(c.metadata_json,'$.source.entryPath')),c.id,c.section_id,c.metadata_json,c.start_offset,c.end_offset FROM document_chunks c WHERE c.document_id=?1 AND c.ordinal>?2 AND c.ordinal<=?6 AND (
         (?3='text' AND (c.chunk_type NOT IN ('image_description','image_ocr') OR json_extract(c.metadata_json,'$.source.role')='rendered-page')) OR
         (?3='page' AND COALESCE(json_extract(c.metadata_json,'$.page'),json_extract(c.metadata_json,'$.source.page'),
           (SELECT json_extract(a.metadata_json,'$.page') FROM document_assets a WHERE a.document_id=c.document_id AND a.id=json_extract(c.metadata_json,'$.assetId')))=?4) OR
@@ -115,7 +113,13 @@ pub(super) fn read(
     let mut limited = false;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let content: String = row.get(2).map_err(|e| e.to_string())?;
-        let record = json!({"ordinal":row.get::<_,i64>(0).map_err(|e|e.to_string())?,"kind":row.get::<_,String>(1).map_err(|e|e.to_string())?,"text":content,"entryPath":row.get::<_,Option<String>>(5).map_err(|e|e.to_string())?,"y":row.get::<_,Option<f64>>(3).map_err(|e|e.to_string())?,"offset":row.get::<_,Option<i64>>(4).map_err(|e|e.to_string())?});
+        let locator: Option<String> = row.get(8).map_err(|e| e.to_string())?;
+        let record = json!({"chunkId":row.get::<_,String>(6).map_err(|e|e.to_string())?,
+            "sectionId":row.get::<_,Option<String>>(7).map_err(|e|e.to_string())?,
+            "locator":locator.map(|s|serde_json::from_str::<Value>(&s)).transpose().map_err(|e|e.to_string())?,
+            "startOffset":row.get::<_,Option<i64>>(9).map_err(|e|e.to_string())?,
+            "endOffset":row.get::<_,Option<i64>>(10).map_err(|e|e.to_string())?,
+            "ordinal":row.get::<_,i64>(0).map_err(|e|e.to_string())?,"kind":row.get::<_,String>(1).map_err(|e|e.to_string())?,"text":content,"entryPath":row.get::<_,Option<String>>(5).map_err(|e|e.to_string())?,"y":row.get::<_,Option<f64>>(3).map_err(|e|e.to_string())?,"offset":row.get::<_,Option<i64>>(4).map_err(|e|e.to_string())?});
         let size = record.to_string().len();
         if size > 2 * 1024 * 1024 {
             return Err("An evidence record exceeds the report transport limit".into());
@@ -179,6 +183,12 @@ mod file_engine_report_tests {
                 .unwrap(),
             );
         }
+        let asset_id = format!("{}:extraction:{}", src.document, units.len());
+        units.push(
+            serde_json::from_value(json!({"ordinal":units.len(),"locator":{"page":1},
+            "asset":{"original":true,"mime":"image/png","type":"image","name":"fixture.png"}}))
+            .unwrap(),
+        );
         let expected = units.len() as i64;
         file_engine::commit_batch(&mut db, &src, "extraction", generation, &dir.0, units).unwrap();
         file_engine::finish(
@@ -222,6 +232,24 @@ mod file_engine_report_tests {
                 &json!({"part":"page","item":1,"after":-1})
             )
             .is_err()
+        );
+
+        let (generation, _) = file_engine::claim(&mut db, &src.document, "ocr").unwrap();
+        let units = vec![serde_json::from_value(json!({"ordinal":0,"text":"OCR-OBSERVATION","locator":{"page":1,"assetId":asset_id}})).unwrap()];
+        file_engine::commit_batch(&mut db, &src, "ocr", generation, &dir.0, units).unwrap();
+        file_engine::finish(
+            &mut db,
+            &src.document,
+            "ocr",
+            generation,
+            Some(2),
+            "failed",
+            Some("fixture partial"),
+        )
+        .unwrap();
+        assert_eq!(
+            inventory(&db, &identity).unwrap().0["coverage"]["ocr"],
+            "partial"
         );
 
         let question = "Проаналізуй усі сторінки PDF";
@@ -276,5 +304,94 @@ mod file_engine_report_tests {
             .list_messages(&identity.chat_id)
             .unwrap();
         assert_eq!(messages.last().unwrap().content, answer);
+
+        // Same physical file name, a new immutable version and a later turn.
+        // Only the explicitly named historical revision reaches the real sidecar.
+        let mut db = storage.lock().unwrap();
+        let blob = db.store_blob(&b"unselected second revision"[..]).unwrap();
+        let next = db
+            .create_attachment_version(
+                Some(&version.attachment_id),
+                &blob.sha256,
+                "source.pdf",
+                "pdf",
+                "application/pdf",
+            )
+            .unwrap();
+        let reference = db
+            .add_attachment_reference(&identity.chat_id, &next.id, None, "composer", 0)
+            .unwrap();
+        let newer = Identity {
+            reference_id: reference,
+            attachment_version_id: next.id,
+            version_number: next.version_number,
+            ..identity.clone()
+        };
+        let excluded = newer.resolve(&db).unwrap();
+        let (g, _) = file_engine::claim(&mut db, &excluded.document, "extraction").unwrap();
+        let units = vec![
+            serde_json::from_value(
+                json!({"ordinal":0,"text":"DIGITAL-PDF-PAGE 999","locator":{"page":1}}),
+            )
+            .unwrap(),
+            serde_json::from_value(json!({"ordinal":1,"locator":{"page":1,"role":"page-end"}}))
+                .unwrap(),
+        ];
+        file_engine::commit_batch(&mut db, &excluded, "extraction", g, &dir.0, units).unwrap();
+        file_engine::finish(
+            &mut db,
+            &excluded.document,
+            "extraction",
+            g,
+            Some(2),
+            "completed",
+            None,
+        )
+        .unwrap();
+        let prompt = "Find DIGITAL-PDF-PAGE in source.pdf version 1";
+        let turn = db
+            .start_turn(
+                &identity.chat_id,
+                None,
+                prompt,
+                prompt,
+                "",
+                Some("sonne-gemma:latest"),
+                Some("chat"),
+            )
+            .unwrap();
+        let input=serde_json::from_value(json!({"taskId":turn.assistant_message.id,"systemPrompt":"Answer using the source","thinking":false,"images":[],
+            "fileScoped":true,"targetedRetrieval":true,"reportSources":[{"referenceId":identity.reference_id,"attachmentVersionId":identity.attachment_version_id,"versionNumber":identity.version_number}]})).unwrap();
+        drop(db);
+        let reply = crate::agent_runtime::chat::generate(
+            &service,
+            input,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .unwrap();
+        assert_eq!(reply["status"], "completed", "{reply}");
+        assert_eq!(reply["metrics"]["strategy"], "targeted");
+        assert_eq!(reply["metrics"]["retrieval"]["authorizedSources"], 1);
+        let calls =
+            std::fs::read_to_string(dir.0.join("agent-runtime/report-inferences.log")).unwrap();
+        let targeted = calls
+            .lines()
+            .skip(1)
+            .flat_map(|line| line.split(','))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        assert!(!targeted.is_empty());
+        assert!(
+            targeted
+                .iter()
+                .all(|n| ["1", "2", "3", "4", "5", "6"].contains(n))
+        );
+        assert!(
+            reply["content"]
+                .as_str()
+                .unwrap()
+                .contains("source.pdf (версія 1)")
+        );
+        assert!(!reply["content"].as_str().unwrap().contains("999"));
     }
 }

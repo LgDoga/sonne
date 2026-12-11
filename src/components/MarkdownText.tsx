@@ -184,7 +184,7 @@ function renderFormattedText(
 
       const matches = [...segment.matchAll(/(?<!\\)\*\*/g)];
 
-      for (const match of matches) {
+      for (let i = 0; i < matches.length; i++) {
         boldOpen = !boldOpen;
       }
 

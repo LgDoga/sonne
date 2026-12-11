@@ -4743,6 +4743,31 @@ mod attachment_search_scope_tests {
         .unwrap();
         assert_eq!(result["hits"], serde_json::json!([]));
         assert_eq!(result["vectorAvailable"], false);
+
+        connection
+            .execute(
+                "INSERT INTO document_chunks (id,document_id,ordinal,content,token_count)
+            VALUES ('not-embedded','document-a',1,'second needle',2)",
+                [],
+            )
+            .unwrap();
+        let scope = [source("document-a", "reference-a", 1)];
+        let query = serde_json::json!({"mode":"lexical","query":"needle"});
+        let partial = super::super::retrieval::candidates(connection, &scope, &query).unwrap();
+        assert_eq!(partial["indexes"][0]["state"], "partial");
+        assert_eq!(partial["indexes"][0]["eligible"], 2);
+        assert_eq!(partial["indexes"][0]["valid"], 1);
+        assert_eq!(partial["hits"].as_array().unwrap().len(), 2);
+        assert!(super::super::retrieval::candidates(connection, &scope,
+            &serde_json::json!({"mode":"lexical","query":"needle","documentId":"document-foreign"})).is_err());
+        connection
+            .execute_batch("DROP TABLE document_vectors_nomic")
+            .unwrap();
+        let damaged = super::super::retrieval::candidates(connection, &scope, &query).unwrap();
+        assert_eq!(damaged["indexes"][0]["state"], "error");
+        assert_eq!(damaged["indexes"][0]["reason"], "index-read-error");
+        assert!(damaged["indexes"][0]["valid"].is_null());
+        assert_eq!(damaged["hits"].as_array().unwrap().len(), 2);
     }
 
     #[test]

@@ -4,7 +4,7 @@ import type { HostBridge } from "../host-bridge.js";
 import { retrieve, queryEmbedder } from "../files/retrieval.js";
 
 // The caller supplies a task-scoped host bridge; the model can only choose query text.
-export function createRetrievalTool(host: HostBridge, signal: AbortSignal, tokenBudget: number) {
+export function createRetrievalTool(host: HostBridge, signal: AbortSignal, tokenBudget: number, taskId?: string) {
   let active = false;
   return createTool({
     id: "retrieve-document-evidence",
@@ -14,8 +14,9 @@ export function createRetrievalTool(host: HostBridge, signal: AbortSignal, token
       if (active) throw new Error("Only one retrieval tool call may be active for this worker.");
       active = true;
       try {
-        return await retrieve({ query, signal, tokenBudget, limit: 8,
-          request: input => host.request("task_retrieval", input), embed: queryEmbedder(host) });
+        const { hits, coverage, diagnostics, exhaustive } = await retrieve({ query, signal, tokenBudget, limit: 8, multi: true,
+          request: input => host.request("task_retrieval", input), embed: queryEmbedder(host, taskId) });
+        return { hits, coverage, diagnostics, exhaustive };
       } finally { active = false; }
     },
   });

@@ -1,8 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
-import { backendFilesEnabled, fileStage, fileTextForChat, fileIdentity } from "../../fileRuntime";
-import { isFullAttachmentComparisonRequest, resolveConversationAttachmentReferences } from "../../attachmentResolver";
+import { backendFilesEnabled, fileStage, fileTextForChat } from "../../fileRuntime";
+import { isFullAttachmentComparisonRequest, matchesAttachmentVersion, filenameMentioned, requestedAttachmentVersions, resolveConversationAttachmentReferences } from "../../attachmentResolver";
 import { createEmbeddings, OLLAMA_HOST } from "../../ollamaClient";
-import { documentCoverageRequest, documentCountRequest, isFullDocumentSummaryRequest, isFullAttachmentAnalysisRequest, isExplicitImageAnalysisRequest, isImageOnlyAnalysisRequest, resolveContextBudget } from "../../contextManager";
+import { documentCoverageRequest, documentCountRequest, isFullDocumentSummaryRequest, isFullAttachmentAnalysisRequest, isExplicitImageAnalysisRequest, isImageOnlyAnalysisRequest, requiresOrderedReport } from "../../contextManager";
 import { type ImageRef } from "../../chatRuntime";
 import { type FileTurn, type ContextSection } from "./contextTypes";
 import { collectDocumentEvidence } from "./collectDocumentEvidence";
@@ -11,12 +10,24 @@ import { collectAgentEvidence } from "./collectAgentEvidence";
 import { buildDocumentPrompt } from "./buildDocumentPrompt";
 
 export async function prepareAttachmentContext(turn: FileTurn) {
-  const { chatId, prompt, baseMessages, promotedAttachments, savedUser, savedAssistant, backendConfig,
-    archiveFiles, userRequestedThinking, generationController, updateAssistant } = turn;
+  const { chatId, prompt, baseMessages, savedUser, savedAssistant, backendConfig,
+    archiveFiles, generationController, updateAssistant } = turn;
+  const versions = requestedAttachmentVersions(prompt);
+  const names = [...turn.promotedAttachments.map(a => a.fileName), ...baseMessages.flatMap(m => (m.attachments ?? []).map(a => a.fileName))];
+  const named = names.filter(name => filenameMentioned(prompt, name));
+  const promotedAttachments = turn.promotedAttachments.filter(a =>
+    matchesAttachmentVersion(prompt, a.fileName, a.versionNumber, names) &&
+    (!named.length || named.includes(a.fileName) || isFullAttachmentComparisonRequest(prompt)));
   const reportSources: ImageRef[] = [];
   const historicalAttachmentResolution = resolveConversationAttachmentReferences({
     prompt, chatId, history: baseMessages, currentNames: promotedAttachments.map(a => a.fileName),
   });
+  if (versions.length && (turn.promotedAttachments.length || historicalAttachmentResolution.references.length || archiveFiles.length)) {
+    const resolved = [...promotedAttachments, ...historicalAttachmentResolution.references.map(s => s.attachment), ...archiveFiles];
+    if (archiveFiles.some(f => !versions.includes(f.versionNumber)) || versions.some(v => !resolved.some(s => s.versionNumber === v))) {
+      throw new Error("Не знайдено всіх запитаних версій вкладень.");
+    }
+  }
   if (!promotedAttachments.length && !archiveFiles.length && historicalAttachmentResolution.status === "none") return { fileScoped: false, reportSources, images: [], targetedRetrieval: false };
   const historicalAttachmentSources = historicalAttachmentResolution.references;
   const explicitImageAnalysis = isExplicitImageAnalysisRequest(prompt);
@@ -25,9 +36,8 @@ export async function prepareAttachmentContext(turn: FileTurn) {
   const coverage = v2Files ? documentCoverageRequest(prompt) : null;
   const fullDocumentSummaryRequest =
     (promotedAttachments.length > 0 || historicalAttachmentSources.length > 0) &&
-    (coverage !== null || isFullDocumentSummaryRequest(prompt) ||
-      isFullAttachmentAnalysisRequest(prompt) ||
-      (historicalAttachmentSources.length > 0 && isFullAttachmentComparisonRequest(prompt)));
+    (v2Files ? requiresOrderedReport(prompt) : isFullDocumentSummaryRequest(prompt) ||
+      isFullAttachmentAnalysisRequest(prompt) || (historicalAttachmentSources.length > 0 && isFullAttachmentComparisonRequest(prompt)));
   if (fullDocumentSummaryRequest && historicalAttachmentResolution.omittedCount > 0) {
     throw new Error(
       `Повний аналіз не запущено: історичний вибір вкладень обмежився ${historicalAttachmentSources.length} файлами, ` +
@@ -80,23 +90,10 @@ export async function prepareAttachmentContext(turn: FileTurn) {
     throw new Error(historicalAttachmentResolution.reason || "Уточни назву вкладення в цьому чаті.");
   }
   // The backend budgets canonical evidence, including decompressed archive members.
-  let targetedRetrieval = false;
-  if (v2Files && contextAttachmentSources.length && !archiveFiles.length && !fullDocumentSummaryRequest &&
-      !contextAttachmentSources.some(({ attachment }) => /\.(?:tar|zip|gz|tgz)$/i.test(attachment.fileName) || isNativeImage(attachment)) &&
-      !coverage && !explicitImageAnalysis && !documentCountRequest(prompt) &&
-      !isFullAttachmentComparisonRequest(prompt) &&
-      /(?:знайди|шукай|число|значення|номер|ідентифікатор|семантичн|за змістом|схож|пошук|де\s|який|яка|яке|які|find|search|number|value|similar|semantic|where|which|what)/iu.test(prompt)) {
-    const budget = resolveContextBudget(backendConfig, userRequestedThinking);
-    let chars = 0;
-    for (const { attachment } of contextAttachmentSources) {
-      await fileStage({ ...attachment, signal: generationController.signal }, "extraction");
-      const evidence = await invoke<{ textCharacters: number }>("files_status", {
-        identity: fileIdentity(attachment), stage: "extraction", measureText: true,
-      });
-      chars += evidence.textCharacters;
-    }
-    targetedRetrieval = chars > budget.inputBudget * 4 || /семантичн|за змістом|semantic|similarity/iu.test(prompt);
-  }
+  const targetedRetrieval = v2Files && contextAttachmentSources.length > 0 && !archiveFiles.length &&
+    !fullDocumentSummaryRequest && !coverage && !explicitImageAnalysis && !documentCountRequest(prompt) &&
+    !contextAttachmentSources.some(({ attachment }) => /\.(?:tar|zip|gz|tgz)$/i.test(attachment.fileName) || isNativeImage(attachment)) &&
+    Boolean(prompt.trim());
   if (targetedRetrieval && historicalAttachmentResolution.omittedCount > 0) {
     throw new Error("Вибір історичних вкладень неповний. Звузьте запит до конкретних файлів.");
   }
